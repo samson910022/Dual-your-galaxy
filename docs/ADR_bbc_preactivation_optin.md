@@ -133,15 +133,17 @@ opt-out（opt-out 有專用鍵），不能因此靜默撤銷同意。
 `optIn=true` 在決策表中刻意勝過 `NEW_GENERATION_NOT_CONSENTED`（SEC-F4）：
 opt-in 是使用者對「生效前注入」的明確同意，classification 只是沒有同意時的
 legacy 授權依據。App 目前不會在寫入 `NEW_GENERATION_NOT_CONSENTED` 的同一個
-commit 清除 opt-in／marker，因此**重裝（uninstall/reinstall）或資料還原**後若
-舊的 `bbc_preactivation_optin=true` 仍殘留，Hook 會視為已同意而開閘；這是
-remote-prefs 生命週期與 reinstall 語意的已知限制，不是資料安全保證。目前沒有已驗證的
+commit 清除 opt-in／marker，因此**若資料還原或卸載 wipe 未如預期而讓
+舊的 `bbc_preactivation_optin=true` 殘留**，Hook 會視為已同意而開閘；這是
+remote-prefs 生命週期與 reinstall 語意的已知限制，不是資料安全保證。
+`docs/TAB7_BBC_INJECTION_PLAN.md` 是舊規劃文件，其 `pm clear`／卸載 wipe
+描述需重新確認，不是現行保證。目前沒有已驗證的
 App 內撤回路徑：使用者明確 OFF 只會寫入 runtime=false 並在同一 commit 清除 pending
-標記，同意鍵保留；若 classification＋migration marker 殘留，legacy 授權仍可能生效。
+標記，同意鍵保留；若 classification＋migration marker 殘留，legacy 授權仍可能生效
+（實際效應仍受 runtime opt-out 約束：成功持久化的 OFF 仍會關閉最終效應；此處指同意本身未被撤回）。
 同意鍵位於 LSPosed daemon 側的 remote prefs（不是 App 私有資料），其生命週期仍
-DEVICE-UNVERIFIED（`docs/TAB7_BBC_INJECTION_PLAN.md` 註記 `pm clear` 不清 daemon 側
-prefs、卸載才 wipe，尚未實機驗證），不能保證清除 App 資料即可撤回同意。
-分類鍵本身永遠不能撤銷同意。
+DEVICE-UNVERIFIED，不能保證清除 App 資料即可撤回同意；以上為生命週期描述，
+不是撤回操作建議。分類鍵本身永遠不能撤銷同意。
 
 ## 破壞性變更與 key 穩定性
 
@@ -175,6 +177,15 @@ breaking-change-sensitive keys。**重命名任何一個或其值都會放棄已
   授權與效應仍可能不一致。因此**不能**宣稱「Hook 一定不提前生效」，也**不能**宣稱
   「App 重啟一定自癒」；重啟只是重新讀取，不保證回到重新詢問，hook 行程的快取亦可能
   落後。這是同意 UX 的可觀測限制，不據此宣稱已修正或資料安全。
+- **已知殘餘風險（P3-1／P3-STAMP-1／P3-CB-1，未修）**：未持久化的 OFF
+  （runtime commit 回 Unknown）在行程死亡後，若 `bbc_enable_pending` 仍在，
+  cold-start coherent resync 可能補寫一次 ON，把該 OFF 反轉；這是同意生命週期的
+  殘餘風險（durable OFF epoch 未實作，以免破壞 R5-04／R6-02 的 OFF-wins 語意）。
+  `BbcToggleRuntimeState.applyOutcome` 在 `session==null` 的 Unknown 會把較新
+  session stamp 覆寫為 null（保守歸屬；未改以免把無法歸屬的結果錯記到舊 session）。
+  `executeConsentWrite` 的 UI callback 傳原始 commit outcome；若 holder 因
+  session／generation 不匹配而記為 Unknown，callback 仍可能是 Confirmed
+  （授權仍以 holder 為準，`driveConsumerEnable` 會因非 owner 而不寫入）。
 - **SEC-F1（誠實揭露）**：hook 行程的 `RemotePreferences` `mMap` 是一次性快取
   （API 102 無跨行程推送）。停用或撤回同意可能要到被 hook 的行程重啟（或開機）
   後才會被觀察到；不得宣稱即時生效，也不保證 60 秒內或下一次 poll 看到新值。

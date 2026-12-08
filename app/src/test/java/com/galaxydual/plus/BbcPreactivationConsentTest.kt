@@ -195,6 +195,19 @@ class BbcPreactivationConsentTest {
         assertFalse("cancel must never claim an effect toggle", cancel.contains("onToggle("))
         assertFalse("cancel must never fabricate an OFF via a raw checkbox set",
             cancel.contains("toggle.isChecked = false"))
+        // P3-UI-2: a superseded dialog intent must still clear its pending UI
+        // and re-render, without abandoning a queued OFF.
+        val supersededBranch = cancel
+            .substringAfter("if (!consentHolder.isActiveIntent(seq))")
+            .substringBefore("return")
+        assertTrue("a superseded dialog must clear the pending presentation",
+            supersededBranch.contains("setConsentPending(false)") &&
+                supersededBranch.contains("dismissBbcConsentDialogSilently()") &&
+                supersededBranch.contains("renderToggle()"))
+        assertTrue("a superseded dialog must not keep a stale ON fallback (P3-UI-3)",
+            supersededBranch.contains("pendingIntentChecked = if (pendingOff) false else null"))
+        assertFalse("the superseded branch must never abandon a queued OFF",
+            supersededBranch.contains("abandonLatestUserIntent"))
 
         val failed = block(main, "fun markPreactivationOptInFailed(")
         assertTrue("failure must be rendered as Unknown", failed.contains("BbcEffectStatus.Unknown"))

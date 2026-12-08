@@ -524,6 +524,9 @@ class BbcActivationConsentStateMachineTest {
             assertFalse("consent read must not run on Main", readThread == mainThread)
             h.dispose()
         } finally {
+            // Latch finally: never leave the blocked consent worker waiting
+            // when an assertion above fails.
+            release.countDown()
             appScope.cancel()
             io.close()
         }
@@ -573,6 +576,9 @@ class BbcActivationConsentStateMachineTest {
             assertEquals("no dialog state mutation on a disposed UI", listOf(seq), h.dialogsShown)
             assertEquals(checkedAtTeardown, h.lastSettledChecked)
         } finally {
+            // Latch finally: never leave the blocked consent worker waiting
+            // when an assertion above fails.
+            release.countDown()
             appScope.cancel()
             io.close()
         }
@@ -856,6 +862,80 @@ class BbcActivationConsentStateMachineTest {
         testScheduler.advanceUntilIdle()
         assertEquals(BbcActivationConsentState.Granted, coldHolder.currentState())
         assertTrue("a durable user OFF must never be reversed on cold start", coldCommits.isEmpty())
+    }
+
+    /**
+     * Security P3-1 (PINNED, not fixed): a user OFF whose runtime commit fails
+     * (Unknown) leaves `bbc_enable_pending=true` behind. After process death a
+     * cold-start coherent read sees optin=true + marker=true + Granted and the
+     * resync writes ONE enable, reversing the unpersisted OFF. The durable OFF
+     * epoch that would fix this is a consent-lifecycle change (R5-04/R6-02
+     * OFF-wins semantics); this test pins the residual risk disclosed in the
+     * ADR/release notes instead.
+     */
+    @Test
+    fun grantThenFailedOffThenColdStart_resyncMayReenable() = runTest {
+        val durable = ColdStartDurable()
+        val sequence = AtomicLong(0L)
+        val holder = BbcActivationConsentHolder(sequence)
+        val runtime = BbcToggleRuntimeState(initialConfirmed = false, sequence = sequence)
+        holder.onServiceGenerationChanged(1L)
+        holder.resolve(durable.read(1L))
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = runtime,
+            // Every runtime write fails: the grant's effect enable cannot clear
+            // the marker, and the user's OFF cannot clear it either.
+            commit = { BbcWriteOutcome.Unknown },
+            io = dispatcher,
+            consentCommitAt = { generation ->
+                durable.optIn = true
+                durable.pending = true
+                BbcConsentWriteResult(BbcWriteOutcome.Confirmed(true), generation)
+            },
+            consentRead = { generation -> durable.read(generation) },
+            consentHolder = holder,
+        )
+        val h = harness(holder, coordinator)
+
+        h.userToggle(true)
+        h.accept()
+        testScheduler.advanceUntilIdle()
+        assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+        assertTrue("the failed enable leaves the pending marker", durable.pending)
+
+        h.userToggle(false)
+        testScheduler.advanceUntilIdle()
+        assertTrue("an Unknown OFF must not clear the pending marker", durable.pending)
+        h.dispose()
+
+        // Process death: a NEW holder/coordinator reads optin+marker+Granted.
+        val coldSequence = AtomicLong(0L)
+        val coldHolder = BbcActivationConsentHolder(coldSequence)
+        val coldRuntime = BbcToggleRuntimeState(initialConfirmed = false, sequence = coldSequence)
+        coldHolder.onServiceGenerationChanged(2L)
+        coldHolder.resolve(durable.read(2L))
+        val coldCommits = mutableListOf<Boolean>()
+        val coldScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { coldScope.cancel() }
+        val coldCoordinator = BbcToggleCoordinator(
+            scope = coldScope, state = coldRuntime,
+            commit = { value -> coldCommits.add(value); BbcWriteOutcome.Confirmed(value) },
+            io = dispatcher,
+            consentCommitAt = { generation -> BbcConsentWriteResult(BbcWriteOutcome.Unknown, generation) },
+            consentRead = { generation -> durable.read(generation) },
+            consentHolder = coldHolder,
+        )
+        coldCoordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+        assertEquals(BbcActivationConsentState.Granted, coldHolder.currentState())
+        assertEquals(
+            "PINNED RESIDUAL RISK: an unpersisted OFF may be reversed by cold-start resync",
+            listOf(true),
+            coldCommits,
+        )
     }
 
     /**

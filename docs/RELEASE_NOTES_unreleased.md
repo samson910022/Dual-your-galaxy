@@ -25,12 +25,18 @@ BBC 注入效應現在是四層 AND：
   或 bind commit 持續失敗，則在沒有新的明確 opt-in 時，注入維持 OFF**：草稿 bytes 不被當成 legacy 同意，
   沒有 App 的 `Confirmed` 分類＋標記就沒有可讀的授權證據（刻意 fail-closed）。
 - **已明確 opt-out 者**：`dual_policy/bbc_injection_enabled=false` 仍最高優先關閉，無需動作。
-- **讀取失敗**：任一鍵讀取失敗、timeout、contention、clock/CAS 例外一律 fail-closed
-  （效應 OFF），且不寫任何 migration marker、不碰政策草稿。短暫不可用只是效應暫停，
-  不是政策縮減。
+- **讀取失敗（分兩層）**：
+  - **同意／opt-out 閘**（`bbc_preactivation_optin`、`install_classification`／
+    `bbc_legacy_migrated`、`bbc_injection_enabled`、coherent snapshot 本身）讀取失敗、
+    timeout、contention、clock/CAS 例外一律 fail-closed：該閘關閉，不寫任何 migration
+    marker、不碰政策草稿。
+  - **政策清單**（`extra_whitelist_packages`／`extra_whitelist_version`）讀取失敗時，
+    Hook 會在 `BBC_STICKY_MAX_AGE_MS`（30 分鐘）內沿用 sticky last-good（有界降解，
+    **不是**「效應暫停」），超過即回空；Hook 仍不寫任何 key、不碰政策草稿。
+    詳 `docs/HOOK.md` §1.1。
 - `BBC_AVAILABLE_APPS_INJECTION=true` 現在只是 compile-time 緊急開關；
   `bbc_injection_enabled` 鍵缺席不再當作「預設開」的依據（缺席只表示沒有明確 opt-out，
-  新安裝仍須 opt-in），讀取失敗一律 fail-closed。
+  新安裝仍須 opt-in），此 opt-out 閘讀取失敗一律 fail-closed。
 
 ## 遷移通知
 
@@ -38,7 +44,7 @@ BBC 注入效應現在是四層 AND：
    已知狀態，且不對 Hook 效應作宣稱。
 2. 既有安裝（升級前已有政策草稿）：必須先開啟 owner App 至少一次。bind 時由 owner App
    分類，並在其可寫入的 `XposedService` remote-prefs 通道以 `install_classification`
-   ＋一次性 `bbc_legacy_migrated` 在同一 forced commit 完成遷移，規則值不變、
+   ＋一次性 `bbc_legacy_migrated` 在同一 forced commit 完成遷移，政策草稿值不變、
    無需使用者額外同意動作；Hook 唯讀，不聲稱 Hook 端完成任何寫入。
    **若 App 未開啟或該 commit 一直失敗，則在沒有新的明確 opt-in 時，注入維持 OFF（刻意 fail-closed，
    不從草稿 bytes 推斷 legacy 同意）**。
@@ -51,8 +57,10 @@ BBC 注入效應現在是四層 AND：
    之後若 fresh bind/resync 的權威 coherent 讀取確認 optin 與 `bbc_enable_pending` 確實已落盤，
    App 可能只補寫一次 effect enable 來完成先前已接受的 ON；若要維持關閉請明確按 OFF
    （OFF 在同一 commit 清除 pending 標記）。
-5. `bbc_preactivation_optin`、`bbc_legacy_migrated` 與 `install_classification` 是
-   breaking-change-sensitive keys，**不得改名**（改名等同放棄同意與遷移狀態）。
+5. `bbc_preactivation_optin`、`bbc_legacy_migrated`、`install_classification`
+   與 app-only 的 `bbc_enable_pending` 是 breaking-change-sensitive keys，**不得改名**
+   （改名等同放棄同意與遷移狀態；`bbc_enable_pending` 改名只會失去 pending-enable 收斂，
+   方向是 fail-closed，不會因此多開效應）。
 
 ## 限制與誠實揭露
 
@@ -62,10 +70,19 @@ BBC 注入效應現在是四層 AND：
   `mMap` 是一次性快取（API 102 無跨行程推送），停用或撤回同意可能要到被 hook 的
   行程重啟（或開機）後才被觀察到，不得宣稱即時生效。目前沒有已驗證的 App 內撤回
   路徑：明確 OFF 只寫 `runtime=false` 並在同一 commit 清除 pending 標記，同意鍵保留；
-  若 classification＋migration marker 殘留，legacy 授權仍可能生效。同意鍵位於 LSPosed
+  若 classification＋migration marker 殘留，legacy 授權仍可能生效，但實際效應仍受
+  runtime opt-out 約束（成功持久化的 OFF 仍會關閉最終效應；此處指同意本身未被撤回）。同意鍵位於 LSPosed
   daemon 側 remote prefs（非 App 私有資料），生命週期仍 DEVICE-UNVERIFIED
-  （`docs/TAB7_BBC_INJECTION_PLAN.md` 註記 `pm clear` 不清、卸載才 wipe，尚未實機
-  驗證），不能保證清除 App 資料即可撤回同意。
+  （`docs/TAB7_BBC_INJECTION_PLAN.md` 為舊規劃文件，其 `pm clear`／卸載 wipe 描述需
+  重新確認，不是現行保證），不能保證清除 App 資料即可撤回同意。以上為生命週期描述，
+  不是撤回操作建議。
+- **已知殘餘風險（P3-1／P3-STAMP-1／P3-CB-1，未修）**：若使用者 OFF 的 runtime
+  commit 失敗（Unknown）且 `bbc_enable_pending` 仍在，行程死亡後的 cold-start
+  resync 可能補寫一次 ON，反轉該未持久化 OFF；durable OFF epoch 未實作，以免破壞
+  R5-04／R6-02 的 OFF-wins 語意。另有兩項已知限制：無 session 的 Unknown 會把較新
+  session stamp 覆寫為 null；callback 可能收到原始 outcome，UI 顯示仍由 holder
+  state 決定（授權以 holder 為準）。這些都不是即時跨行程保證，也不是
+  #75 防護。
 - `POLICY_KEY_EXTRA_VERSION`（`extra_whitelist_version`）損毀／讀取失敗時，Hook 的
   單一 coherent snapshot 整份 fail-closed，BBC 注入維持 OFF，直到該鍵被修復且
   後續讀取成功為止（C3）；非空草稿不能繞過這個 fail-closed。此 fail-closed 不是

@@ -432,6 +432,7 @@ class GalaxyApp : Application(), XposedServiceHelper.OnServiceListener {
      * channel always fails closed). The returned instance is bound into the
      * [BbcIoSession] and its identity is stamped on every later read/write.
      */
+    @androidx.annotation.VisibleForTesting
     internal var bbcClassificationPrefsProvider: (XposedService) -> SharedPreferences? = { service ->
         val owner = try {
             userIdFromUid(Process.myUid()) == 0

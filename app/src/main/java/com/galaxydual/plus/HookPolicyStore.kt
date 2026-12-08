@@ -713,7 +713,6 @@ class HookPolicyStore(
     // The migration marker completes the opt-in/classification pair: the app
     // must not authorize Legacy on PRE_UPGRADE_EXISTING without it.
     // Direct-injected test backends default to absent / unreadable.
-    private val readBbcInstallClassificationRaw: () -> String? = { null },
     private val readBbcPreactivationOptinAuthoritativeRaw: () -> Boolean? = { null },
     // Final fixer: the migration marker is a SECOND durable proof for a genuine
     // upgrade (PRE_UPGRADE_EXISTING). Like the opt-in key, read it with
@@ -812,6 +811,11 @@ class HookPolicyStore(
     // "NOT opted in" — the hook's new-install effect gate stays closed. A key
     // explicitly written false is likewise not opted in. CancellationException
     // stays an interruption (same contract as isBbcInjectionEnabled).
+    //
+    // TEST-ONLY (no production caller): exercised by
+    // HookPolicyStorePreactivationTest and a source-shape check; production
+    // reads consent through the generation-stamped BbcIoSession path.
+    @androidx.annotation.VisibleForTesting
     fun isBbcPreactivationOptIn(): Boolean = try {
         loadBbcPreactivationOptinRaw() ?: false
     } catch (ce: CancellationException) {
@@ -888,20 +892,15 @@ class HookPolicyStore(
         BbcWriteOutcome.Unknown
     }
 
-    // PR #90 Phase C: authoritative durable classification read. Null = absent
-    // or unreadable (unresolved); never inferred from current packages/version.
-    internal fun readBbcInstallClassification(): String? = try {
-        readBbcInstallClassificationRaw()
-    } catch (ce: CancellationException) {
-        throw ce
-    } catch (_: Throwable) {
-        null
-    }
-
     // PR #90 Phase C: authoritative opt-in read. Uses `contains()` so an absent
     // key is a definite false and a read failure is null. This is NOT used as a
     // grant source by itself: the holder only accepts it from the current
     // service generation and never lets it clear a durable Unknown fence.
+    //
+    // TEST-ONLY (no production caller): exercised by
+    // HookPolicyStorePreactivationTest; production goes through the
+    // generation-stamped BbcIoSession read.
+    @androidx.annotation.VisibleForTesting
     internal fun readBbcPreactivationOptInAuthoritative(): Boolean? = try {
         readBbcPreactivationOptinAuthoritativeRaw()
     } catch (ce: CancellationException) {
@@ -912,7 +911,12 @@ class HookPolicyStore(
 
     // Final fixer: authoritative migration-marker read, mirroring the opt-in
     // read above. `contains()` => absent is a definite false; a read failure is
-    // null and never authorizes Legacy. Only used by the app consent resync.
+    // null and never authorizes Legacy. The app consent resync reads the
+    // coherent snapshot instead.
+    //
+    // TEST-ONLY (no production caller): exercised by
+    // HookPolicyStorePreactivationTest.
+    @androidx.annotation.VisibleForTesting
     internal fun readBbcLegacyMigratedAuthoritative(): Boolean? = try {
         readBbcLegacyMigratedAuthoritativeRaw()
     } catch (ce: CancellationException) {
@@ -1789,25 +1793,6 @@ fun remoteHookPolicyStore(
                     throw ce
                 } catch (_: Throwable) {
                     false
-                }
-            }
-        },
-        readBbcInstallClassificationRaw = {
-            val prefs = resolvePrefs()
-            if (prefs == null) {
-                null
-            } else {
-                try {
-                    if (!prefs.contains(PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION)) {
-                        null
-                    } else {
-                        prefs.getString(PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION, null)
-                            ?: throw IllegalStateException("classification key present but unreadable")
-                    }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    null
                 }
             }
         },

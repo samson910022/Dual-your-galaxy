@@ -247,7 +247,18 @@ internal class BbcConsentTestHarness(
 
     /** Cancel/back/outside/show-failure: zero writes, prior value restored. */
     fun cancel(seq: Long = activeSeq) {
-        if (!alive || !holder.isActiveIntent(seq) || seq == 0L) return
+        if (!alive || seq == 0L) return
+        if (!holder.isActiveIntent(seq)) {
+            // Mirror MainActivity P3-UI-2/P3-UI-3: a superseded dialog still
+            // clears its pending presentation, never abandons a queued OFF, and
+            // must not keep a stale ON fallback.
+            dialogPending = false
+            controller.setConsentPending(false)
+            val pendingOff = coordinator.state.latestIntentProjectedValue() == false
+            pendingIntentChecked = if (pendingOff) false else null
+            renderToggle()
+            return
+        }
         activeSeq = holder.supersedeActiveIntent()
         dialogPending = false
         controller.setConsentPending(false)

@@ -913,6 +913,30 @@ class GalaxyAppTest {
     }
 
     /**
+     * Final test review Medium: identity wiring, not just the AtomicLong
+     * `require`. A DIFFERENT holder sharing the same AtomicLong would pass the
+     * constructor's sequence check, so pin the exact instances.
+     */
+    @Test
+    fun bbcToggleCoordinator_reusesAppScopedHolderAndSequence() {
+        assertSame(
+            "the coordinator must reuse the app-scoped consent holder",
+            app.bbcActivationConsentHolder,
+            app.bbcToggleCoordinator.consentHolder,
+        )
+        assertSame(
+            "the coordinator must reuse the app-scoped runtime state",
+            app.bbcToggleRuntimeState,
+            app.bbcToggleCoordinator.state,
+        )
+        assertSame(
+            "runtime state and consent holder must share ONE AtomicLong",
+            app.bbcToggleRuntimeState.sequence,
+            app.bbcActivationConsentHolder.sequence,
+        )
+    }
+
+    /**
      * E3: onServiceDied must never acquire versionCommitLock on the service
      * callback thread. We hold that monitor on another thread and assert the
      * death callback returns promptly AND has already bumped the generation.

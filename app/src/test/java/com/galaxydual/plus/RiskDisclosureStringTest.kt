@@ -32,9 +32,9 @@ class RiskDisclosureStringTest {
     // locales must carry this honest sentence and none may carry the old false
     // "missing key is no longer treated as enabled" claim.
     private val honestAbsentKeySentence = mapOf(
-        "values" to "執行期偏好鍵缺席只表示沒有明確 opt-out、不再是「預設開」的依據；新安裝仍須明確 opt-in 才會生效，任何讀取失敗則 fail-closed（關閉）。",
-        "values-b+zh+Hant" to "執行期偏好鍵缺席只表示沒有明確 opt-out、不再是「預設開」的依據；新安裝仍須明確 opt-in 才會生效，任何讀取失敗則 fail-closed（關閉）。",
-        "values-en" to "An absent runtime opt-out key only means there is no explicit opt-out and is no longer a basis for default on; new installs still require an explicit opt-in before the effect applies, and read failures fail closed (OFF).",
+        "values" to "執行期偏好鍵缺席只表示沒有明確 opt-out、不再是「預設開」的依據；新安裝仍須明確 opt-in 才會生效；runtime／同意閘鍵讀取失敗則 fail-closed（關閉），政策清單讀取失敗則最多 30 分鐘沿用 last-good。",
+        "values-b+zh+Hant" to "執行期偏好鍵缺席只表示沒有明確 opt-out、不再是「預設開」的依據；新安裝仍須明確 opt-in 才會生效；runtime／同意閘鍵讀取失敗則 fail-closed（關閉），政策清單讀取失敗則最多 30 分鐘沿用 last-good。",
+        "values-en" to "An absent runtime opt-out key only means there is no explicit opt-out and is no longer a basis for default on; new installs still require an explicit opt-in before the effect applies; runtime/consent gate read failures fail closed (OFF), while a failed policy-list read serves last-good for at most 30 minutes.",
     )
     private val falseAbsentKeyClaims = listOf(
         "執行期偏好鍵缺席不再視為啟用",
@@ -73,17 +73,12 @@ class RiskDisclosureStringTest {
     // R5-05: owner first-bind prerequisite for an existing install — the BBC
     // effect stays OFF until the owner App has been opened at least once and
     // its bind-time classification/migration commit is Confirmed.
+    // G-02: pin the COMPLETE qualified first-bind sentence (not just an
+    // isolated fragment), so dropping either half fails the test.
     private val honestOwnerFirstBindHint = mapOf(
-        "values" to "升級後既有安裝的 BBC 效應維持 OFF，直到 owner App 至少被開啟一次、且其 bind 時的分類／遷移提交為 Confirmed。",
-        "values-b+zh+Hant" to "升級後既有安裝的 BBC 效應維持 OFF，直到 owner App 至少被開啟一次、且其 bind 時的分類／遷移提交為 Confirmed。",
-        "values-en" to "After upgrading, the BBC effect of an existing install stays OFF until the owner App has been opened at least once and its bind-time classification/migration commit is Confirmed.",
-    )
-    // N3: the first-bind sentence must be qualified by the opt-in exception
-    // (an explicit opt-in can open the effect before the owner App binds).
-    private val honestOwnerFirstBindOptInQualifier = mapOf(
-        "values" to "在沒有新的明確 opt-in 之前",
-        "values-b+zh+Hant" to "在沒有新的明確 opt-in 之前",
-        "values-en" to "A new explicit opt-in can open it earlier",
+        "values" to "在沒有新的明確 opt-in 之前，升級後既有安裝的 BBC 效應維持 OFF，直到 owner App 至少被開啟一次、且其 bind 時的分類／遷移提交為 Confirmed。",
+        "values-b+zh+Hant" to "在沒有新的明確 opt-in 之前，升級後既有安裝的 BBC 效應維持 OFF，直到 owner App 至少被開啟一次、且其 bind 時的分類／遷移提交為 Confirmed。",
+        "values-en" to "After upgrading, the BBC effect of an existing install stays OFF until the owner App has been opened at least once and its bind-time classification/migration commit is Confirmed. A new explicit opt-in can open it earlier.",
     )
 
     private fun resFile(locale: String): File {
@@ -267,12 +262,8 @@ class RiskDisclosureStringTest {
         for (locale in locales) {
             val text = maps.getValue(locale).getValue("risk_details_full")
             assertTrue(
-                "$locale risk_details_full must disclose the owner first-bind prerequisite",
+                "$locale risk_details_full must disclose the qualified owner first-bind prerequisite",
                 text.contains(honestOwnerFirstBindHint.getValue(locale)),
-            )
-            assertTrue(
-                "$locale risk_details_full must qualify the first-bind prerequisite with the opt-in exception",
-                text.contains(honestOwnerFirstBindOptInQualifier.getValue(locale)),
             )
             assertTrue("$locale must keep the #75 caveat", text.contains("issue #75"))
         }

@@ -2634,13 +2634,6 @@ class MainActivity : ComponentActivity() {
             label
         }
 
-    // PR #74 G1: the store handed to DualViewModel is created inline in
-    // DualViewModelFactory (no Activity-side field). A fresh binding over the
-    // SAME provider/group is equivalent — libxposed caches one SharedPreferences
-    // instance per group — and leaves the VM/policy write path untouched.
-    private fun bbcPolicyStore(): HookPolicyStore =
-        remoteHookPolicyStore { GalaxyApp.remotePreferences(PolicySource.POLICY_PREFS_NAME) }
-
     // PR #74 G1: BBC injection opt-out UI. Programmatic views (same pattern as
     // the rest of this Activity, no new layout resource). The summary states
     // honestly that this may need a hook-process restart or a reboot and is NOT
@@ -2876,7 +2869,24 @@ class MainActivity : ComponentActivity() {
         // value with ZERO writes, invalidate the intent so a late commit result
         // is dropped, and make NO claim about the hook effect.
         fun cancelPreactivationOptIn(seq: Long) {
-            if (isFinishing || isDestroyed || !consentHolder.isActiveIntent(seq)) return
+            if (isFinishing || isDestroyed) return
+            if (!consentHolder.isActiveIntent(seq)) {
+                // P3-UI-2: this dialog intent was superseded (e.g. the Activity
+                // was rebuilt). Never abandon or drop a queued OFF, but do not
+                // leave the stale pending UI frozen on the old ON either: clear
+                // the pending presentation and re-render from the current
+                // effect/intent state.
+                consentDialogPending = false
+                bbcToggleController?.setConsentPending(false)
+                dismissBbcConsentDialogSilently()
+                // P3-UI-3: mirror the active branch. Keeping a stale `true`
+                // fallback here would repaint the checkbox ON when the queued
+                // OFF is later acknowledged (Confirmed(false) projects null).
+                val pendingOff = app.bbcToggleRuntimeState.latestIntentProjectedValue() == false
+                pendingIntentChecked = if (pendingOff) false else null
+                renderToggle()
+                return
+            }
             // App-scoped supersession: invalidate the dialog intent even when a
             // rebuilt Activity's local field was never set, so a late accept or
             // a replayed enable cannot override this cancel.
