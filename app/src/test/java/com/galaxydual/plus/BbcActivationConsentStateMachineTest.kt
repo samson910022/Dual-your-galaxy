@@ -266,13 +266,24 @@ class BbcActivationConsentStateMachineTest {
         )
         assertEquals(BbcActivationConsentState.Initializing, holder.currentState())
 
-        // MIGRATED opens without a marker, but only once the App has confirmed
-        // the durable classification for this generation.
+        // SEC-F2: the reserved MIGRATED value needs the durable marker too
+        // (same rule as the Hook gate), even once the App has confirmed the
+        // classification for this generation.
         holder.markInstallClassificationConfirmed(1L)
         holder.resolve(
             read(
                 1L, optIn = false,
                 classification = PolicySource.INSTALL_CLASSIFICATION_MIGRATED,
+                migrated = null,
+                runtime = true,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Initializing, holder.currentState())
+        holder.resolve(
+            read(
+                1L, optIn = false,
+                classification = PolicySource.INSTALL_CLASSIFICATION_MIGRATED,
+                migrated = true,
                 runtime = true,
             ),
         )
@@ -3152,7 +3163,10 @@ class BbcActivationConsentStateMachineTest {
                 coordinator.submitEffectRead()
                 done.countDown()
             }.start()
-            probeCompleted.set(done.await(2, TimeUnit.SECONDS))
+            // Generous real-thread handshake timeout: this is a hang guard,
+            // not a latency SLA. 10s keeps a loaded CI box from failing
+            // spuriously (the probe normally completes in microseconds).
+            probeCompleted.set(done.await(10, TimeUnit.SECONDS))
         }) { })
 
         releaseCommit.complete(Unit)

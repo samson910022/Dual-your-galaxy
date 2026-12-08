@@ -54,10 +54,6 @@ internal data class BbcCoherentPrefsSnapshot(
     fun preactivationPrefs(): BbcPreactivationPrefs =
         BbcPreactivationPrefs(optIn, classification, migrated)
 
-    /** Generation/fence signal: a Present version identifies the copy. */
-    val generation: Long?
-        get() = (versionBefore as? VersionProbeResult.Present)?.value
-
     companion object {
         fun failClosed(): BbcCoherentPrefsSnapshot = BbcCoherentPrefsSnapshot(
             optIn = null,

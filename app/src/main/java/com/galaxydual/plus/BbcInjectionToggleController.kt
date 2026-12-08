@@ -188,8 +188,10 @@ internal class BbcInjectionToggleController(
                         // D04: do NOT call onRestored(persistedValue) and do NOT
                         // claim a rollback. The CheckBox stays at the user's last
                         // intent; the holder/UI marks it as UNKNOWN instead.
-                        onUnknown?.invoke()
-                        onFailed?.invoke()
+                        // DOC-F09: ONE handler per Unknown. onUnknown owns the
+                        // richer message; onFailed is only the legacy fallback
+                        // for callers that never supplied onUnknown.
+                        if (onUnknown != null) onUnknown.invoke() else onFailed?.invoke()
                     }
                     // A superseded effect write never entered a commit: no
                     // rollback, no Unknown styling, no toast. The newer intent

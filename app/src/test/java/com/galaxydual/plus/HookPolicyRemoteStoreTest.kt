@@ -2322,6 +2322,26 @@ class HookPolicyRemoteStoreTest {
     }
 
     @Test
+    fun bbcInjectionDetailedWriteClearsEnablePendingMarkerInSameCommit() {
+        // DOC-F08: the legacy runtime setter must honour the SAME marker
+        // contract as setBbcRuntimeAndEnablePendingDetailed (one atomic commit
+        // for bbc_injection_enabled + bbc_enable_pending), otherwise a stale
+        // pending grant survives a legacy OFF.
+        val prefs = RecordingPrefs()
+        val store = remoteHookPolicyStore { prefs }
+        assertTrue(store.setBbcConsentGrantDetailed() is BbcWriteOutcome.Confirmed)
+        assertEquals(true, store.readBbcConsentAuthoritative().enablePending)
+
+        val commitsBefore = prefs.commitCalls
+        assertEquals(BbcWriteOutcome.Confirmed(false), store.setBbcInjectionEnabledDetailed(false))
+        assertEquals("runtime value + marker share ONE commit", commitsBefore + 1, prefs.commitCalls)
+
+        val snap = store.readBbcConsentAuthoritative()
+        assertEquals(false, snap.enablePending)
+        assertEquals(BbcRuntimePrefValue.FALSE, snap.runtime)
+    }
+
+    @Test
     fun bbcInjectionPreferenceFailuresAreBestEffortNeverThrow() {
         val prefs = RecordingPrefs()
         prefs.commitSucceeds = false

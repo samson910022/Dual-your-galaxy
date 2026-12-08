@@ -75,10 +75,22 @@ class BbcPreactivationGateTest {
     }
 
     @Test
-    fun migratedAndExplicitlyGrantedClassificationsOpen() {
-        for (marker in arrayOf(null, false, true)) {
-            assertTrue(bbcPreactivationGate(true, null, migratedClass, marker).effectOpen)
-            assertTrue(bbcPreactivationGate(true, null, granted, marker).effectOpen)
+    fun migratedAndExplicitlyGrantedClassificationsRequireTrustedMarker() {
+        // SEC-F2: reserved values with no live producer must not open the gate
+        // unconditionally. Same marker requirement as PRE_UPGRADE_EXISTING.
+        for (classification in arrayOf(migratedClass, granted)) {
+            for (marker in arrayOf(null, false)) {
+                assertFalse(
+                    "classification=$classification marker=$marker must fail closed",
+                    bbcPreactivationGate(true, null, classification, marker).effectOpen,
+                )
+            }
+            assertTrue(
+                "classification=$classification with a trusted marker opens",
+                bbcPreactivationGate(true, null, classification, true).effectOpen,
+            )
+            // An explicit opt-in remains the higher-priority authorization.
+            assertTrue(bbcPreactivationGate(true, true, classification, null).effectOpen)
         }
     }
 

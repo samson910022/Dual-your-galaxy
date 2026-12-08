@@ -681,15 +681,13 @@ class HookPolicyStore(
     // SEPARATE from the packages/version single-commit and the poison/seqlock
     // machinery: a boolean preference cannot corrupt the policy draft snapshot.
     // The BBC key is outside the draft poison/commit fence on purpose.
-    // Direct-injected test backends default to "absent" (read => default true,
-    // write => false unless a backend is supplied).
+    // Direct-injected test backends default to "absent" (read => default true).
     //
-    // PR #74 R3-1: saveBbcEnabledRaw's Boolean is a WRITE ACK, not a value read:
-    // false => UNKNOWN (BbcWriteOutcome.Unknown), never "the old value is still
-    // in force" — the caller's local RemotePreferences mMap may be optimistically
-    // polluted with the new value even though the commit did not persist.
+    // DOC-F08: there is deliberately NO standalone saveBbcEnabledRaw seam any
+    // more. Every runtime preference write goes through
+    // saveBbcRuntimeAndPendingRaw below, so the app-only enable-pending marker
+    // is cleared in the SAME commit on every path (legacy wrapper included).
     private val loadBbcEnabledRaw: () -> Boolean? = { null },
-    private val saveBbcEnabledRaw: (Boolean) -> Boolean = { false },
     // PR5 Phase B2 (#80): pre-activation consent (dual_policy/bbc_preactivation_optin).
     // Deliberately a SEPARATE single-key boolean seam from bbc_injection_enabled:
     // the hook reads it as the real "new install = OFF until consent" gate.
@@ -794,23 +792,20 @@ class HookPolicyStore(
     // must NEVER be treated as "restored to the old value". The BBC opt-out is
     // NOT a Samsung cold-start deletion guard (issue #75).
     //
+    // DOC-F08: this legacy seam now routes through the SAME atomic commit as
+    // setBbcRuntimeAndEnablePendingDetailed(enabled, pending = false), so it
+    // also clears the app-only enable-pending marker. Two write paths with
+    // different marker contracts would let a legacy toggle leave a stale
+    // pending grant behind.
+    //
     // Best-effort like the legacy wrapper: every Throwable other than
     // CancellationException maps to Unknown and is swallowed. CancellationException
     // is deliberately preserved as an interruption (not a write outcome); the
     // app-scoped BbcToggleCoordinator runs under a SupervisorJob so a cancellation
     // never surfaces as a failure toast. dispose() is UI-only (D05) and must not
     // cancel the shared actor or an in-flight commit.
-    internal fun setBbcInjectionEnabledDetailed(enabled: Boolean): BbcWriteOutcome = try {
-        if (saveBbcEnabledRaw(enabled)) {
-            BbcWriteOutcome.Confirmed(enabled)
-        } else {
-            BbcWriteOutcome.Unknown
-        }
-    } catch (ce: CancellationException) {
-        throw ce
-    } catch (_: Throwable) {
-        BbcWriteOutcome.Unknown
-    }
+    internal fun setBbcInjectionEnabledDetailed(enabled: Boolean): BbcWriteOutcome =
+        setBbcRuntimeAndEnablePendingDetailed(enabled, pending = false)
 
     // PR5 Phase B2 (#80): persisted pre-activation consent. Unlike the legacy
     // BBC opt-out (default true), an ABSENT key and ANY read failure mean
@@ -1695,13 +1690,11 @@ fun remoteHookPolicyStore(
         // PR #74 G1: BBC opt-out lives in the SAME dual_policy group but is a
         // standalone boolean key — it never enters the packages/version atomic
         // commit nor the poison/seqlock fence (those protect the draft snapshot
-        // only). service absent => read default true / write false. CE propagates.
+        // only). service absent => read default true. CE propagates.
         //
-        // PR #74 R3-1: saveBbcEnabledRaw's false means UNKNOWN, not "the old
-        // value survived": RemotePreferences may have flushed the optimistic
-        // local mMap before the binder failed, so the caller can read back the
-        // new value even though nothing persisted. The tri-state mapping lives
-        // in HookPolicyStore.setBbcInjectionEnabledDetailed().
+        // DOC-F08: the write side is saveBbcRuntimeAndPendingRaw below (one
+        // atomic commit for the runtime value + enable-pending marker); the
+        // legacy setBbcInjectionEnabledDetailed() delegates there too.
         loadBbcEnabledRaw = {
             val prefs = resolvePrefs()
             if (prefs == null) {
@@ -1713,31 +1706,6 @@ fun remoteHookPolicyStore(
                     throw ce
                 } catch (_: Throwable) {
                     null
-                }
-            }
-        },
-        saveBbcEnabledRaw = { enabled ->
-            val prefs = resolvePrefs()
-            if (prefs == null) {
-                false
-            } else {
-                try {
-                    // Single-key atomic commit (never apply(): immediate
-                    // cross-process visibility of a user preference).
-                    // Defense in depth: serialize against the policy writer's
-                    // packages/version commit with the SAME process-wide lock.
-                    // A whole-map-commit libxposed implementation could
-                    // otherwise let a concurrent toggle commit drop the draft
-                    // (or vice versa). The policy writer itself is unchanged.
-                    synchronized(versionCommitLock) {
-                        prefs.edit()
-                            .putBoolean(PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED, enabled)
-                            .commit()
-                    }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    false
                 }
             }
         },
@@ -1928,8 +1896,15 @@ fun remoteHookPolicyStore(
                         return value
                     }
 
-                    // Version seqlock over the SAME copy, via the shared hook
-                    // probe contract. A corrupt / unreadable version fails the
+                    // Version seqlock over the SAME copy, using the same
+                    // before/after probe CONTRACT as the Hook. The code is
+                    // deliberately mirrored, not shared (DOC-F11): the Hook's
+                    // probe types are internal to :hook (and :hook must not
+                    // depend on :core, D1), while this copy must speak the
+                    // App's poison/evidence snapshot. Extracting a cross-module
+                    // helper would widen the Hook's public API for a P3
+                    // duplication; the parity test pins the contract instead.
+                    // A corrupt / unreadable version fails the
                     // whole snapshot, exactly like hook/BbcPreactivationPrefs.
                     fun probeVersionFromCopy(): VersionProbeResult = try {
                         probeVersion(object : VersionPrefsView {

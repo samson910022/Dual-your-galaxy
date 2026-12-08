@@ -24,12 +24,11 @@ internal interface BbcVersionedPrefsView {
 }
 
 // --- PR #74 G1: runtime BBC injection opt-out (framework-free seam) ---
-// Minimal view of the ONE boolean the legacy bounded helper needs, so JVM
+// Minimal view of the ONE boolean the legacy hybrid-rule pin needs, so JVM
 // tests can inject a fake (absent key / read throws) without an Android
 // runtime. Phase B production reads this key from the SAME coherent getAll()
-// copy as every other gate input (see BbcPreactivationHookReader); this seam
-// and readBbcInjectionEnabledBounded below are retained for framework-free
-// JVM pins of the hybrid rule's bounded-read contract.
+// copy as every other gate input (see BbcPreactivationHookReader); this seam is
+// retained for framework-free JVM pins of the hybrid rule's read contract.
 internal interface BbcInjectionPrefsView {
     fun getBoolean(key: String, defValue: Boolean): Boolean
 }
@@ -47,7 +46,7 @@ internal fun readBbcInjectionEnabled(view: BbcInjectionPrefsView): Boolean? = tr
     null
 }
 
-// --- D06 (PR#74 r3): bounded BBC gate pref read ---
+// --- D06 (PR#74 r3) / PR5 Phase B1 (#80): bounded BBC pref read ---
 // The raw adapter above is a synchronous SharedPreferences boolean lookup. On
 // the hooked caller thread an IPC/Binder stall could pin the thread for the
 // FULL duration of the stall (the later 50ms deadline only clamped the policy
@@ -63,31 +62,11 @@ internal fun readBbcInjectionEnabled(view: BbcInjectionPrefsView): Boolean? = tr
 // hybrid rule in bbcInjectionGateOpen consumes that distinction: a failed read
 // -> CLOSED since PR5 Phase A (#80), and a confirmed OFF inside
 // BBC_STICKY_MAX_AGE_MS also keeps the gate CLOSED (sticky).
+// Generic <T> since PR #90: the final coherent pre-activation read uses the
+// same wall-time mechanism (T = BbcCoherentPrefsSnapshot); the legacy Boolean?
+// opt-out read uses T = Boolean. One implementation, no drifting copies.
 // Framework-free and executor/reader injected so JVM tests exercise the real
-// wall-time path (see BbcGateBoundedWaitTest).
-internal fun readBbcInjectionEnabledBounded(
-    executor: java.util.concurrent.ExecutorService,
-    timeoutMs: Long,
-    read: () -> Boolean?,
-): Boolean? = try {
-    PolicyRefreshBudget.readBoundedValue(
-        reader = read,
-        timeoutMs = timeoutMs,
-        executor = executor,
-    )
-} catch (_: Throwable) {
-    null
-}
-
-// --- PR5 Phase B1 (#80) / PR #90 Phase A (P0): bounded pre-activation read ---
-// Same bounded-read mechanism as readBbcInjectionEnabledBounded: submit on a
-// caller-injected zero-queue executor with a REAL wall-time ceiling, so an IPC
-// stall can never pin the hooked caller. The worker is STRICTLY READ-ONLY
-// (snapshot read + Phase A decision); there is no marker write on the hot path
-// any more. null (timeout / task throw / submit contention / zero budget)
-// means "no usable result" -> fail closed. Framework-free and executor-injected
-// so JVM tests exercise the real wall-time path (see BbcPreactivationBoundedTest).
-// Never throws.
+// wall-time path (see BbcGateBoundedWaitTest / BbcPreactivationBoundedTest).
 internal fun <T> readBbcPreactivationBounded(
     executor: java.util.concurrent.ExecutorService,
     timeoutMs: Long,
@@ -111,36 +90,6 @@ internal fun bbcPreactivationDecisionOpen(
     compileTimeGate: Boolean,
     prefs: BbcPreactivationPrefs,
 ): Boolean = BbcPreactivationHookReader.effectOpen(compileTimeGate, prefs)
-
-// Final BBC effect AND, ordered so the compile-time emergency switch is judged
-// exactly ONCE:
-//   compileTimeGate (false => ZERO pref reads / ZERO marker writes, preserving
-//                    the historic zero-runtime-read pin)
-//   AND preactivationOpen (opt-in / legacy migration / migrated marker — the
-//                          Phase A decision on the bounded prefs snapshot)
-//   AND hybridOpen (legacy bbc_injection_enabled opt-out with sticky/CAS/clock
-//                   fail-closed; Phase A already made every failure CLOSED)
-// The hybrid gate also accepts a compileTimeGate; the production call site
-// passes `true` because this helper already owns the switch, so the same
-// constant is NOT ANDed twice. Every stage is lazy and Throwable-safe.
-internal inline fun bbcEffectGateOpen(
-    compileTimeGate: Boolean,
-    preactivationOpen: () -> Boolean,
-    hybridOpen: () -> Boolean,
-): Boolean {
-    if (!compileTimeGate) return false
-    val pre = try {
-        preactivationOpen()
-    } catch (_: Throwable) {
-        false
-    }
-    if (!pre) return false
-    return try {
-        hybridOpen()
-    } catch (_: Throwable) {
-        false
-    }
-}
 
 // Phase B (B3): production's FINAL BBC effect decision. Both stages are
 // evaluated from ONE coherent snapshot (one getAll() copy, one fence) so a
@@ -194,6 +143,42 @@ internal fun bbcCoherentEffectGateBounded(
     return bbcCoherentEffectDecision(true, snapshot, hybridOpen)
 }
 
+// SEC-F6: charge every segment of one bounded read to the SAME deadline
+// basis. [remainingBudget] is the outer call's remaining-time provider (same
+// t0 as its 50ms budget); this helper deliberately owns NO clock, so it cannot
+// grant a later segment a fresh budget. The capability probe gets
+// min(DEFAULT_STALL_BUDGET_MS, remaining); the actual read gets the remaining
+// time observed AFTER the probe (never the pre-probe value, never a fresh
+// total). A null probe (failed) or false (definitively not capable) fails the
+// whole read. An exhausted budget calls [onDeadlineExhausted] once per skip
+// arm and performs no probe/read.
+internal fun <T> readWithinSharedBudget(
+    remainingBudget: () -> Long,
+    probeCapability: (timeoutMs: Long) -> Boolean?,
+    read: (timeoutMs: Long) -> T?,
+    onDeadlineExhausted: () -> Unit = {},
+): T? {
+    fun remaining(): Long = try {
+        remainingBudget().coerceAtLeast(0L)
+    } catch (_: Throwable) {
+        0L
+    }
+    val rem0 = remaining()
+    if (rem0 <= 0L) {
+        onDeadlineExhausted()
+        return null
+    }
+    val capable = probeCapability(minOf(PolicyRefreshBudget.DEFAULT_STALL_BUDGET_MS, rem0))
+        ?: return null
+    if (!capable) return null
+    val rem1 = remaining()
+    if (rem1 <= 0L) {
+        onDeadlineExhausted()
+        return null
+    }
+    return read(rem1)
+}
+
 // R5-01: BBC policy composition used by bbcPolicy() (and pinned verbatim by the
 // JVM tests). The ENTRY clock sample is taken by the caller BEFORE this helper;
 // getBbc() samples the clock AGAIN inside itself, and those are two different
@@ -201,11 +186,13 @@ internal fun bbcCoherentEffectGateBounded(
 // let a healthy cache-clock sample serve cached/sticky Good without ever
 // reading the coherent consent/opt-out gate — an authorization bypass. So the
 // entry decision is made HERE, not smuggled through the gate provider:
-//   * entry clock untrusted + switch ON  -> explicit fail-closed path (drop
+//   * switch OFF (any clock)     -> Cleared(-1) with ZERO cache mutation
+//     (the historic gate-closed zero-touch invariant); the emergency switch is
+//     judged FIRST and the helper itself never relies on the gate provider to
+//     AND it a second time (SEC-F8);
+//   * entry clock untrusted + switch ON -> explicit fail-closed path (drop
 //     sticky, bump epoch, invalidate freshness, Unknown(emptySet()), ZERO
 //     coherent reads / policy reads / merge);
-//   * entry clock untrusted + switch OFF -> Cleared(-1) with ZERO cache mutation
-//     (the historic gate-closed zero-touch invariant);
 //   * entry clock healthy                -> getBbc() with the REAL coherent
 //     gate provider, unchanged (one bounded getAll snapshot, one bounded read).
 // No fake-open semantics exist anywhere on this path.
@@ -219,8 +206,11 @@ internal fun bbcPolicyWithEntryClock(
     deadlineMs: Long = -1L,
     reader: () -> Pair<Set<String>?, Long?>,
 ): EffectivePolicyCache.BbcPolicy {
+    // SEC-F8: the emergency switch is a property of THIS composition, not of
+    // the caller-supplied coherentGate. An OFF switch must be zero-touch even
+    // when a (buggy/test) provider would report OPEN.
+    if (!compileTimeGate) return EffectivePolicyCache.BbcPolicy.Cleared(-1L)
     if (!clockOk) {
-        if (!compileTimeGate) return EffectivePolicyCache.BbcPolicy.Cleared(-1L)
         return cache.failClosedEntryClockUntrusted()
     }
     return cache.getBbc(
@@ -1175,7 +1165,9 @@ class DualHook : XposedModule() {
             },
             followerGraceMs = graceAtEntry,
             deadlineMs = deadlineMs,
-            reader = { policyReadBbcVersioned() },
+            // SEC-F6: the versioned policy read is charged to the SAME outer
+            // 50ms basis as the coherent gate above (no fresh clock inside).
+            reader = { policyReadBbcVersioned(::remainingBudget) },
         )
     } catch (_: Throwable) {
         EffectivePolicyCache.BbcPolicy.Unknown(emptySet())
@@ -1366,58 +1358,45 @@ class DualHook : XposedModule() {
     }
 
     // Phase A P0 BBC versioned policy read (shared 50ms end-to-end budget):
-    // capability probe + single 50ms total + versioned prefs read. Maps
-    // capability-false to Unknown (null,null) — a missing capability is a
-    // failure for BBC (keep last-good), never an intentional clear (whitelist
-    // maps it to emptySet/cached; BBC must not shrink on it). Deadline
-    // exhaustion maps to Unknown as well (failed read => 5s cooldown +
-    // sticky). Contention propagates as PolicyRefreshContentionException so
-    // the BBC cache serves sticky WITHOUT renewing its cooldown (herd fix).
-    private fun policyReadBbcVersioned(): Pair<Set<String>?, Long?> {
-        val t0Sample = DeadlineBudget.sampleClock()
-        val t0 = t0Sample.nanos
-        val clockOk = t0Sample.clockOk
-        fun remainingMs(): Long = if (!clockOk) {
-            0L
-        } else try {
-            DeadlineBudget.remainingMs(t0, DeadlineBudget.nowNanos())
-        } catch (_: Throwable) {
-            0L
-        }
-        var rem = remainingMs()
-        if (rem <= 0) {
-            try {
-                deadlineExhaustedCount.incrementAndGet()
-            } catch (_: Throwable) {
-            }
-            return Pair(null, null)
-        }
-        val capTimeout = minOf(PolicyRefreshBudget.DEFAULT_STALL_BUDGET_MS, rem)
-        val capable = isRemoteCapable(capTimeout) ?: return Pair(null, null)
-        if (!capable) return Pair(null, null)
-        rem = remainingMs()
-        if (rem <= 0) {
-            try {
-                deadlineExhaustedCount.incrementAndGet()
-            } catch (_: Throwable) {
-            }
-            return Pair(null, null)
-        }
+    // capability probe + versioned prefs read, both charged to the SAME
+    // outer deadline basis [remainingBudget]. SEC-F6: this function samples NO
+    // clock of its own; the caller (bbcPolicy) passes the remaining time of the
+    // single 50ms budget that also bounds the coherent consent read, so the
+    // segments can never each obtain a fresh budget. Maps capability-false to
+    // Unknown (null,null) — a missing capability is a failure for BBC (keep
+    // last-good), never an intentional clear (whitelist maps it to
+    // emptySet/cached; BBC must not shrink on it). Deadline exhaustion maps to
+    // Unknown as well (failed read => 5s cooldown + sticky). Contention
+    // propagates as PolicyRefreshContentionException so the BBC cache serves
+    // sticky WITHOUT renewing its cooldown (herd fix).
+    private fun policyReadBbcVersioned(remainingBudget: () -> Long): Pair<Set<String>?, Long?> {
         // Gate-bounded versioned read: the gate only supports Set<String>?,
         // so the version travels via an AtomicReference set inside the
         // worker lambda (happens-before via Future.get).
         val versionHolder = AtomicReference<Long?>(null)
         val versionPresent = AtomicBoolean(false)
-        val pkgs: Set<String>? = policyRefreshGate.readBoundedOrThrow(
-            reader = {
-                val (p, v) = readRemotePrefsVersioned()
-                if (v != null) {
-                    versionHolder.set(v)
-                    versionPresent.set(true)
-                }
-                p
+        val pkgs: Set<String>? = readWithinSharedBudget(
+            remainingBudget = remainingBudget,
+            probeCapability = { timeoutMs -> isRemoteCapable(timeoutMs) },
+            read = { timeoutMs ->
+                policyRefreshGate.readBoundedOrThrow(
+                    reader = {
+                        val (p, v) = readRemotePrefsVersioned()
+                        if (v != null) {
+                            versionHolder.set(v)
+                            versionPresent.set(true)
+                        }
+                        p
+                    },
+                    timeoutMs = timeoutMs,
+                )
             },
-            timeoutMs = rem,
+            onDeadlineExhausted = {
+                try {
+                    deadlineExhaustedCount.incrementAndGet()
+                } catch (_: Throwable) {
+                }
+            },
         )
         if (pkgs == null) return Pair(null, null)
         val ver = if (versionPresent.get()) versionHolder.get() else null

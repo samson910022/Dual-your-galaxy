@@ -206,6 +206,29 @@ class BbcPreactivationBoundedTest {
 
     // ---- final effect AND: compile-time × preactivation × hybrid ----
 
+    // TEST-ONLY mirror of the historical pure AND composition (the production
+    // path is bbcCoherentEffectGateBounded -> bbcCoherentEffectDecision, covered
+    // below). Kept in the test source set so no production helper exists only
+    // for tests (DOC-F10); ordering semantics are pinned by the cases here.
+    private inline fun bbcEffectGateOpen(
+        compileTimeGate: Boolean,
+        preactivationOpen: () -> Boolean,
+        hybridOpen: () -> Boolean,
+    ): Boolean {
+        if (!compileTimeGate) return false
+        val pre = try {
+            preactivationOpen()
+        } catch (_: Throwable) {
+            false
+        }
+        if (!pre) return false
+        return try {
+            hybridOpen()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     @Test
     fun compileTimeClosed_shortCircuitsBothStages() {
         val preCalled = AtomicBoolean(false)

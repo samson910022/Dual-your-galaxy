@@ -33,7 +33,7 @@ class BbcGateBoundedWaitTest {
         val release = CountDownLatch(1)
         val executor = newGateExecutor("test-bbc-gate-ceiling")
         try {
-            val result = readBbcInjectionEnabledBounded(executor, DualHook.BBC_GATE_MAX_MS) {
+            val result = readBbcPreactivationBounded(executor, DualHook.BBC_GATE_MAX_MS) {
                 entered.countDown()
                 // Truly blocks the worker well past the ceiling (> 200ms).
                 release.await(2, TimeUnit.SECONDS)
@@ -56,7 +56,7 @@ class BbcGateBoundedWaitTest {
         // a completed read of OFF is false (confirmed), NOT null (failed).
         val executor = newGateExecutor("test-bbc-gate-fast")
         try {
-            val result = readBbcInjectionEnabledBounded(executor, DualHook.BBC_GATE_MAX_MS) { false }
+            val result = readBbcPreactivationBounded(executor, DualHook.BBC_GATE_MAX_MS) { false }
             assertEquals(false, result)
         } finally {
             executor.shutdownNow()
@@ -75,7 +75,7 @@ class BbcGateBoundedWaitTest {
                 nowMs = { nowMs.get() },
                 stickyState = state,
             ) {
-                readBbcInjectionEnabledBounded(executor, DualHook.BBC_GATE_MAX_MS) {
+                readBbcPreactivationBounded(executor, DualHook.BBC_GATE_MAX_MS) {
                     // The provider WOULD report OFF, but the worker stalls past
                     // the ceiling -> bounded read returns null (failed read),
                     // so the false value never reaches the gate.
@@ -124,7 +124,7 @@ class BbcGateBoundedWaitTest {
                 emptySet(),
                 bbcGateOpen = {
                     gate {
-                        readBbcInjectionEnabledBounded(executor, DualHook.BBC_GATE_MAX_MS) {
+                        readBbcPreactivationBounded(executor, DualHook.BBC_GATE_MAX_MS) {
                             release.await(2, TimeUnit.SECONDS)
                             false
                         }
@@ -157,7 +157,7 @@ class BbcGateBoundedWaitTest {
             assertTrue(occupied.await(1, TimeUnit.SECONDS))
 
             val startMs = System.nanoTime() / 1_000_000L
-            val result = readBbcInjectionEnabledBounded(executor, DualHook.BBC_GATE_MAX_MS) {
+            val result = readBbcPreactivationBounded(executor, DualHook.BBC_GATE_MAX_MS) {
                 readerCalled.set(true)
                 false
             }

@@ -270,17 +270,30 @@ class BbcAppHookParityTest {
     // ---- P2 review: missing classification parity tuples ---------------------
 
     @Test
-    fun explicitlyGrantedClassification_bothOpenWithoutMarker() {
-        val prefs = MapPrefs(mapOf(classKey to explicitlyGranted, runtimeKey to true))
-        val state = assertParity(prefs, confirmedClassification = true, expectedOpen = true)
+    fun explicitlyGrantedClassification_requiresMarkerOnBoth() {
+        // SEC-F2: a reserved classification alone no longer authorizes. Both
+        // sides stay closed without the trusted marker...
+        val noMarker = MapPrefs(mapOf(classKey to explicitlyGranted, runtimeKey to true))
+        val closed = assertParity(noMarker, confirmedClassification = true, expectedOpen = false)
+        assertEquals(BbcActivationConsentState.Initializing, closed)
+        // ...and both open with it.
+        val withMarker = MapPrefs(
+            mapOf(classKey to explicitlyGranted, markerKey to true, runtimeKey to true),
+        )
+        val state = assertParity(withMarker, confirmedClassification = true, expectedOpen = true)
         assertEquals(BbcActivationConsentState.Legacy(true), state)
         assertFalse(state.requiresConsentFor(true))
     }
 
     @Test
-    fun migratedClassification_bothOpenWithoutMarker() {
-        val prefs = MapPrefs(mapOf(classKey to migrated, runtimeKey to false))
-        val state = assertParity(prefs, confirmedClassification = true, expectedOpen = true)
+    fun migratedClassification_requiresMarkerOnBoth() {
+        val noMarker = MapPrefs(mapOf(classKey to migrated, runtimeKey to false))
+        val closed = assertParity(noMarker, confirmedClassification = true, expectedOpen = false)
+        assertEquals(BbcActivationConsentState.Initializing, closed)
+        val withMarker = MapPrefs(
+            mapOf(classKey to migrated, markerKey to true, runtimeKey to false),
+        )
+        val state = assertParity(withMarker, confirmedClassification = true, expectedOpen = true)
         assertEquals(BbcActivationConsentState.Legacy(false), state)
     }
 

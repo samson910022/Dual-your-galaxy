@@ -2682,8 +2682,9 @@ class MainActivity : ComponentActivity() {
         var pendingIntentChecked: Boolean? = null
         var consentDialogPending = false
         var restoring = false
-        // onUnknown (D04) and the legacy onFailed toast path can both fire for
-        // the same failed commit; dedupe the toast per user intent.
+        // Unknown presentations (the controller's onUnknown, a consent-I/O
+        // failure) share one deduped toast per user intent. The controller no
+        // longer fires onUnknown AND onFailed for the same commit (DOC-F09).
         var unknownToastShown = false
 
         // The ONE programmatic checkbox write. All other callers (both
@@ -2935,7 +2936,10 @@ class MainActivity : ComponentActivity() {
             // a later Confirmed(false) still win — OFF is never overwritten).
             onRestored = { renderToggle() },
             onUnknown = { markEffectUnknown() },
-            onFailed = { markEffectUnknown() }, // legacy failure Toast path, now the Unknown message
+            // Legacy fallback only: the controller fires onFailed just when no
+            // onUnknown handler was supplied (DOC-F09), so this never doubles
+            // the Unknown toast above.
+            onFailed = { markEffectUnknown() },
             onEffectStatus = { status ->
                 currentEffect = status
                 // The effect has acknowledged the user's intent; from now on

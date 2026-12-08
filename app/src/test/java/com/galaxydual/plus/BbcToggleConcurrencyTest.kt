@@ -228,7 +228,7 @@ class BbcToggleConcurrencyTest {
         testScheduler.advanceUntilIdle()
         assertEquals(0, sink.restored.size)
         assertEquals(1, sink.unknown)
-        assertEquals(1, sink.failures)
+        assertEquals("DOC-F09: onUnknown owns the message; onFailed is not doubled", 0, sink.failures)
         assertEquals(true, c.currentLastGood())
         assertNull("failed commit must clear confirmation", coordinator.state.confirmedOrUnknown)
         c.dispose()
@@ -276,7 +276,7 @@ class BbcToggleConcurrencyTest {
         // onUnknown marks the effect unverified, and lastGood stays confirmed.
         assertEquals(0, sink.restored.size) // no rollback
         assertEquals(1, sink.unknown) // explicit UNKNOWN UI
-        assertEquals(1, sink.failures) // legacy toast path taken
+        assertEquals("DOC-F09: onUnknown replaces the legacy onFailed toast", 0, sink.failures)
         assertEquals(true, c.currentLastGood())
         assertEquals(null, coordinator.state.confirmedOrUnknown) // Unknown clears confirmation
         c.dispose()
@@ -307,6 +307,30 @@ class BbcToggleConcurrencyTest {
         assertEquals(1, throwSink.unknown)
         assertNull(throwCoordinator.state.confirmedOrUnknown)
         throwController.dispose()
+    }
+
+    @Test
+    fun unknownOutcome_withoutOnUnknown_fallsBackToOnFailed() = runTest {
+        // DOC-F09 fallback contract: onFailed still fires for legacy callers
+        // that never supplied the richer onUnknown handler.
+        val sink = Sink(initial = true)
+        sink.resultAt = { false }
+        val coordinator = testCoordinator(sink, BbcToggleRuntimeState(initialConfirmed = true))
+        var failures = 0
+        val c = BbcInjectionToggleController(
+            coordinator = coordinator,
+            initialValue = true,
+            main = StandardTestDispatcher(testScheduler),
+            onRestored = {},
+            onFailed = { failures++ },
+            // onUnknown deliberately absent.
+        )
+
+        c.onToggle(false)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("legacy onFailed must still report an Unknown outcome", 1, failures)
+        c.dispose()
     }
 
     @Test
@@ -384,7 +408,7 @@ class BbcToggleConcurrencyTest {
         // local mMap. The unknown callback fires instead.
         assertEquals("no rollback may claim the real persisted value", 0, sink.restored.size)
         assertEquals(1, sink.unknown)
-        assertEquals(1, sink.failures)
+        assertEquals("DOC-F09: one Unknown handler only", 0, sink.failures)
         assertEquals(false, c.currentLastGood())
         assertEquals(true, sink.persisted) // real disk truth, NEVER used as rollback
         assertNull(coordinator.state.confirmedOrUnknown)
@@ -505,7 +529,7 @@ class BbcToggleConcurrencyTest {
         )
         assertEquals(0, sink.restored.size) // D04: no rollback
         assertEquals(1, sink.unknown) // per-intent Unknown path still fires
-        assertEquals(1, sink.failures) // legacy toast path still fires once
+        assertEquals("DOC-F09: exactly one Unknown handler", 0, sink.failures)
         assertNull(coordinator.state.confirmedOrUnknown)
 
         c.onToggle(true) // seq 2 -> Confirmed(true), styling must clear
@@ -521,7 +545,7 @@ class BbcToggleConcurrencyTest {
         // Per-intent toast counters stay at one: Confirmed only arrives on the
         // app-level status flow, not as a second "effect unknown" toast.
         assertEquals(1, sink.unknown)
-        assertEquals(1, sink.failures)
+        assertEquals(0, sink.failures)
         assertEquals(0, sink.restored.size)
         assertEquals(true, c.currentLastGood())
         assertEquals(true, coordinator.state.confirmedOrUnknown)
@@ -1280,6 +1304,52 @@ class BbcToggleConcurrencyTest {
         assertEquals(BbcEffectStatus.ProvisionalRead(false), state.effectStatus.value)
     }
 
+    /**
+     * F-02 (NF-2): a retry enqueue that is REJECTED (wake lane closed) must
+     * not consume the once-per-generation retry claim. The claim is recorded
+     * only after [BbcToggleCoordinator.submitEffectRead] is really admitted;
+     * otherwise a dead lane would permanently suppress the retry this
+     * generation still needs.
+     */
+    @Test
+    fun rejectedEffectReadRetryDoesNotConsumeGenerationClaim() = runTest {
+        val sequence = AtomicLong(0L)
+        val holder = BbcActivationConsentHolder(sequence)
+        val runtime = BbcToggleRuntimeState(sequence = sequence)
+        val dead = BbcConsentSessionIdentity(1L, Any(), Any())
+        val current = BbcConsentSessionIdentity(2L, Any(), Any())
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        var calls = 0
+        lateinit var coordinator: BbcToggleCoordinator
+        coordinator = BbcToggleCoordinator(
+            scope = appScope, state = runtime,
+            commit = { BbcWriteOutcome.Confirmed(it) }, io = dispatcher,
+            currentSession = { current },
+            effectRead = {
+                calls++
+                // The original read is already on the lane; close the wake lane
+                // so the automatic retry's enqueue is Rejected.
+                closeLane(coordinator, "wake")
+                BbcEffectReadResult(BbcRuntimePrefValue.FALSE, dead)
+            },
+            consentHolder = holder,
+        )
+
+        coordinator.submitEffectRead()
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("only the original read ran; the rejected retry must not execute", 1, calls)
+        val field = BbcToggleCoordinator::class.java.getDeclaredField("effectReadRetriedGeneration")
+        field.isAccessible = true
+        assertEquals(
+            "a rejected retry enqueue must NOT claim the generation",
+            -1L,
+            field.getLong(coordinator),
+        )
+    }
+
     // --- Phase 2 fixer (BLOCKING 4): never promise work to a dead consumer ---
 
     @Test
@@ -1800,7 +1870,7 @@ class BbcToggleConcurrencyTest {
 
             c.onToggle(true) // seq 3: forced Unknown -> newest Unknown must be reported
             assertEquals("newest Unknown result must not be dropped", 1, log.unknown)
-            assertEquals(1, log.failures)
+            assertEquals("DOC-F09: onUnknown wins over onFailed", 0, log.failures)
             assertEquals("Unknown must never advance lastGood", false, c.currentLastGood())
             assertEquals(3L, coordinator.latestSequence())
             c.dispose()

@@ -679,6 +679,15 @@ internal class BbcToggleCoordinator(
      * never run. Mint + admission under [writerLock] is the #81 atomicity
      * invariant; [enqueueToggleLocked]'s sequence-aware slot is the phase-2
      * lane rule.
+     *
+     * NF-A tradeoff: once the work is admitted to [writes], a failed wake send
+     * is deliberately NOT reported as a rejection (the write really is queued
+     * and a later wake may run it). The price is that with the wake lane
+     * permanently closed the admitted work may never execute and its [onResult]
+     * is never called. Production never closes the wake lane while the app
+     * scope is alive, so this is a shutdown/teardown shape, not a live-path
+     * outcome; callers must not treat a returned sequence as a completion
+     * guarantee.
      */
     fun submit(value: Boolean, onResult: (BbcWriteOutcome) -> Unit): Long {
         var rejected = false

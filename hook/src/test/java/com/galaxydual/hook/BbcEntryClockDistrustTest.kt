@@ -264,6 +264,36 @@ class BbcEntryClockDistrustTest {
     }
 
     @Test
+    fun healthyEntryWithSwitchOffIsZeroTouch() {
+        // SEC-F8: with a HEALTHY entry clock the old helper fell through to
+        // getBbc(), trusting the caller-supplied coherentGate to AND the
+        // emergency switch. A provider that reports OPEN would then serve a
+        // Good policy even though the compile-time switch is OFF. The switch
+        // must be judged by this composition itself: Cleared(-1), zero
+        // submissions/getAll/reader calls and zero cache mutation.
+        val clock = Clock(1_000L)
+        val cache = cacheWith(clock)
+        val epoch0 = fieldLong(cache, "clockEpoch")
+        val highWater0 = fieldLongNullable(cache, "lastTrustedClockMs")
+        val coherent = CoherentReads()
+        var readerCalls = 0
+        val result = drive(
+            cache,
+            clockOk = true,
+            compileTimeGate = false,
+            coherent,
+            { readerCalls++ },
+        ) { Pair(setOf("A"), 1L) }
+
+        assertEquals(EffectivePolicyCache.BbcPolicy.Cleared(-1L), result)
+        assertEquals(0, coherent.submissions)
+        assertEquals(0, coherent.getAll)
+        assertEquals(0, readerCalls)
+        assertEquals(epoch0, fieldLong(cache, "clockEpoch"))
+        assertEquals(highWater0, fieldLongNullable(cache, "lastTrustedClockMs"))
+    }
+
+    @Test
     fun healthyEntryUsesTheRealCoherentGate() {
         // The healthy-clock arm must still call getBbc() with the real coherent
         // provider: exactly one bounded submission / getAll snapshot and one

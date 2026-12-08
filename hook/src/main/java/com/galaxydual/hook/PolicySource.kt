@@ -103,15 +103,20 @@ object PolicySource {
     //                                   migration marker=true by the App.
     //   NEW_GENERATION_NOT_CONSENTED  - no pre-existing draft; OFF until an
     //                                   explicit opt-in is recorded.
-    //   MIGRATED                      - RESERVED / accepted by the reader+gate,
-    //                                   but NOT YET WRITTEN by any current writer.
-    //   EXPLICITLY_GRANTED            - RESERVED / accepted by the reader+gate,
-    //                                   but NOT YET WRITTEN by any current writer.
+    //   MIGRATED                      - RESERVED: accepted by the reader, but
+    //                                   NOT YET WRITTEN by any current writer.
+    //                                   The gate requires the trusted migration
+    //                                   marker (or an explicit opt-in) exactly
+    //                                   like PRE_UPGRADE_EXISTING.
+    //   EXPLICITLY_GRANTED            - RESERVED: same marker requirement; NOT
+    //                                   YET WRITTEN by any current writer.
     // P2 vocabulary note: a value being accepted does NOT imply a live writer.
     // Only PRE_UPGRADE_EXISTING and NEW_GENERATION_NOT_CONSENTED are currently
     // produced (by the owner App); the two reserved states exist so an older
     // persisted value can be read without failing closed. Readers MUST NOT
-    // assume MIGRATED / EXPLICITLY_GRANTED have a producer in this build.
+    // assume MIGRATED / EXPLICITLY_GRANTED have a producer in this build, and
+    // the gate never opens on them without a trusted marker (SEC-F2). If a
+    // producer is ever added, revisit the gate rule together with it.
     // The Hook accepts only these exact strings; an unknown value fails closed.
     const val POLICY_KEY_INSTALL_CLASSIFICATION = "install_classification"
     const val INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING = "PRE_UPGRADE_EXISTING"

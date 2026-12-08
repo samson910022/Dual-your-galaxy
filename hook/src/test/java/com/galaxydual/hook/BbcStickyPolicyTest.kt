@@ -520,7 +520,7 @@ class BbcStickyPolicyTest {
     }
 
     @Test
-    fun gateClosedDeadClockNoStateChange() {
+    fun gateClosedDeadClockDiscardsStickyWithoutClockAccounting() {
         val clock = MutableClock(1_000L)
         val logs = mutableListOf<String>()
         val cache = bbcCacheWithClock(clock, logs)
@@ -539,17 +539,42 @@ class BbcStickyPolicyTest {
         assertTrue(res is EffectivePolicyCache.BbcPolicy.Cleared)
         assertEquals(-1L, (res as EffectivePolicyCache.BbcPolicy.Cleared).version)
         assertEquals(0, reads)
+        // SEC-F3: gate closure (an explicit opt-out signal) discards the
+        // pre-closure sticky snapshot. It is NOT accounted as clock distrust:
+        // no sticky-expiry/fallback/Unknown counter and no log line moves.
         assertEquals(fallbackBefore, cache.bbcStickyFallbackCount.get())
         assertEquals(unknownBefore, cache.bbcUnknownCount.get())
         assertEquals(expiredBefore, cache.bbcStickyExpiredCount.get())
         assertEquals(logsBefore, logs.size)
-        // Sticky was NOT discarded: after emptying the still-valid cache, a
-        // later healthy failing read must still see A.
+        // Reopened gate + failed read must NOT re-attach the pre-opt-out A.
         clock.throwing = false
-        cache.invalidate()
         val later = cache.getBbc(emptySet(), reader = { Pair(null, null) })
         assertTrue(later is EffectivePolicyCache.BbcPolicy.Unknown)
-        assertEquals(setOf("A"), (later as EffectivePolicyCache.BbcPolicy.Unknown).lastGood)
+        assertEquals(emptySet<String>(), (later as EffectivePolicyCache.BbcPolicy.Unknown).lastGood)
+    }
+
+    @Test
+    fun gateClosedHealthyClockDiscardsStickySoReopenCannotReattach() {
+        // SEC-F3 regression: Good(A) -> explicit opt-out (gate closed) ->
+        // gate reopened with a FAILED read. Before the fix the 30-min sticky
+        // snapshot survived the opt-out and re-attached A even though the App
+        // may have removed it while disabled.
+        val clock = MutableClock(1_000L)
+        val cache = bbcCacheWithClock(clock)
+        assertTrue(cache.getBbc(emptySet(), reader = { Pair(setOf("A"), 1L) }) is EffectivePolicyCache.BbcPolicy.Good)
+        var gateReads = 0
+        val closed = cache.getBbc(
+            emptySet(),
+            bbcGateOpen = { gateReads++; false },
+            reader = { Pair(setOf("B"), 2L) },
+        )
+        assertEquals(EffectivePolicyCache.BbcPolicy.Cleared(-1L), closed)
+        assertEquals("gate is consulted exactly once", 1, gateReads)
+        // Cached freshness is revoked too, so the reopen below really reads.
+        assertFalse(cache.isCached())
+        val reopened = cache.getBbc(emptySet(), bbcGateOpen = { true }, reader = { Pair(null, null) })
+        assertTrue(reopened is EffectivePolicyCache.BbcPolicy.Unknown)
+        assertEquals(emptySet<String>(), (reopened as EffectivePolicyCache.BbcPolicy.Unknown).lastGood)
     }
 
     @Test

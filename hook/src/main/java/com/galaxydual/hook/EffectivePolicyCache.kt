@@ -1158,8 +1158,15 @@ class EffectivePolicyCache(
     // in-flight read from publishing after recovery. Version evidence is kept.
     // Every cached/sticky return goes through probeCachedLocked() with a FRESH
     // trusted sample (R4); now0 only anchors elapsed/deadline arithmetic.
-    // Gate-closed short-circuits to Cleared(-1) with zero IPC/state (BBC
-    // injection disabled => empty, no Unknown log). N06(b): the gate is a LAZY
+    // Gate-closed short-circuits to Cleared(-1) with zero IPC/reader work
+    // (BBC injection disabled => empty, no Unknown log). SEC-F3: an explicit
+    // gate closure is also an explicit opt-out, so it discards the sticky
+    // last-good (and cached freshness, fencing in-flight reads through
+    // invalidateLocked) before returning. Otherwise a snapshot from before the
+    // opt-out could re-attach already-removed packages on the first failed
+    // read after the gate reopens. This discard is driven by the GATE, never
+    // by clock distrust: the clock is not sampled on this arm and no
+    // clock-untrusted counters/log are emitted. N06(b): the gate is a LAZY
     // provider evaluated after now0 so a slow read is charged to the same
     // bounded 50ms deadline budget.
     fun getBbc(
@@ -1177,22 +1184,23 @@ class EffectivePolicyCache(
             // Preserve the gate-closed invariant even when the clock sample is
             // untrusted: re-evaluate the opt-out provider (wrapped, never
             // throws) and still short-circuit to Cleared(-1) with zero reader
-            // calls and no cache/counter changes (the trusted-clock high-water
-            // may advance when the sample itself is healthy). A broken
+            // calls. The gate decision precedes any clock-distrust accounting,
+            // so a closed gate is never reported as a clock fault. A broken
             // provider cannot mask the existing clock fallback.
             val gateClosed = try {
                 !bbcGateOpen()
             } catch (_: Throwable) {
                 false
             }
-            if (gateClosed) return BbcPolicy.Cleared(-1L)
+            if (gateClosed) return discardForClosedGate()
             return synchronized(lock) { failClosedUntrustedClockLocked() }
         }
         // N06(b): gate read happens AFTER now0/deadline sampling, inside the
         // guarded section, so a slow pref read consumes the same deadline
         // budget (visible to the follower elapsed clamp below). Gate-closed
-        // still returns the exact Cleared(-1) sentinel with ZERO reader calls.
-        if (!bbcGateOpen()) return BbcPolicy.Cleared(-1L)
+        // still returns the exact Cleared(-1) sentinel with ZERO reader calls
+        // and discards pre-opt-out sticky state (SEC-F3).
+        if (!bbcGateOpen()) return discardForClosedGate()
         val gen0: Long
         val epoch0: Long
         val token0: Long
@@ -1540,7 +1548,24 @@ class EffectivePolicyCache(
         }
     }
 
-    fun invalidate() = synchronized(lock) {
+    // R11: explicit invalidate() revokes FRESHNESS only (cached/valid/TTL/
+    // cooldown). It deliberately leaves lastAcceptedBbcCanonical /
+    // lastAcceptedBbcCanonicalVersion (and the version high-water / cleared
+    // marker) intact so a later trusted, successful same-version same-content
+    // re-read can recover after either order of invalidate + clock distrust.
+    // This is process-local in-memory evidence — no device guarantee, no
+    // remote-clear SLA. The BBC path's sticky last-good also survives an
+    // explicit invalidate until the sticky cap (only a closed effect gate
+    // discards it, see discardForClosedGate). See invalidateLocked for the
+    // actual state changes.
+    fun invalidate() = synchronized(lock) { invalidateLocked() }
+
+    // Freshness revocation shared by the public invalidate() and the SEC-F3
+    // gate-closed discard. MUST be called while holding [lock]. Revokes cached
+    // freshness + cooldown, fences in-flight reads via [generation], releases
+    // the single-flight claim and wakes followers. Version/canonical evidence is
+    // deliberately retained (see invalidate()'s KDoc above).
+    private fun invalidateLocked() {
         valid = false
         // Policy change is an explicit signal, allow immediate retry (reset cooldown).
         lastFailureMs = null
@@ -1548,12 +1573,6 @@ class EffectivePolicyCache(
         // pre-invalidation cached value (fail-closed to seed).
         invalidated = true
         cached = emptySet()
-        // R11: explicit invalidate() revokes FRESHNESS only. It deliberately
-        // leaves lastAcceptedBbcCanonical / lastAcceptedBbcCanonicalVersion (and
-        // the version high-water / cleared marker) intact so a later trusted,
-        // successful same-version same-content re-read can recover after either
-        // order of invalidate + clock distrust. This is process-local in-memory
-        // evidence — no device guarantee, no remote-clear SLA.
         failureLogged = false
         // Stage C: release any in-flight single-flight claim so the next miss
         // elects a fresh leader under the new generation (the stale leader
@@ -1563,6 +1582,25 @@ class EffectivePolicyCache(
         inFlightToken = null
         generation++
         notifyFollowers()
+    }
+
+    // SEC-F3: the BBC effect gate is authoritatively CLOSED (explicit opt-out,
+    // compile-time switch, or an unreadable coherent consent snapshot). A
+    // closed gate must not leave a pre-closure last-good snapshot behind: after
+    // the gate reopens, a failed read would serve it as sticky and re-attach
+    // packages the App may have removed while the effect was off. Discard
+    // sticky AND cached freshness, and bump the generation so an in-flight
+    // read from before the closure cannot repopulate either. No clock is
+    // sampled here and no clock-distrust counter/log is emitted: this is a
+    // gate signal, not a clock fault. Version/canonical evidence is retained
+    // exactly like invalidate() (replays stay rejected by the monotonic gate).
+    private fun discardForClosedGate(): BbcPolicy {
+        synchronized(lock) {
+            invalidateLocked()
+            lastGoodSticky = null
+            lastGoodStickyAtMs = 0L
+        }
+        return BbcPolicy.Cleared(-1L)
     }
 
     // True only while a good value is cached; used by the reader to rate-limit

@@ -14,7 +14,6 @@ package com.galaxydual.plus
 
 import android.content.SharedPreferences
 import com.galaxydual.hook.BbcPreactivationHookReader
-import com.galaxydual.hook.BbcPreactivationPrefs
 import com.galaxydual.hook.PolicySource
 import kotlinx.coroutines.CancellationException
 import org.junit.Assert.assertEquals
@@ -198,16 +197,13 @@ class BbcPreactivationClassificationTest {
         BbcPreactivationHookReader.effectOpen(true, prefs)
 
     // The Hook runs in another process: it can only see the DURABLE view. Build
-    // the snapshot from that map, but still decide with the production gate.
-    private fun hookOpenDurable(prefs: OptimisticPrefs): Boolean =
-        BbcPreactivationHookReader.effectOpen(
-            true,
-            BbcPreactivationPrefs(
-                optIn = prefs.durable[optinKey] as? Boolean,
-                classification = prefs.durable[classificationKey] as? String,
-                migrated = prefs.durable[markerKey] as? Boolean,
-            ),
-        )
+    // a read-only SharedPreferences over that map and still decide with the
+    // production public gate (SEC-F7: no cross-module partial-snapshot call).
+    private fun hookOpenDurable(prefs: OptimisticPrefs): Boolean {
+        val durable = PersistedPrefs()
+        durable.data.putAll(prefs.durable)
+        return hookOpen(durable)
+    }
 
     private fun assertNoMigrationEvidence(prefs: PersistedPrefs) {
         assertNull("no classification may be persisted on failure", prefs.data[classificationKey])

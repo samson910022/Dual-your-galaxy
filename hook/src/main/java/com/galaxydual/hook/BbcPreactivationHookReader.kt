@@ -51,8 +51,17 @@ object BbcPreactivationHookReader {
     fun read(prefs: SharedPreferences?): BbcPreactivationPrefs =
         readCoherent(prefs).preactivationPrefs()
 
-    /** Applies the read-only decision to an already-read snapshot. */
-    fun effectOpen(compileTimeGate: Boolean, prefs: BbcPreactivationPrefs): Boolean =
+    /**
+     * Applies the read-only decision to an already-read snapshot.
+     *
+     * INTERNAL (SEC-F7): a bare [BbcPreactivationPrefs] carries no coherence
+     * flag, so a caller outside this module could hand in a partially-read
+     * snapshot. The public SPI is the [SharedPreferences] overload below,
+     * which performs the ONE coherent read (or fails closed) itself. Production
+     * callers inside :hook pass values taken from a checked
+     * [BbcCoherentPrefsSnapshot].
+     */
+    internal fun effectOpen(compileTimeGate: Boolean, prefs: BbcPreactivationPrefs): Boolean =
         bbcPreactivationGate(
             compileTimeGate,
             prefs.optIn,

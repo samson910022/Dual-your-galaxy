@@ -51,9 +51,10 @@ fail-closed，並把 legacy 判定從「目前的草稿 bytes」改為 App 持�
    （刻意 fail-closed）。只有 `Confirmed` 的分類＋標記 commit 才算 migration 完成，
    下一次 bind 會重寫相同鍵值。Hook 端 API 102 remote prefs 唯讀，
    **不聲稱 Hook 曾完成任何 marker 寫入**。
-   App 授權端比照 Hook gate：`PRE_UPGRADE_EXISTING` 亦須 authoritative marker
-   read 為 `true` 才進入 `Legacy`（`MIGRATED`／`EXPLICITLY_GRANTED` 不需要）；
-   bind-time 分類 commit 失敗時，App 不從被污染的 local mMap resync，而是對該
+   App 授權端比照 Hook gate：**所有** legacy classification（`PRE_UPGRADE_EXISTING`、
+   以及保留值 `MIGRATED`／`EXPLICITLY_GRANTED`）都須 authoritative marker
+   read 為 `true` 才進入 `Legacy`（SEC-F2：保留值目前沒有 live writer，
+   不得單獨開閘）；bind-time 分類 commit 失敗時，App 不從被污染的 local mMap resync，而是對該
    generation 安裝 Unknown fence，直到較新 service instance 的 durable resync。
 3. **明確 opt-out 永遠優先。** `bbc_injection_enabled=false` 或新 optin 鍵為
    `false` → OFF，優先於分類／遷移狀態。
@@ -65,7 +66,11 @@ fail-closed，並把 legacy 判定從「目前的草稿 bytes」改為 App 持�
 6. **混合閘也 fail-closed。** 執行期 opt-out 鍵缺席不再是「預設開」的依據
    （缺席只表示沒有明確 opt-out；新安裝仍須明確 opt-in）；讀取失敗、
    timeout、contention、clock/CAS 例外一律 closed；confirmed OFF 的 sticky 語意
-   （`BBC_STICKY_MAX_AGE_MS`，process-local）維持不變。Hook 以單一 `getAll()` 的
+   （`BBC_STICKY_MAX_AGE_MS`，process-local）維持不變。**SEC-F3**：當 effect gate
+   明確關閉（opt-out／compile-time 開關／coherent 同意快照不可讀）時，先前成功的
+   sticky last-good 與 cached freshness 會一併丟棄並 fence 既有 in-flight read，
+   避免閘重開後的一次失敗讀取把已移除的套件重新附著；此丟棄只由 gate 訊號驅動，
+   不增加 clock-distrust 計數或日誌。Hook 以單一 `getAll()` 的
    coherent snapshot 同時判定 pre-activation 與 hybrid 兩層；torn generation／錯型別
    即整份 fail-closed。
 7. **durable Unknown fence（單調）。** App consent 狀態機在 `commit(false)`／拋錯後安裝跨
@@ -110,15 +115,25 @@ fail-closed，並把 legacy 判定從「目前的草稿 bytes」改為 App 持�
 | false | 任意 | 任意 | 任意 | false |
 | true | false | 任意 | 任意 | false |
 | true | true | 任意 | 任意 | true |
-| true | null | `EXPLICITLY_GRANTED`／`MIGRATED` | 任意 | true |
+| true | null | `EXPLICITLY_GRANTED`／`MIGRATED` | true | true |
+| true | null | `EXPLICITLY_GRANTED`／`MIGRATED` | null／false | false |
 | true | null | `PRE_UPGRADE_EXISTING` | true | true |
 | true | null | `PRE_UPGRADE_EXISTING` | null／false | false |
 | true | null | `NEW_GENERATION_NOT_CONSENTED`／null／未知值 | 任意 | false |
 
-`PRE_UPGRADE_EXISTING` 需可信的 `migrated=true` 才開閘（兩鍵由 App 在同一 commit
-寫入）。`MIGRATED` 與 `EXPLICITLY_GRANTED` 是 reader／gate 接受的**保留值**，
-目前沒有 live writer，不得視為已交付的寫入路徑；未知值 fail-closed。使用者清空
-政策規則只是移除規則，不等於 opt-out（opt-out 有專用鍵），不能因此靜默撤銷同意。
+**任何** classification（含保留值 `MIGRATED`／`EXPLICITLY_GRANTED`）都需可信的
+`migrated=true` 才開閘（SEC-F2；`optIn=true` 仍是最優先的明確授權）。保留值
+目前沒有 live writer，不得視為已交付的寫入路徑；未知值 fail-closed。若未來加入
+producer，必須同時重新審查此規則。使用者清空政策規則只是移除規則，不等於
+opt-out（opt-out 有專用鍵），不能因此靜默撤銷同意。
+
+`optIn=true` 在決策表中刻意勝過 `NEW_GENERATION_NOT_CONSENTED`（SEC-F4）：
+opt-in 是使用者對「生效前注入」的明確同意，classification 只是沒有同意時的
+legacy 授權依據。App 目前不會在寫入 `NEW_GENERATION_NOT_CONSENTED` 的同一個
+commit 清除 opt-in／marker，因此**重裝（uninstall/reinstall）或資料還原**後若
+舊的 `bbc_preactivation_optin=true` 仍殘留，Hook 會視為已同意而開閘；這是
+remote-prefs 生命週期與 reinstall 語意的已知限制，不是資料安全保證。要撤銷
+同意必須由使用者明確 OFF（寫入 opt-in=false／runtime=false），不能只靠分類鍵。
 
 ## 破壞性變更與 key 穩定性
 

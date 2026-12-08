@@ -378,16 +378,17 @@ internal fun BbcActivationConsentState.toggleUi(): BbcActivationToggleUi = when 
     -> BbcActivationToggleUi(null, true)
 }
 
-// Classification vocabulary shared with the Hook gate. EXPLICITLY_GRANTED is
-// RESERVED (Phase A): we only ever READ it; the grant path writes the opt-in
-// key and never fabricates that classification value.
-// PRE_UPGRADE_EXISTING is deliberately NOT here: like BbcPreactivationGate it
-// needs the migration marker as a second durable proof. MIGRATED and
-// EXPLICITLY_GRANTED open without a marker, but EVERY classification-based
-// authorization (including PRE_UPGRADE) still requires a classification
-// confirmed for the current service generation — see resolve() and
-// markInstallClassificationConfirmed().
+// Classification vocabulary shared with the Hook gate. EXPLICITLY_GRANTED and
+// MIGRATED are RESERVED (Phase A): we only ever READ them; the grant path writes
+// the opt-in key and never fabricates those classification values. SEC-F2: the
+// Hook no longer opens on a reserved value alone, so the App mirrors it exactly
+// — EVERY classification-based authorization (PRE_UPGRADE_EXISTING included)
+// requires the trusted durable migration marker as a second proof, AND a
+// classification confirmed for the current service generation (see resolve()
+// and markInstallClassificationConfirmed()). A classification without the
+// marker stays unresolved (Initializing), never Legacy.
 private val LEGACY_CLASSIFICATIONS = setOf(
+    PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING,
     PolicySource.INSTALL_CLASSIFICATION_MIGRATED,
     PolicySource.INSTALL_CLASSIFICATION_EXPLICITLY_GRANTED,
 )
@@ -422,8 +423,9 @@ private val LEGACY_CLASSIFICATIONS = setOf(
  *    latter clears fenceGeneration/fenceSession and grants, owning the phase-2
  *    enable. Unstamped (framework-free) reads keep the older generation-only
  *    rule, but production always stamps and is held to the stricter one.
- *  - [Legacy] mirrors the Hook gate: PRE_UPGRADE_EXISTING needs the durable
- *    migration marker too; only MIGRATED/EXPLICITLY_GRANTED open without it.
+ *  - [Legacy] mirrors the Hook gate: EVERY legacy classification
+ *    (PRE_UPGRADE_EXISTING, and the reserved MIGRATED/EXPLICITLY_GRANTED)
+ *    needs the durable migration marker too; no classification opens alone.
  *  - A generation change drops Granted/Legacy to [Initializing] (must resync)
  *    but PRESERVES [Unknown] (the fence outlives binder death/reconnect).
  *  - [abandonIntent] advances the outcome fence (cancel / OFF / show failure)
@@ -919,11 +921,10 @@ internal class BbcActivationConsentHolder(
         }
         val classificationConfirmed =
             isInstallClassificationConfirmed(read.serviceGeneration)
-        val legacy = when {
-            read.classification == PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING ->
-                read.migrated == true
-            else -> read.classification in LEGACY_CLASSIFICATIONS
-        }
+        // SEC-F2: classification NEVER authorizes alone; the trusted marker is
+        // required for every legacy value (reserved MIGRATED/EXPLICITLY_GRANTED
+        // included), exactly like the Hook gate.
+        val legacy = read.classification in LEGACY_CLASSIFICATIONS && read.migrated == true
         val next = when {
             fenceIsCurrent -> cur.state
             // ALL-OR-NOTHING: any failed authoritative read masks the snapshot.

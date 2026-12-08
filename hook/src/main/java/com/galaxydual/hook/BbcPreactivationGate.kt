@@ -15,11 +15,15 @@ package com.galaxydual.hook
 //  1. compileTimeGate == false => OFF (final AND emergency kill switch).
 //  2. optIn == false           => OFF (explicit opt-out, highest priority).
 //  3. optIn == true            => ON (explicit pre-activation consent).
-//  4. classification EXPLICITLY_GRANTED or MIGRATED => ON.
-//  5. classification PRE_UPGRADE_EXISTING => ON ONLY when the migration marker
-//     is a trusted true (the App writes both in the same commit). A null/false
-//     marker fails closed — never infer consent from packages/version bytes.
-//  6. classification NEW_GENERATION_NOT_CONSENTED or null => OFF.
+//  4. classification PRE_UPGRADE_EXISTING, MIGRATED or EXPLICITLY_GRANTED =>
+//     ON ONLY when the migration marker is a trusted true (the App writes
+//     classification + marker in the same commit). A null/false marker fails
+//     closed — never infer consent from packages/version bytes.
+//     MIGRATED / EXPLICITLY_GRANTED are RESERVED values with no live writer in
+//     this build (PolicySource): they get the same marker requirement as
+//     PRE_UPGRADE_EXISTING instead of an unconditional open. If a producer is
+//     ever added, the rule must be revisited together with it.
+//  5. classification NEW_GENERATION_NOT_CONSENTED or null => OFF.
 //
 // BREAKING-CHANGE SENSITIVITY: the policy keys and classification values in
 // PolicySource must be renamed only with an explicit migration plan; renaming
@@ -46,12 +50,15 @@ internal fun bbcPreactivationGate(
     // 3. Explicit pre-activation consent: open.
     if (optIn == true) return BbcPreactivationDecision(true)
 
-    // 4-6. Durable, App-owned classification is the ONLY legacy/authorization
-    // basis. packages/version are deliberately NOT inputs here.
+    // 4-5. Durable, App-owned classification is the ONLY legacy/authorization
+    // basis. packages/version are deliberately NOT inputs here. Every accepted
+    // legacy classification (including the RESERVED MIGRATED /
+    // EXPLICITLY_GRANTED, which have no live writer) additionally needs the
+    // trusted migration marker: no classification opens the gate on its own.
     return BbcPreactivationDecision(
         when (classification) {
             PolicySource.INSTALL_CLASSIFICATION_EXPLICITLY_GRANTED,
-            PolicySource.INSTALL_CLASSIFICATION_MIGRATED -> true
+            PolicySource.INSTALL_CLASSIFICATION_MIGRATED,
             PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING -> migrated == true
             PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED -> false
             null -> false

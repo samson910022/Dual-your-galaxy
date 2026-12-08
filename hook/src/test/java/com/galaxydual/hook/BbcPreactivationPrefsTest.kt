@@ -389,7 +389,7 @@ class BbcPreactivationPrefsTest {
         )
         assertEquals(true, s.migrated)
         assertEquals(false, s.runtimeEnabled)
-        assertEquals(3L, s.generation)
+        assertEquals(VersionProbeResult.Present(3L), s.versionBefore)
         assertEquals(s.versionBefore, s.versionAfter)
     }
 }
