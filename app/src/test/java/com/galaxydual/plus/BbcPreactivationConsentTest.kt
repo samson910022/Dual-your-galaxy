@@ -247,6 +247,26 @@ class BbcPreactivationConsentTest {
             maps.getValue("values-b+zh+Hant").filterKeys { it in newKeys })
     }
 
+    // N3: the dialog title must carry the SAME semantics in en and zh (not
+    // only Hant == default): a one-time grant that may be re-confirmed when
+    // persistence is unknown.
+    @Test
+    fun dialogTitleCarriesTheSameReconfirmSemanticsInEveryLocale() {
+        val titles = locales.associateWith {
+            stringMap(it).getValue("settings_bbc_preactivation_dialog_title")
+        }
+        val en = titles.getValue("values-en")
+        assertTrue("en title must name BBC injection", en.contains("BBC injection"))
+        assertTrue("en title must keep the re-confirm qualifier", en.contains("re-confirmed"))
+        assertTrue("en title must scope it to unknown persistence", en.contains("persistence is unknown"))
+        for (locale in listOf("values", "values-b+zh+Hant")) {
+            val zh = titles.getValue(locale)
+            assertTrue("$locale title must name BBC 注入", zh.contains("BBC 注入"))
+            assertTrue("$locale title must keep the re-confirm qualifier", zh.contains("可能再次要求確認"))
+            assertTrue("$locale title must scope it to unknown persistence", zh.contains("持久化結果未知"))
+        }
+    }
+
     @Test
     fun consentCopyIsHonestAboutColdStartAndExperimentalEffect() {
         val zh = stringMap("values").getValue("settings_bbc_preactivation_dialog_message")
@@ -341,12 +361,15 @@ class BbcPreactivationConsentTest {
             }
             assertTrue("$locale write-failed copy must also offer a retry/re-verify path",
                 retryMarkers.any(copy::contains))
-            assertTrue("$locale write-failed copy must say no further write was performed",
-                if (locale == "values-en") copy.contains("no further write was performed")
-                else copy.contains("本次未再進行其他寫入"))
-            assertTrue("$locale write-failed copy must keep the cold-start guard disclaimer",
-                if (locale == "values-en") copy.contains("NOT a Samsung cold-start deletion guard")
-                else copy.contains("不是 Samsung 冷啟動刪除防護"))
+            // F-01: the no-further-write and cold-start details moved from the
+            // transient Toast to the persistent risk details; asserted there.
+            val details = maps.getValue(locale).getValue("risk_details_full")
+            assertTrue("$locale risk details must say no further write was performed right now",
+                if (locale == "values-en") details.contains("no further write was performed right now")
+                else details.contains("本次未再進行其他寫入（僅指此刻）"))
+            assertTrue("$locale risk details must keep the cold-start guard disclaimer",
+                if (locale == "values-en") details.contains("NOT a Samsung cold-start deletion guard")
+                else details.contains("不是 Samsung 冷啟動刪除防護"))
         }
     }
 

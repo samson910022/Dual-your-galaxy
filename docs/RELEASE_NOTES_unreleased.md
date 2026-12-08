@@ -20,9 +20,9 @@ BBC 注入效應現在是四層 AND：
 - **既有安裝**：owner App 在其可寫入的 `XposedService` remote-prefs 通道把
   `install_classification=PRE_UPGRADE_EXISTING` 與一次性 `bbc_legacy_migrated=true`
   在**每一次 bind** 的同一個 forced durable commit 寫入；Hook 端（API 102 hooked-app
-  remote prefs 唯讀）只讀取，不作任何 marker 寫入。舊政策草稿**不刪除、不清空、不改寫（位元不變）**；
-  未 `Confirmed` 的寫入／重試不算遷移完成。**升級後 owner App 從未被開啟至少一次，
-  或 bind commit 持續失敗時，注入維持 OFF**：草稿 bytes 不被當成 legacy 同意，
+  remote prefs 唯讀）只讀取，不作任何 marker 寫入。舊政策草稿的值不變（不刪除、不清空、不改寫 draft keys）；
+  未 `Confirmed` 的寫入／重試不算遷移完成。**升級後，若 owner App 尚未被開啟至少一次，
+  或 bind commit 持續失敗，則在沒有新的明確 opt-in 時，注入維持 OFF**：草稿 bytes 不被當成 legacy 同意，
   沒有 App 的 `Confirmed` 分類＋標記就沒有可讀的授權證據（刻意 fail-closed）。
 - **已明確 opt-out 者**：`dual_policy/bbc_injection_enabled=false` 仍最高優先關閉，無需動作。
 - **讀取失敗**：任一鍵讀取失敗、timeout、contention、clock/CAS 例外一律 fail-closed
@@ -38,9 +38,9 @@ BBC 注入效應現在是四層 AND：
    已知狀態，且不對 Hook 效應作宣稱。
 2. 既有安裝（升級前已有政策草稿）：必須先開啟 owner App 至少一次。bind 時由 owner App
    分類，並在其可寫入的 `XposedService` remote-prefs 通道以 `install_classification`
-   ＋一次性 `bbc_legacy_migrated` 在同一 forced commit 完成遷移，規則位元不變、
+   ＋一次性 `bbc_legacy_migrated` 在同一 forced commit 完成遷移，規則值不變、
    無需使用者額外同意動作；Hook 唯讀，不聲稱 Hook 端完成任何寫入。
-   **若 App 未開啟或該 commit 一直失敗，注入維持 OFF（刻意 fail-closed，
+   **若 App 未開啟或該 commit 一直失敗，則在沒有新的明確 opt-in 時，注入維持 OFF（刻意 fail-closed，
    不從草稿 bytes 推斷 legacy 同意）**。
 3. 已 opt-out：維持關閉。
 4. 可能需要重啟 Hook 行程／開機才觀察到生效。consent／owner 寫入使用 owner App
@@ -58,6 +58,14 @@ BBC 注入效應現在是四層 AND：
 
 - opt-in 只校正「生效前取得同意」的**時機**，**不是**資料安全保證，**不是**
   Samsung 冷啟動刪除（#75）的防護；BBC 主要效果仍 experimental／DEVICE-UNVERIFIED。
+- **同意撤回與快取延遲（SEC-F1／P3-DOC-1）**：hook 行程的 `RemotePreferences`
+  `mMap` 是一次性快取（API 102 無跨行程推送），停用或撤回同意可能要到被 hook 的
+  行程重啟（或開機）後才被觀察到，不得宣稱即時生效。目前沒有已驗證的 App 內撤回
+  路徑：明確 OFF 只寫 `runtime=false` 並在同一 commit 清除 pending 標記，同意鍵保留；
+  若 classification＋migration marker 殘留，legacy 授權仍可能生效。同意鍵位於 LSPosed
+  daemon 側 remote prefs（非 App 私有資料），生命週期仍 DEVICE-UNVERIFIED
+  （`docs/TAB7_BBC_INJECTION_PLAN.md` 註記 `pm clear` 不清、卸載才 wipe，尚未實機
+  驗證），不能保證清除 App 資料即可撤回同意。
 - `POLICY_KEY_EXTRA_VERSION`（`extra_whitelist_version`）損毀／讀取失敗時，Hook 的
   單一 coherent snapshot 整份 fail-closed，BBC 注入維持 OFF，直到該鍵被修復且
   後續讀取成功為止（C3）；非空草稿不能繞過這個 fail-closed。此 fail-closed 不是
@@ -72,7 +80,9 @@ BBC 注入效應現在是四層 AND：
   也不是 #75 防護或資料安全保證；hook 行程的快取仍可能落後。
 - App 行程 opt-in commit 失敗後，app-scoped 狀態機安裝 durable Unknown fence：
   RemotePreferences 樂觀 `mMap` 可能讓同行程讀到看似 grant 的值，但不能清除 fence；
-  只有 `Confirmed` 或較新 service generation 的權威 resync 才能授權。故不宣稱
+  只有 `Confirmed` grant，或來自真正不同 prefs instance（新 session 身份）的權威 resync
+  才能清除；僅較高 generation、同一 prefs instance 的重讀不行（「不同 instance 即新 mMap」
+  為 `docs/HOOK.md` §1.1 的 DEVICE-UNVERIFIED 假設）。故不宣稱
   「Hook 一定不提前生效」「App 重啟一定自癒」；grant 已落盤而 runtime 寫入缺席的
   cold process start 仍是已知限制。詳 `docs/ADR_bbc_preactivation_optin.md`。
 - 真實 LSPosed 跨行程可見性、三語系 UI 可達性、**Scope A 警告（#73）、冷啟動刪除

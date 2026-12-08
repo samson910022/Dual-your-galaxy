@@ -85,9 +85,10 @@ class EffectivePolicyCache(
     @Volatile
     private var lastFailureMs: Long? = null
 
-    // Phase 4: hot-path lock-free IO generation. Bumped only by invalidate()
-    // so an in-flight read started before an explicit invalidation is
-    // discarded on submit (loser drops) instead of resurrecting stale state.
+    // Phase 4: hot-path lock-free IO generation. Bumped by invalidateLocked()
+    // only (public invalidate() and the SEC-F3 closed-gate discard), so an
+    // in-flight read started before either signal is discarded on submit
+    // (loser drops) instead of resurrecting stale state.
     // TTL expiry does NOT bump: a pre-expiry in-flight read already did a
     // fresh read and may satisfy the expiry.
     private var generation = 0L
@@ -352,7 +353,8 @@ class EffectivePolicyCache(
     // (after either order of clock distrust + invalidate()), while no old
     // version/replay window is reopened. This evidence is process-local and
     // in-memory only: it is not a device guarantee and carries no remote-clear
-    // SLA. [generation] is untouched (only an explicit invalidate() bumps it).
+    // SLA. [generation] is untouched here (it is bumped by invalidateLocked(),
+    // i.e. an explicit invalidate() or the SEC-F3 closed-gate discard).
     // Exactly-once accounting: one sticky expiry (iff a sticky existed), one
     // sticky fallback, one Unknown, one once-per-process clock-free log. No
     // reader or version gate runs; a single call returns immediately so no arm

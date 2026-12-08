@@ -103,4 +103,47 @@ class BbcSharedDeadlineTest {
         assertNull(result)
         assertEquals(0, probes)
     }
+
+    // T-03 / R4 (a): a probe that reports false or null is a definitive
+    // failure of the whole read. The read segment must not run and the
+    // deadline-exhaustion counter must NOT be charged (it is reserved for an
+    // actually exhausted budget, not for a capability answer).
+    @Test
+    fun probeFalseOrNullSkipsReadAndDoesNotCountExhaustion() {
+        for (probeResult in listOf<Boolean?>(false, null)) {
+            var reads = 0
+            var exhausted = 0
+            val result = readWithinSharedBudget<String>(
+                remainingBudget = { 40L },
+                probeCapability = { probeResult },
+                read = { reads++; "A" },
+                onDeadlineExhausted = { exhausted++ },
+            )
+            assertNull("probe=$probeResult must fail the read", result)
+            assertEquals("probe=$probeResult must not run the read", 0, reads)
+            assertEquals("probe=$probeResult is not deadline exhaustion", 0, exhausted)
+        }
+    }
+
+    // T-03 / R4 (b) + INFO-4: with an outer budget larger than the documented
+    // stall budget, BOTH segments are clamped to DEFAULT_STALL_BUDGET_MS.
+    @Test
+    fun bothSegmentsAreClampedToTheStallBudget() {
+        var probeTimeout = -1L
+        var readTimeout = -1L
+        val result = readWithinSharedBudget(
+            remainingBudget = { 60L },
+            probeCapability = { timeout ->
+                probeTimeout = timeout
+                true
+            },
+            read = { timeout ->
+                readTimeout = timeout
+                "A"
+            },
+        )
+        assertEquals("A", result)
+        assertEquals("probe must be clamped to the 50ms stall budget", 50L, probeTimeout)
+        assertEquals("read must be clamped to the 50ms stall budget", 50L, readTimeout)
+    }
 }

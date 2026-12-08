@@ -149,9 +149,11 @@ internal fun bbcCoherentEffectGateBounded(
 // grant a later segment a fresh budget. The capability probe gets
 // min(DEFAULT_STALL_BUDGET_MS, remaining); the actual read gets the remaining
 // time observed AFTER the probe (never the pre-probe value, never a fresh
-// total). A null probe (failed) or false (definitively not capable) fails the
-// whole read. An exhausted budget calls [onDeadlineExhausted] once per skip
-// arm and performs no probe/read.
+// total), and is itself clamped to DEFAULT_STALL_BUDGET_MS as well (INFO-4:
+// a caller-supplied outer budget larger than the stall budget can never make a
+// segment wait longer than the documented cap). A null probe (failed) or false
+// (definitively not capable) fails the whole read. An exhausted budget calls
+// [onDeadlineExhausted] once per skip arm and performs no probe/read.
 internal fun <T> readWithinSharedBudget(
     remainingBudget: () -> Long,
     probeCapability: (timeoutMs: Long) -> Boolean?,
@@ -176,7 +178,10 @@ internal fun <T> readWithinSharedBudget(
         onDeadlineExhausted()
         return null
     }
-    return read(rem1)
+    // INFO-4: clamp the read segment to the stall budget too. The provider
+    // (gate read) must never be asked to wait longer than the documented
+    // per-segment cap, even when a caller hands in an outer budget > 50ms.
+    return read(minOf(PolicyRefreshBudget.DEFAULT_STALL_BUDGET_MS, rem1))
 }
 
 // R5-01: BBC policy composition used by bbcPolicy() (and pinned verbatim by the

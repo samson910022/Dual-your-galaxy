@@ -254,7 +254,8 @@ internal fun bbcConsentAuthoritativeReadLegacyBoolean(
  * [classification] `null` means the key is genuinely absent; an unreadable /
  * unknown value makes [coherent] false.
  * [migrated] is the authoritative, `contains()`-based read of the one-time
- * migration marker. `PRE_UPGRADE_EXISTING` authorizes ONLY when this is `true`
+ * migration marker. EVERY legacy classification (PRE_UPGRADE_EXISTING and the
+ * reserved MIGRATED / EXPLICITLY_GRANTED) authorizes ONLY when this is `true`
  * (the same rule the Hook gate applies); `null`/`false` fails closed.
  * [legacyRuntimeEnabled] is nullable: `null` is a definite absence, never a
  * fabricated default-true seed.
@@ -895,8 +896,9 @@ internal class BbcActivationConsentHolder(
      *
      * Decision order mirrors the read-only Hook gate: explicit opt-out wins
      * over every legacy fallback, an unreadable snapshot authorizes nothing,
-     * and legacy classification needs BOTH a confirmed generation and (for
-     * PRE_UPGRADE_EXISTING) the durable migration marker.
+     * and legacy classification needs BOTH a confirmed generation and the
+     * durable migration marker (for EVERY legacy classification, not only
+     * PRE_UPGRADE_EXISTING).
      */
     @Synchronized
     fun resolve(read: BbcConsentAuthoritativeRead) {

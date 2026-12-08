@@ -248,7 +248,7 @@ class BbcPreactivationClassificationTest {
     }
 
     @Test
-    fun genuineUpgrade_bindTimeClassification_opensAndKeepsOldDraftByteIdentical() {
+    fun genuineUpgrade_bindTimeClassification_opensAndKeepsOldDraftValuesUnchanged() {
         val oldPackages = setOf("com.example.old")
         val prefs = PersistedPrefs().apply {
             data[packagesKey] = oldPackages
@@ -263,7 +263,7 @@ class BbcPreactivationClassificationTest {
         assertEquals(preUpgrade, prefs.data[classificationKey])
         assertEquals(true, prefs.data[markerKey])
         assertTrue("old draft packages object must not be rewritten", oldPackagesIdentity === prefs.data[packagesKey])
-        assertEquals("old version bytes must be untouched", oldVersion, prefs.data[versionKey])
+        assertEquals("old version value must be untouched", oldVersion, prefs.data[versionKey])
         assertTrue("no policy draft key may be touched by classification", oldPackages == prefs.data[packagesKey])
         assertFalse("putStringSet/putLong must never appear", prefs.writtenKeys.contains(packagesKey) || prefs.writtenKeys.contains(versionKey))
         assertTrue(hookOpen(prefs))

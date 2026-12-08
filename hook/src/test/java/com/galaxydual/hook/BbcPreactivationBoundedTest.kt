@@ -275,6 +275,35 @@ class BbcPreactivationBoundedTest {
 
     @Test
     fun stageThrows_failClosed() {
+        // T-01: PRODUCTION decision (bbcCoherentEffectDecision), not the
+        // test-only mirror. A coherent, otherwise-open snapshot with a
+        // THROWING hybrid stage must close the final effect.
+        val snapshot = coherentSnapshot()
+        assertTrue(
+            "precondition: the snapshot opens both stages",
+            bbcCoherentEffectDecision(true, snapshot) { true },
+        )
+        assertFalse(
+            "a throwing hybrid stage fails closed",
+            bbcCoherentEffectDecision(true, snapshot) { throw IllegalStateException("clock failed") },
+        )
+        var hybridRan = false
+        assertFalse(
+            "an incoherent snapshot fails closed before any stage runs",
+            bbcCoherentEffectDecision(true, snapshot.copy(coherent = false)) {
+                hybridRan = true
+                true
+            },
+        )
+        assertFalse("the hybrid stage must not run for an incoherent snapshot", hybridRan)
+    }
+
+    @Test
+    fun mirrorPreactivationStageThrows_failClosed() {
+        // TEST-ONLY mirror, NOT production coverage: the production
+        // pre-activation stage (preactivationPrefs() + bbcPreactivationGate)
+        // cannot throw for any value of its inputs, so the defensive catch in
+        // bbcCoherentEffectDecision is only reachable through this mirror.
         assertFalse(
             bbcEffectGateOpen(
                 compileTimeGate = true,
@@ -282,14 +311,23 @@ class BbcPreactivationBoundedTest {
                 hybridOpen = { true },
             ),
         )
-        assertFalse(
-            bbcEffectGateOpen(
-                compileTimeGate = true,
-                preactivationOpen = { true },
-                hybridOpen = { throw IllegalStateException("clock failed") },
-            ),
-        )
     }
+
+    private fun coherentSnapshot(
+        optIn: Boolean? = true,
+        classification: String? = null,
+        migrated: Boolean? = null,
+        runtimeEnabled: Boolean? = true,
+        coherent: Boolean = true,
+    ): BbcCoherentPrefsSnapshot = BbcCoherentPrefsSnapshot(
+        optIn = optIn,
+        classification = classification,
+        migrated = migrated,
+        runtimeEnabled = runtimeEnabled,
+        versionBefore = VersionProbeResult.Absent,
+        versionAfter = VersionProbeResult.Absent,
+        coherent = coherent,
+    )
 
     @Test
     fun timeoutThroughEffectGate_failsClosedWithNoWrites() {

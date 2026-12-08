@@ -572,9 +572,57 @@ class BbcStickyPolicyTest {
         assertEquals("gate is consulted exactly once", 1, gateReads)
         // Cached freshness is revoked too, so the reopen below really reads.
         assertFalse(cache.isCached())
+        // T-04 / R3: the closed-gate discard revokes FRESHNESS only, exactly
+        // like invalidate(): the monotonic version high-water and the accepted
+        // canonical evidence survive, so old replays stay rejected.
+        assertEquals(1L, seenVersion(cache))
+        assertEquals(setOf("A"), acceptedCanonical(cache))
+        assertEquals(1L, acceptedCanonicalVersion(cache))
         val reopened = cache.getBbc(emptySet(), bbcGateOpen = { true }, reader = { Pair(null, null) })
         assertTrue(reopened is EffectivePolicyCache.BbcPolicy.Unknown)
         assertEquals(emptySet<String>(), (reopened as EffectivePolicyCache.BbcPolicy.Unknown).lastGood)
+    }
+
+    @Test
+    fun gateClosedDiscardFencesBlockedReaderSoItCannotPublish() {
+        // INFO-5: the in-flight fence of discardForClosedGate has no dedicated
+        // concurrency test. A leader parked in its reader must lose when the
+        // gate closes from another thread: no Good publish, and the sticky
+        // cleared by the discard must not be repopulated.
+        val clock = MutableClock(1_000L)
+        val cache = bbcCacheWithClock(clock)
+        assertTrue(cache.getBbc(emptySet(), reader = { Pair(setOf("A"), 1L) }) is EffectivePolicyCache.BbcPolicy.Good)
+        cache.invalidate() // force the next call to really read
+        val leaderStarted = CountDownLatch(1)
+        val leaderRelease = CountDownLatch(1)
+        var leaderResult: EffectivePolicyCache.BbcPolicy? = null
+        val leader = Thread {
+            leaderResult = cache.getBbc(emptySet(), followerGraceMs = 0L, reader = {
+                leaderStarted.countDown()
+                leaderRelease.await(5, TimeUnit.SECONDS)
+                Pair(setOf("leader"), 9L)
+            })
+        }
+        leader.start()
+        assertTrue(leaderStarted.await(5, TimeUnit.SECONDS))
+        // Gate CLOSES while the leader is still in flight: generation bumps.
+        val closed = cache.getBbc(
+            emptySet(),
+            bbcGateOpen = { false },
+            reader = { error("a closed gate must not read") },
+        )
+        assertEquals(EffectivePolicyCache.BbcPolicy.Cleared(-1L), closed)
+        leaderRelease.countDown()
+        leader.join(2_000)
+        assertFalse(leader.isAlive)
+        assertFalse(
+            "the fenced leader must not publish Good: $leaderResult",
+            leaderResult is EffectivePolicyCache.BbcPolicy.Good,
+        )
+        // The sticky discarded by the gate closure must not come back.
+        val after = cache.getBbc(emptySet(), bbcGateOpen = { true }, reader = { Pair(null, null) })
+        assertTrue(after is EffectivePolicyCache.BbcPolicy.Unknown)
+        assertEquals(emptySet<String>(), (after as EffectivePolicyCache.BbcPolicy.Unknown).lastGood)
     }
 
     @Test

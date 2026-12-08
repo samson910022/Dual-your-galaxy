@@ -69,7 +69,16 @@ object BbcPreactivationHookReader {
             prefs.migrated,
         ).effectOpen
 
-    /** Convenience: read + decide in one call (still zero writes). */
-    fun effectOpen(compileTimeGate: Boolean, prefs: SharedPreferences?): Boolean =
-        effectOpen(compileTimeGate, read(prefs))
+    /**
+     * Convenience: read + decide in one call (still zero writes).
+     *
+     * INFO-3: the coherence flag is checked EXPLICITLY here instead of relying
+     * on the implicit "incoherent => every field is null" invariant of the
+     * reader: an incoherent snapshot never authorizes, by type-level contract.
+     */
+    fun effectOpen(compileTimeGate: Boolean, prefs: SharedPreferences?): Boolean {
+        val snapshot = readCoherent(prefs)
+        if (!snapshot.coherent) return false
+        return effectOpen(compileTimeGate, snapshot.preactivationPrefs())
+    }
 }

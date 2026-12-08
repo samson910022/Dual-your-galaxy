@@ -368,7 +368,7 @@ class BbcPreactivationPrefsTest {
     }
 
     @Test
-    fun coherentSnapshotCarriesAllStageInputsAndSameGeneration() {
+    fun coherentSnapshotCarriesAllStageInputsAndSameVersion() {
         val view = MapBackedBbcPreactivationPrefsView(
             mapOf(
                 PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN to true,

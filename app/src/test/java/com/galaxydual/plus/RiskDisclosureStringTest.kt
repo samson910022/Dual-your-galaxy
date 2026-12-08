@@ -78,6 +78,13 @@ class RiskDisclosureStringTest {
         "values-b+zh+Hant" to "升級後既有安裝的 BBC 效應維持 OFF，直到 owner App 至少被開啟一次、且其 bind 時的分類／遷移提交為 Confirmed。",
         "values-en" to "After upgrading, the BBC effect of an existing install stays OFF until the owner App has been opened at least once and its bind-time classification/migration commit is Confirmed.",
     )
+    // N3: the first-bind sentence must be qualified by the opt-in exception
+    // (an explicit opt-in can open the effect before the owner App binds).
+    private val honestOwnerFirstBindOptInQualifier = mapOf(
+        "values" to "在沒有新的明確 opt-in 之前",
+        "values-b+zh+Hant" to "在沒有新的明確 opt-in 之前",
+        "values-en" to "A new explicit opt-in can open it earlier",
+    )
 
     private fun resFile(locale: String): File {
         val candidates = listOf(File("src/main/res/$locale/strings.xml"), File("app/src/main/res/$locale/strings.xml"))
@@ -200,19 +207,23 @@ class RiskDisclosureStringTest {
     @Test
     fun consentWriteFailureCopy_allLocalesDiscloseLaterAutomaticRecovery() {
         for (locale in locales) {
-            val copy = maps.getValue(locale).getValue("settings_bbc_preactivation_write_failed")
+            // F-01: the Toast is transient and unscrollable, so the LONG
+            // disclosure now lives in the persistently readable risk details;
+            // the Toast keeps only the UNKNOWN headline, the escape and a
+            // pointer. The same honesty assertions are retargeted, not dropped.
+            val copy = maps.getValue(locale).getValue("risk_details_full")
             assertTrue(
-                "$locale write-failed copy must disclose that a verified resync MAY " +
+                "$locale risk details must disclose that a verified resync MAY " +
                     "complete the previously accepted ON with one runtime write",
                 copy.contains(honestAutoRecoverySentence.getValue(locale)),
             )
             assertTrue(
-                "$locale write-failed copy must give the explicit-OFF escape and reject " +
+                "$locale risk details must give the explicit-OFF escape and reject " +
                     "the cancellation / never-will-enable reading of UNKNOWN",
                 copy.contains(honestOffEscapeSentence.getValue(locale)),
             )
             assertTrue(
-                "$locale write-failed copy must scope 'no further write' to RIGHT NOW",
+                "$locale risk details must scope 'no further write' to RIGHT NOW",
                 copy.contains(nowScopedNoWriteClaim.getValue(locale)),
             )
             for (oldClaim in oldOmissiveWriteClaims) {
@@ -228,6 +239,26 @@ class RiskDisclosureStringTest {
                 "$locale must still state the UNKNOWN outcome explicitly",
                 if (locale == "values-en") copy.contains("UNKNOWN") else copy.contains("結果未知"),
             )
+
+            val toast = maps.getValue(locale).getValue("settings_bbc_preactivation_write_failed")
+            assertTrue(
+                "$locale Toast must stay one short sentence (was a LENGTH_SHORT essay): $toast",
+                toast.length <= 160,
+            )
+            assertTrue(
+                "$locale Toast must point at the persistent risk details",
+                toast.contains("風險詳情") || toast.contains("Risk details"),
+            )
+            assertTrue(
+                "$locale Toast must still state the UNKNOWN outcome explicitly",
+                if (locale == "values-en") toast.contains("UNKNOWN") else toast.contains("結果未知"),
+            )
+            // S5-03: the auto-recovery main clause must survive the shortening.
+            assertTrue(
+                "$locale Toast must keep the auto-recovery main clause",
+                if (locale == "values-en") toast.contains("may still complete")
+                else toast.contains("可能仍會自動完成"),
+            )
         }
     }
 
@@ -238,6 +269,10 @@ class RiskDisclosureStringTest {
             assertTrue(
                 "$locale risk_details_full must disclose the owner first-bind prerequisite",
                 text.contains(honestOwnerFirstBindHint.getValue(locale)),
+            )
+            assertTrue(
+                "$locale risk_details_full must qualify the first-bind prerequisite with the opt-in exception",
+                text.contains(honestOwnerFirstBindOptInQualifier.getValue(locale)),
             )
             assertTrue("$locale must keep the #75 caveat", text.contains("issue #75"))
         }

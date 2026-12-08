@@ -31,7 +31,7 @@
 // [ensureBbcInstallClassification] is retained as a TEST-ONLY idempotent-writer
 // helper: it commits the classification (+ marker for a genuine upgrade) in
 // its own edit when the key is absent (no packages/version key is touched, so
-// an old draft stays byte-identical) and returns true on NoWrite. It MUST NOT
+// an old draft's values stay unchanged) and returns true on NoWrite. It MUST NOT
 // be used for bind-time confirmation — NoWrite is not durable proof, since a
 // failed commit can pollute the optimistic local mMap while the daemon persists
 // nothing. Production bind-time confirmation always goes through

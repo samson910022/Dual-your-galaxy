@@ -44,10 +44,10 @@ fail-closed，並把 legacy 判定從「目前的草稿 bytes」改為 App 持�
    （`extra_whitelist_packages` 非空或 `extra_whitelist_version` Present）時，owner App
    在**每一次 bind** 的同一個 forced durable commit 寫入
    `install_classification=PRE_UPGRADE_EXISTING` 與一次性 `bbc_legacy_migrated=true`；
-   Hook 只讀取這兩個鍵。**舊政策草稿位元不變**
-   （不刪除、不清空、不改寫）。**草稿 bytes 本身不被當成 legacy 同意證據**
+   Hook 只讀取這兩個鍵。**舊政策草稿的值不變**
+   （不刪除、不清空、不改寫 draft keys）。**草稿內容本身不被當成 legacy 同意證據**
    （App 只用它們判別升級前既有，並把結果寫入分類鍵；Hook 永不從草稿推斷同意）；
-   升級後 App 從未被開啟至少一次，或 bind commit 持續失敗／仍在重試時，注入維持 OFF
+   升級後，若 owner App 尚未被開啟至少一次、或 bind commit 持續失敗／仍在重試，則在沒有新的明確 opt-in 時，注入維持 OFF
    （刻意 fail-closed）。只有 `Confirmed` 的分類＋標記 commit 才算 migration 完成，
    下一次 bind 會重寫相同鍵值。Hook 端 API 102 remote prefs 唯讀，
    **不聲稱 Hook 曾完成任何 marker 寫入**。
@@ -55,7 +55,7 @@ fail-closed，並把 legacy 判定從「目前的草稿 bytes」改為 App 持�
    以及保留值 `MIGRATED`／`EXPLICITLY_GRANTED`）都須 authoritative marker
    read 為 `true` 才進入 `Legacy`（SEC-F2：保留值目前沒有 live writer，
    不得單獨開閘）；bind-time 分類 commit 失敗時，App 不從被污染的 local mMap resync，而是對該
-   generation 安裝 Unknown fence，直到較新 service instance 的 durable resync。
+   generation 安裝 Unknown fence；只有來自真正不同 prefs instance（新 session 身份）的權威 resync，或新的 Confirmed grant，才能清除它（僅較高 generation 號、同一 prefs instance 的重讀不行）。此「不同 instance 即新 mMap」為 `docs/HOOK.md` §1.1 所述的 DEVICE-UNVERIFIED 假設，非實機證明。
 3. **明確 opt-out 永遠優先。** `bbc_injection_enabled=false` 或新 optin 鍵為
    `false` → OFF，優先於分類／遷移狀態。
 4. **App checkbox 不是 gate。** `RiskNotice` 只是 app-private 提示狀態；Hook 只認
@@ -67,7 +67,8 @@ fail-closed，並把 legacy 判定從「目前的草稿 bytes」改為 App 持�
    （缺席只表示沒有明確 opt-out；新安裝仍須明確 opt-in）；讀取失敗、
    timeout、contention、clock/CAS 例外一律 closed；confirmed OFF 的 sticky 語意
    （`BBC_STICKY_MAX_AGE_MS`，process-local）維持不變。**SEC-F3**：當 effect gate
-   明確關閉（opt-out／compile-time 開關／coherent 同意快照不可讀）時，先前成功的
+   明確關閉（opt-out／coherent 同意快照不可讀；compile-time 開關 OFF 先由 SEC-F8
+   零觸碰短路、不會走到此 discard）時，先前成功的
    sticky last-good 與 cached freshness 會一併丟棄並 fence 既有 in-flight read，
    避免閘重開後的一次失敗讀取把已移除的套件重新附著；此丟棄只由 gate 訊號驅動，
    不增加 clock-distrust 計數或日誌。Hook 以單一 `getAll()` 的
@@ -76,18 +77,20 @@ fail-closed，並把 legacy 判定從「目前的草稿 bytes」改為 App 持�
 7. **durable Unknown fence（單調）。** App consent 狀態機在 `commit(false)`／拋錯後安裝跨
    store／controller／Activity／service rebinding 的 Unknown fence；fence 的 generation
    只升不降（`maxOf`），同一 generation 的本地／污染讀取永遠不能清除它。只有 `Confirmed`
-   grant 或較新 service generation 的權威 resync 可升級為 `Granted`，
+   grant 或來自真正不同 prefs instance 的權威 resync 可升級為 `Granted`
+   （同一 prefs instance 的較高 generation 不行；「不同 instance 即新 mMap」為
+   `docs/HOOK.md` §1.1 的 DEVICE-UNVERIFIED 假設），
    被樂觀污染的 local `mMap` 不可清除該 fence。
 
 ### 目前實作的取捨（PR #90 Phases 1–3）
 
 - **Hook 完全唯讀，不寫任何 marker。** hooked app 的 API 102 remote preferences 唯讀；
   Hook 不寫入 `bbc_legacy_migrated`、`install_classification`、`bbc_enable_pending`，
-  也不改政策草稿（位元不變）。所有 durable 寫入都由 owner App 在其可寫入的
+  也不改政策草稿（值不變；不刪除、不清空、不改寫 draft keys）。所有 durable 寫入都由 owner App 在其可寫入的
   `XposedService.getRemotePreferences` 通道完成；Hook 只讀取同一批 coherent 鍵。
 - **owner App 每次 bind 都重新確認分類。** 分類＋一次性遷移標記在同一個 forced durable
   commit 寫入，只有 `Confirmed` 算數；bind commit 失敗會對該 generation 安裝 Unknown
-  fence，下一次 bind 重試。App 從未開啟或 commit 一直失敗時，既有安裝維持 OFF。
+  fence，下一次 bind 重試。若 App 從未開啟或 commit 一直失敗，則在沒有新的明確 opt-in 時，既有安裝維持 OFF。
 - **app-only `bbc_enable_pending` 讓 cold-start／rebind 收斂，但不反轉 OFF。** grant 時
   App 在同一個 atomic forced commit 寫入 `bbc_preactivation_optin=true` 與
   `bbc_enable_pending=true`；其後每一次 runtime 偏好寫入（consumer 的 enable 與使用者的
@@ -132,14 +135,21 @@ opt-in 是使用者對「生效前注入」的明確同意，classification 只�
 legacy 授權依據。App 目前不會在寫入 `NEW_GENERATION_NOT_CONSENTED` 的同一個
 commit 清除 opt-in／marker，因此**重裝（uninstall/reinstall）或資料還原**後若
 舊的 `bbc_preactivation_optin=true` 仍殘留，Hook 會視為已同意而開閘；這是
-remote-prefs 生命週期與 reinstall 語意的已知限制，不是資料安全保證。要撤銷
-同意必須由使用者明確 OFF（寫入 opt-in=false／runtime=false），不能只靠分類鍵。
+remote-prefs 生命週期與 reinstall 語意的已知限制，不是資料安全保證。目前沒有已驗證的
+App 內撤回路徑：使用者明確 OFF 只會寫入 runtime=false 並在同一 commit 清除 pending
+標記，同意鍵保留；若 classification＋migration marker 殘留，legacy 授權仍可能生效。
+同意鍵位於 LSPosed daemon 側的 remote prefs（不是 App 私有資料），其生命週期仍
+DEVICE-UNVERIFIED（`docs/TAB7_BBC_INJECTION_PLAN.md` 註記 `pm clear` 不清 daemon 側
+prefs、卸載才 wipe，尚未實機驗證），不能保證清除 App 資料即可撤回同意。
+分類鍵本身永遠不能撤銷同意。
 
 ## 破壞性變更與 key 穩定性
 
-`bbc_preactivation_optin`、`bbc_legacy_migrated` 與 `install_classification`
-（連同其分類值字彙）是 breaking-change-sensitive keys。**重命名任何一個或其值
-都會放棄已持久化的同意／遷移／分類狀態**，必須經過明確的遷移計劃與審查；
+`bbc_preactivation_optin`、`bbc_legacy_migrated`、`install_classification`
+（連同其分類值字彙）與 app-only 的 `bbc_enable_pending` 是
+breaking-change-sensitive keys。**重命名任何一個或其值都會放棄已持久化的
+同意／遷移／分類狀態**（`bbc_enable_pending` 改名只會失去 pending-enable 收斂，
+方向是 fail-closed：不會因此多開效應），必須經過明確的遷移計劃與審查；
 `BbcPreactivationGateTest` 以字面值 pin 住鍵與值。
 
 ## 後果
@@ -150,8 +160,8 @@ remote-prefs 生命週期與 reinstall 語意的已知限制，不是資料安�
 - 既有安裝的舊政策草稿完全保留；owner App **額外寫入一個一次性遷移標記與分類**
   （都在其可寫入的 `XposedService` remote-prefs 通道），Hook 端唯讀；不聲稱 Hook
   端曾完成任何寫入。
-- 既有 hybrid 測試中「首次讀取失敗 fail-open」的預期已如實改為 fail-closed；
-  未刪除或跳過任何測試。API 102 marker-writer 測試
+- 沒有測試被跳過；既有 hybrid 測試中「首次讀取失敗 fail-open」的預期已改寫為
+  fail-closed 版本（非靜默移除）。API 102 marker-writer 測試
   (`BbcMigrationMarkerTest.kt`) 已隨其 production writer 一併移除（Hook 唯讀），
   並由 read-only／owner-write 測試取代。
 - **已知限制（App opt-in commit Unknown 與冷行程）**：`commit(false)`／拋錯時如實
@@ -165,6 +175,9 @@ remote-prefs 生命週期與 reinstall 語意的已知限制，不是資料安�
   授權與效應仍可能不一致。因此**不能**宣稱「Hook 一定不提前生效」，也**不能**宣稱
   「App 重啟一定自癒」；重啟只是重新讀取，不保證回到重新詢問，hook 行程的快取亦可能
   落後。這是同意 UX 的可觀測限制，不據此宣稱已修正或資料安全。
+- **SEC-F1（誠實揭露）**：hook 行程的 `RemotePreferences` `mMap` 是一次性快取
+  （API 102 無跨行程推送）。停用或撤回同意可能要到被 hook 的行程重啟（或開機）
+  後才會被觀察到；不得宣稱即時生效，也不保證 60 秒內或下一次 poll 看到新值。
 - 真實 LSPosed 跨行程可見性（remote prefs 的 daemon／`mMap` 快取是否如預期重同步）
   仍 **DEVICE-UNVERIFIED**；Samsung 冷啟動刪除（#75，DELETE 早於 BBC 回調）亦
   **DEVICE-UNVERIFIED**。opt-in 只校正「生效前取得同意」的時機，**不是 #75 防護**，
