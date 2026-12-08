@@ -2883,16 +2883,25 @@ class MainActivity : ComponentActivity() {
             consentDialogPending = false
             bbcToggleController?.setConsentPending(false)
             dismissBbcConsentDialogSilently()
-            pendingIntentChecked = lastSettledChecked
-            // P1-A: abandon any app-scoped intent left by an older UI/in-flight
-            // tap. A stale intent has the same sequence-aware authority as this
-            // restore and would otherwise repaint the box on the next render.
-            app.bbcToggleRuntimeState.abandonLatestUserIntent()
+            // Cancel restores the confirmable pre-dialog value with ZERO writes,
+            // but it must NEVER mask a durable effect with a synthetic intent:
+            //  * if the app-scoped pending intent is an OFF, it belongs to a real
+            //    write queued BEFORE this dialog. Do not abandon it: keep
+            //    projecting OFF so a stale Confirmed(true) cannot repaint ON, and
+            //    let the durable OFF outcome land (S1-7);
+            //  * otherwise drop any stale ON intent and let the effect axis drive.
+            // F-06: with no pending OFF we deliberately restore the captured
+            // pre-dialog UI value (fail-closed presentation) instead of reading
+            // effectStatus here; a persisted effect that disagrees will arrive as
+            // the next Confirmed emission and correct the box then.
+            val pendingOff = app.bbcToggleRuntimeState.latestIntentProjectedValue() == false
+            if (!pendingOff) app.bbcToggleRuntimeState.abandonLatestUserIntent()
+            pendingIntentChecked = if (pendingOff) false else null
+            val restoreTarget = if (pendingOff) false else lastSettledChecked
             // Cancel is a UI-only restore with ZERO writes: it uses the ONE
-            // writer directly (no projection needed — the value is the exact
-            // pre-dialog state we captured).
-            setChecked(lastSettledChecked)
-            bbcToggleController?.restoreConsentUi(lastSettledChecked)
+            // writer directly (no projection needed).
+            setChecked(restoreTarget)
+            bbcToggleController?.restoreConsentUi(restoreTarget)
         }
 
         // R5-02: the explicit OFF control's action. It deliberately does NOT

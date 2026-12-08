@@ -870,7 +870,9 @@ class BbcToggleConcurrencyTest {
         consentRead: suspend (Long) -> BbcConsentAuthoritativeRead = { generation ->
             BbcConsentDurableSnapshot.failClosed().forGeneration(generation)
         },
-        state: BbcToggleRuntimeState = BbcToggleRuntimeState(initialConfirmed = false),
+        state: BbcToggleRuntimeState = BbcToggleRuntimeState(
+            initialConfirmed = false, sequence = holder.sequence,
+        ),
         effectRead: suspend () -> BbcRuntimePrefValue = { BbcRuntimePrefValue.UNAVAILABLE },
     ): BbcToggleCoordinator {
         val dispatcher = StandardTestDispatcher(testScheduler)
@@ -1103,7 +1105,7 @@ class BbcToggleConcurrencyTest {
         val sink = Sink(initial = false)
         val holder = BbcActivationConsentHolder()
         holder.onServiceGenerationChanged(1L)
-        val state = BbcToggleRuntimeState() // production-neutral seed
+        val state = BbcToggleRuntimeState(sequence = holder.sequence) // production-neutral seed
         var reads = 0
         val coordinator = splitLaneCoordinator(
             sink, holder, state = state, effectRead = { reads++; BbcRuntimePrefValue.FALSE },
@@ -1202,7 +1204,8 @@ class BbcToggleConcurrencyTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val appScope = CoroutineScope(SupervisorJob() + dispatcher)
         val coordinator = BbcToggleCoordinator(
-            scope = appScope, state = BbcToggleRuntimeState(initialConfirmed = false),
+            scope = appScope,
+            state = BbcToggleRuntimeState(initialConfirmed = false, sequence = holder.sequence),
             commit = { BbcWriteOutcome.Confirmed(it) }, io = dispatcher,
             consentCommit = { throw CancellationException("binder interrupted") },
             consentHolder = holder,
@@ -1389,7 +1392,7 @@ class BbcToggleConcurrencyTest {
             val freshSeq = state.nextSequence()
             assertEquals(1L, staleSeq)
             assertEquals(2L, freshSeq)
-            val staleCallbackCalls = AtomicInteger(0)
+            val staleOutcome = CompletableDeferred<BbcWriteOutcome>()
             val freshCallbackCalls = AtomicInteger(0)
 
             coordinator.submitWithExplicitSequenceForTests(freshSeq, true) { freshCallbackCalls.incrementAndGet() }
@@ -1397,7 +1400,7 @@ class BbcToggleConcurrencyTest {
 
             val submitReturned = CountDownLatch(1)
             submitter.execute {
-                coordinator.submitWithExplicitSequenceForTests(staleSeq, false) { staleCallbackCalls.incrementAndGet() }
+                coordinator.submitWithExplicitSequenceForTests(staleSeq, false) { staleOutcome.complete(it) }
                 submitReturned.countDown()
             }
             check(submitReturned.await(5, TimeUnit.SECONDS))
@@ -1414,7 +1417,12 @@ class BbcToggleConcurrencyTest {
             assertEquals("only the newer value may reach the store",
                 listOf("start:true", "end:true"), sink.snapshot())
             assertEquals(1, freshCallbackCalls.get())
-            assertEquals("stale write must never notify its caller", 0, staleCallbackCalls.get())
+            // T-03: await the callback instead of racing the skippedWrites spin.
+            assertEquals(
+                "stale write must be reported as Skipped, never left silent",
+                BbcWriteOutcome.Skipped,
+                withTimeout(5_000L) { staleOutcome.await() },
+            )
             assertEquals(
                 "older sequence must be rejected BEFORE commit()",
                 1, coordinator.skippedWrites(),
@@ -1708,7 +1716,7 @@ class BbcToggleConcurrencyTest {
         // trySend() must fail this test.
         val coordinatorSrc = prodSource("BbcToggleCoordinator.kt").readText()
         val atomicSubmit = functionBlock(coordinatorSrc, "fun submit(value: Boolean")
-        val critical = functionBlock(atomicSubmit, "synchronized(enqueueLock)")
+        val critical = functionBlock(atomicSubmit, "synchronized(writerLock)")
         assertTrue("enqueue must share the lock with allocation",
             critical.contains("writes.trySend("))
         assertTrue("allocation must be inside the lock",
@@ -1741,7 +1749,8 @@ class BbcToggleConcurrencyTest {
         val minted = CompletableDeferred<Long>()
         val release = CompletableDeferred<Unit>()
         val coordinator = BbcToggleCoordinator(
-            scope = appScope, state = BbcToggleRuntimeState(initialConfirmed = false),
+            scope = appScope,
+            state = BbcToggleRuntimeState(initialConfirmed = false, sequence = holder.sequence),
             commit = { sink.commit(it) }, io = dispatcher,
             consentCommitAt = { generation ->
                 BbcConsentWriteResult(BbcWriteOutcome.Confirmed(true), generation, s1)
@@ -1783,5 +1792,65 @@ class BbcToggleConcurrencyTest {
         assertEquals(false, sink.persisted)
         assertFalse("the stale grant must never have been certified on S2",
             holder.currentState() is BbcActivationConsentState.Granted)
+    }
+
+    // --- R6-01: admission fence and atomic-submit liveness -------------------
+
+    /**
+     * S1-3: a write dropped by the pre-commit ADMISSION fence is not silent. It
+     * never reaches disk, but its caller receives Skipped.
+     */
+    @Test
+    fun fencedWriteReceivesSkippedCallback() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val sink = Sink(initial = false)
+        val state = BbcToggleRuntimeState(initialConfirmed = false)
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = state, commit = { sink.commit(it) }, io = dispatcher,
+        )
+        val staleOutcomes = mutableListOf<BbcWriteOutcome>()
+        val staleSeq = state.nextSequence()
+        assertEquals(
+            BbcWorkEnqueue.Accepted,
+            coordinator.submit(staleSeq, false, onResult = { staleOutcomes.add(it) }),
+        )
+        val freshSeq = coordinator.submit(true) {}
+        assertEquals("the atomic submit is newer", 2L, freshSeq)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(
+            "the fenced write must report Skipped, never vanish",
+            listOf<BbcWriteOutcome>(BbcWriteOutcome.Skipped), staleOutcomes,
+        )
+        assertEquals("the fenced OFF must never reach disk", listOf(true), sink.commits)
+        assertEquals(1, coordinator.skippedWrites())
+    }
+
+    /** S1-4: a dead consumer must not be reported as an accepted atomic submit. */
+    @Test
+    fun atomicSubmitOnDeadConsumerDoesNotClaimAccepted() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val commits = mutableListOf<Boolean>()
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = BbcToggleRuntimeState(initialConfirmed = false),
+            commit = { commits.add(it); BbcWriteOutcome.Confirmed(it) }, io = dispatcher,
+        )
+        testScheduler.runCurrent()
+        appScope.cancel()
+        testScheduler.runCurrent()
+        assertFalse(coordinator.isConsumerActive())
+
+        var outcome: BbcWriteOutcome? = null
+        val seq = coordinator.submit(false) { outcome = it }
+        assertEquals(BbcToggleCoordinator.REJECTED_SEQUENCE, seq)
+        assertEquals("a rejected submit reports Skipped, not silence",
+            BbcWriteOutcome.Skipped, outcome)
+        testScheduler.advanceUntilIdle()
+        assertTrue(commits.isEmpty())
+        assertEquals("a rejected submit must not burn an allocator sequence",
+            0L, coordinator.latestSequence())
     }
 }

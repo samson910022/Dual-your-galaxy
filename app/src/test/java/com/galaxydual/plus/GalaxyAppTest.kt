@@ -1062,7 +1062,7 @@ class GalaxyAppTest {
         val reads = mutableListOf<Long>()
         val coordinator = BbcToggleCoordinator(
             scope = coordinatorScope,
-            state = BbcToggleRuntimeState(),
+            state = BbcToggleRuntimeState(sequence = holder.sequence),
             commit = { BbcWriteOutcome.Confirmed(it) },
             io = coordinatorDispatcher,
             consentRead = { generation ->

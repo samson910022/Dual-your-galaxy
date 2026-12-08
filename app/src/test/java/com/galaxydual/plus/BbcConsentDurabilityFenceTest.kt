@@ -104,7 +104,7 @@ class BbcConsentDurabilityFenceTest {
         coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
         return BbcToggleCoordinator(
             scope = appScope,
-            state = BbcToggleRuntimeState(initialConfirmed = false),
+            state = BbcToggleRuntimeState(initialConfirmed = false, sequence = holder.sequence),
             commit = { BbcWriteOutcome.Confirmed(it) },
             io = dispatcher,
             consentCommit = { if (service.commitBoolean(optinKey, true)) Confirmed() else Unknown() },
@@ -231,7 +231,7 @@ class BbcConsentDurabilityFenceTest {
         coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
         val localReadCoordinator = BbcToggleCoordinator(
             scope = appScope,
-            state = BbcToggleRuntimeState(initialConfirmed = false),
+            state = BbcToggleRuntimeState(initialConfirmed = false, sequence = holder.sequence),
             commit = { BbcWriteOutcome.Confirmed(it) },
             io = dispatcher,
             consentCommit = { BbcWriteOutcome.Unknown },
@@ -499,7 +499,7 @@ class BbcConsentDurabilityFenceTest {
         val appScope = CoroutineScope(SupervisorJob() + dispatcher)
         coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
         val coordinator = BbcToggleCoordinator(
-            scope = appScope, state = BbcToggleRuntimeState(initialConfirmed = false),
+            scope = appScope, state = BbcToggleRuntimeState(initialConfirmed = false, sequence = holder.sequence),
             commit = { BbcWriteOutcome.Confirmed(it) }, io = dispatcher,
             consentCommitAt = { captured ->
                 assertEquals(1L, captured) // captured at user-intent time
@@ -622,7 +622,7 @@ class BbcConsentDurabilityFenceTest {
         val appScope = CoroutineScope(SupervisorJob() + dispatcher)
         coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
         val coordinator = BbcToggleCoordinator(
-            scope = appScope, state = BbcToggleRuntimeState(initialConfirmed = false),
+            scope = appScope, state = BbcToggleRuntimeState(initialConfirmed = false, sequence = holder.sequence),
             commit = { BbcWriteOutcome.Confirmed(it) }, io = dispatcher,
             consentCommit = { consentWrites++; Confirmed() },
             consentRead = { gen -> service.freshInstance().authoritativeRead(gen) },
@@ -772,7 +772,7 @@ class BbcConsentDurabilityFenceTest {
         val enableWrites = mutableListOf<Boolean>()
         val coordinator = BbcToggleCoordinator(
             scope = appScope, io = dispatcher,
-            state = BbcToggleRuntimeState(initialConfirmed = false),
+            state = BbcToggleRuntimeState(initialConfirmed = false, sequence = holder.sequence),
             commit = { value -> enableWrites.add(value); Confirmed() },
             consentCommitAt = { generation -> BbcConsentWriteResult(Confirmed(), generation, s2) },
             currentSession = { s2 },
@@ -818,7 +818,7 @@ class BbcConsentDurabilityFenceTest {
 
         val coordinator = BbcToggleCoordinator(
             scope = appScope, io = dispatcher,
-            state = BbcToggleRuntimeState(initialConfirmed = false),
+            state = BbcToggleRuntimeState(initialConfirmed = false, sequence = holder.sequence),
             commit = { value -> enableWrites.add(value); Confirmed() },
             consentCommitAt = { _ ->
                 // A rebind lands AFTER the coordinator's authority check but
@@ -891,7 +891,7 @@ class BbcConsentDurabilityFenceTest {
         coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
         var readSession = s2 // same prefs, gen 2
         val coordinator = BbcToggleCoordinator(
-            scope = appScope, state = BbcToggleRuntimeState(initialConfirmed = false),
+            scope = appScope, state = BbcToggleRuntimeState(initialConfirmed = false, sequence = holder.sequence),
             commit = { Confirmed() }, io = dispatcher,
             consentCommitAt = { BbcConsentWriteResult(Unknown(), 2L, s2) },
             consentRead = { _ ->

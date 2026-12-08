@@ -184,8 +184,13 @@ class BbcPreactivationConsentTest {
         assertTrue("cancel must supersede the APP-SCOPED intent so a late write is dropped",
             cancel.contains("consentHolder.supersedeActiveIntent()"))
         assertTrue("cancel must atomically restore the controller UI state",
-            cancel.contains("bbcToggleController?.restoreConsentUi(lastSettledChecked)"))
-        assertTrue(cancel.contains("setChecked(lastSettledChecked)"))
+            cancel.contains("bbcToggleController?.restoreConsentUi(restoreTarget)"))
+        assertTrue(cancel.contains("setChecked(restoreTarget)"))
+        assertTrue("a queued OFF must survive cancel (no invented ON restore)",
+            cancel.contains("pendingOff") &&
+                cancel.contains("if (!pendingOff) app.bbcToggleRuntimeState.abandonLatestUserIntent()"))
+        assertTrue("cancel must not project an invented pending value",
+            cancel.contains("pendingIntentChecked = if (pendingOff) false else null"))
         assertFalse("cancel must never write the opt-in", cancel.contains("setBbcPreactivationOptIn"))
         assertFalse("cancel must never claim an effect toggle", cancel.contains("onToggle("))
         assertFalse("cancel must never fabricate an OFF via a raw checkbox set",

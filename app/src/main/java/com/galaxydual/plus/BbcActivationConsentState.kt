@@ -457,10 +457,11 @@ private val LEGACY_CLASSIFICATIONS = setOf(
 internal class BbcActivationConsentHolder(
     /**
      * Shared with [BbcToggleRuntimeState] in production so an OFF toggle and a
-     * pending consent intent live in ONE sequence domain. Tests that construct
-     * the holder alone get their own monotonic counter.
+     * pending consent intent live in ONE sequence domain.
+     * [BbcToggleCoordinator] enforces that both sides receive the same
+     * instance. Tests that construct the holder alone get their own counter.
      */
-    private val sequence: AtomicLong = AtomicLong(),
+    internal val sequence: AtomicLong = AtomicLong(),
 ) {
 
     private data class Fenced(

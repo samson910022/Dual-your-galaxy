@@ -23,6 +23,7 @@
 // without Robolectric.
 package com.galaxydual.plus
 
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -34,7 +35,21 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Result reported to a caller that enqueued work on the app IO lane. */
+/**
+ * Result reported to a caller that enqueued work on the app IO lane.
+ *
+ * The precise contract is:
+ *  * an intent ADMITTED to a lane either runs, is replaced by a newer
+ *    same-axis intent (its `onReplaced` fires), or is dropped by the
+ *    pre-commit admission fence (its result callback receives
+ *    [BbcWriteOutcome.Skipped]);
+ *  * an intent COALESCED before it is dequeued (the CONFLATED atomic lane and
+ *    the read lanes) is superseded by a newer same-axis intent and receives no
+ *    callback: the newer intent represents the user's final choice;
+ *  * an intent REJECTED at enqueue time ([Rejected], [SupersededByNewer])
+ *    receives no result callback. The returned value IS the answer; callers
+ *    must not wait for an outcome that will never come.
+ */
 internal enum class BbcWorkEnqueue {
     /** Accepted: the work will run unless a NEWER intent on the SAME axis replaces it. */
     Accepted,
@@ -86,12 +101,17 @@ internal data class BbcConsentWriteResult(
  * [submit] overload is for callers that already minted the intent sequence.
  * Sequence numbers stay monotonic across rebuilds.
  *
- * #81: the pre-commit sequence fence in [executeToggle] remains as defense in
- * depth. It is what makes [submitWithExplicitSequenceForTests] (test-only) safe
- * and it protects any future caller that bypasses the atomic path. A write whose
- * sequence is older than the latest issued intent is discarded wholesale (no
- * commit, no mark, no callback), because state.mark()'s result-only fence is
- * too late to protect the persisted preference.
+ * #81: the pre-commit fence in [executeToggle] remains as defense in depth, but
+ * it is an ADMISSION fence, not an allocator fence (R6-01/S1-1). The shared
+ * [BbcToggleRuntimeState.nextSequence] allocator is also advanced by dialog,
+ * consent and auto-enable bookkeeping that never enters the writer lane; using
+ * it as the fence let a mere dialog open discard a queued user OFF. This class
+ * therefore owns [admittedHighWater], updated only when a [Work.Toggle] is
+ * actually admitted, and [executeToggle] compares against that. A write older
+ * than the newest ADMITTED intent is superseded: no commit and no mark, but its
+ * caller still receives [BbcWriteOutcome.Skipped] (S1-3) so no path waits
+ * forever. state.mark()'s result fence stays as the second line of defense.
+ * The allocator high-water remains monotonic for ordering/telemetry only.
  *
  * Cancellation of a controller's UI must NOT cancel this consumer or an
  * in-flight commit; `dispose()` on the controller only detaches UI callbacks.
@@ -145,8 +165,17 @@ internal class BbcToggleCoordinator(
     private val consentRead: suspend (Long) -> BbcConsentAuthoritativeRead = { generation ->
         BbcConsentDurableSnapshot.failClosed().forGeneration(generation)
     },
-    /** The one app-scoped authorization holder; shared across all UI rebuilds. */
-    internal val consentHolder: BbcActivationConsentHolder = BbcActivationConsentHolder(),
+    /**
+     * The one app-scoped authorization holder; shared across all UI rebuilds.
+     *
+     * R6-01/S1-5: it MUST share ONE intent-sequence domain with [state]. The
+     * default derives from [state] so a caller that does not care cannot
+     * silently split the domain; an explicitly supplied holder is checked by the
+     * `init` block below. Sharing is what makes a user OFF, a dialog intent and
+     * an auto-enable claim comparable.
+     */
+    internal val consentHolder: BbcActivationConsentHolder =
+        BbcActivationConsentHolder(sequence = state.sequence),
     /**
      * R5-02: authoritative four-state persisted effect-value read. Always
      * executes on [io] inside the SAME app-lifetime consumer, never on Main.
@@ -173,12 +202,31 @@ internal class BbcToggleCoordinator(
      */
     private val currentSession: () -> BbcConsentSessionIdentity? = { null },
 ) {
+    init {
+        // R6-01/S1-5: the holder and the runtime state are two views of ONE
+        // app-scoped intent domain. Wiring them with separate counters used to
+        // fail silently (OFF and dialog intents became incomparable); now it
+        // fails loudly at construction.
+        require(consentHolder.sequence === state.sequence) {
+            "BbcToggleCoordinator requires BbcActivationConsentHolder and " +
+                "BbcToggleRuntimeState to share ONE AtomicLong intent sequence"
+        }
+    }
+
     /**
-     * TEST-ONLY seam (mirrors GalaxyApp.bbcClassificationPrefsProvider): invoked
-     * with the freshly minted effect-axis sequence by the two consumer-owned
-     * enable paths, AFTER the mint and BEFORE any OFF-authority check. Production
-     * leaves it null. A test suspends here to force a user OFF to be recorded
-     * and enqueued strictly after the mint; the enable must then lose.
+     * TEST-ONLY seam: suspends after the non-mutating authority precheck and
+     * BEFORE the writer admission lock / sequence mint (R6-01/S1-2). Production
+     * leaves it null. A test parks here to submit a user OFF in the gap that
+     * used to exist between "precheck passed" and "sequence minted"; the resumed
+     * enable must then re-check authority and abort WITHOUT minting.
+     */
+    internal var beforeEffectSequenceMintHook: (suspend () -> Unit)? = null
+
+    /**
+     * TEST-ONLY seam: invoked AFTER a consumer-owned enable was ADMITTED to the
+     * writer lane, with its admitted sequence. Production leaves it null. A test
+     * suspends here to force a user OFF to be recorded and enqueued strictly
+     * after the enable; the OFF must win the same-axis slot and the fence.
      */
     internal var effectSequenceMintHook: (suspend (Long) -> Unit)? = null
 
@@ -234,7 +282,6 @@ internal class BbcToggleCoordinator(
     // older one (its onReplaced is invoked, so no caller ever assumes it ran).
     // No CROSS-axis replacement is possible: a read can never evict an OFF or a
     // consent grant, and a consent write can never evict a queued toggle.
-    private val slotLock = Any()
     private val pendingToggle = AtomicReference<Work.Toggle?>(null)
     private val pendingConsentWrite = AtomicReference<Work.ConsentWrite?>(null)
     private val pendingRead = AtomicReference<Work.ConsentRead?>(null)
@@ -246,30 +293,44 @@ internal class BbcToggleCoordinator(
     private val wake = Channel<Unit>(Channel.CONFLATED)
 
     // #81 atomic-submit lane: the 2-arg submit() mints its sequence and enqueues
-    // its Work here INSIDE enqueueLock, so mint+enqueue are one critical section.
-    // The phase-2 per-axis slots below carry the explicit-sequence overloads.
+    // its Work here INSIDE writerLock, so mint+enqueue are one critical section.
+    // The phase-2 per-axis slots above carry the explicit-sequence overloads.
     // Both paths are drained by the SAME single consumer below, so all commits
     // remain serialized process-wide.
     private val writes = Channel<Work.Toggle>(Channel.CONFLATED)
 
     /**
-     * Sequence allocation and channel enqueue share ONE critical section.
-     * Without it, two callers can interleave as allocate(N) / allocate(N+1) /
-     * send(N+1) / send(N); CONFLATED keeps the last SEND, so the stale lower
-     * sequence would overwrite the newer value on disk and never notify the
-     * newest intent's caller (#81 follow-up B).
+     * THE admission serializer (R6-01/S1-2): sequence allocation, slot
+     * admission, consent/intent bookkeeping and admission-high-water updates
+     * all share this ONE lock. It replaces the former split [enqueueLock] /
+     * [slotLock]; a check-then-mint-then-enqueue path can no longer be
+     * interleaved by a Main-thread OFF.
+     *
+     * Lock order is [writerLock] -> [BbcActivationConsentHolder]. Holder
+     * methods are `@Synchronized` and never call back into this class, so the
+     * order is acyclic. The critical section is memory-only: no I/O and no
+     * suspend point (the test hooks are deliberately outside it).
      */
-    private val enqueueLock = Any()
+    private val writerLock = Any()
 
     /**
-     * Test seam only — invoked INSIDE [enqueueLock], after the sequence is
+     * The newest sequence actually ADMITTED into a writer lane (the atomic
+     * channel or a per-axis slot). This is the ONLY fence source for
+     * [executeToggle] (R6-01/S1-1): the shared allocator also advances for
+     * dialog intents, consent bookkeeping and auto-enable claims that never
+     * become a write, and fencing on that discarded a queued user OFF.
+     */
+    private val admittedHighWater = AtomicLong(0L)
+
+    /**
+     * Test seam only — invoked INSIDE [writerLock], after the sequence is
      * allocated but before trySend. Must not throw and is null in production.
      * A test can park here to observe that a concurrent [submit] cannot make
      * progress (and cannot allocate a higher sequence) until the lock is freed.
      */
     internal var afterBbcSequenceAllocatedForTests: ((Long) -> Unit)? = null
 
-    /** Test seam only: writes dropped by the pre-commit sequence fence (C1/#81). */
+    /** Test seam only: writes dropped by the pre-commit admission fence (C1/#81). */
     @Volatile
     private var skippedWrites: Int = 0
 
@@ -286,7 +347,7 @@ internal class BbcToggleCoordinator(
             // Pop ONE lane at a time: OFF/high-priority toggles run first, but
             // a consent write that was pending alongside a toggle must still be
             // executed in this same drain (not lost on `continue`).
-            val toggle = synchronized(slotLock) { pendingToggle.getAndSet(null) }
+            val toggle = synchronized(writerLock) { pendingToggle.getAndSet(null) }
             if (toggle != null) {
                 executeToggle(toggle)
                 continue
@@ -298,7 +359,7 @@ internal class BbcToggleCoordinator(
                 executeToggle(atomicToggle)
                 continue
             }
-            val consentWrite = synchronized(slotLock) { pendingConsentWrite.getAndSet(null) }
+            val consentWrite = synchronized(writerLock) { pendingConsentWrite.getAndSet(null) }
             if (consentWrite != null) {
                 executeConsentWrite(consentWrite)
                 continue
@@ -363,17 +424,20 @@ internal class BbcToggleCoordinator(
     }
 
     private suspend fun executeToggle(work: Work.Toggle) {
-        // #81: pre-commit sequence fence (defense in depth). A write whose
-        // sequence is older than the latest issued intent must never reach the
-        // non-cancellable commit — state.mark()'s result-only fence is too late
-        // to protect the persisted preference. The counter is SHARED with
-        // consentHolder in production, so EVERY mint (including a resync's
-        // bookkeeping) raises this high-water mark: a coordinator path must
-        // never mint without enqueueing, or it would drop an OFF already queued
-        // at a lower sequence. Consent writes are additionally fenced by the
-        // holder. Skipped writes commit/mark/callback nothing.
-        if (work.sequence < state.latestSequence()) {
+        // #81/R6-01: pre-commit ADMISSION fence (defense in depth). A write
+        // older than the newest ADMITTED intent must never reach the
+        // non-cancellable commit. The allocator is deliberately NOT consulted:
+        // dialog/consent/auto-enable bookkeeping mints numbers that never enter
+        // the writer lane, and fencing on those silently discarded a queued
+        // user OFF (S1-1). state.mark() below remains the result fence.
+        //
+        // S1-3: a superseded write is not silent. Its caller receives Skipped
+        // (no durable key was touched, so this is not an Unknown/failure claim),
+        // otherwise a UI waiting for an outcome would wait forever. The
+        // callback is foreign code and never allowed to kill the consumer.
+        if (work.sequence < admittedHighWater.get()) {
             skippedWrites++
+            notifyResult(work.onResult, BbcWriteOutcome.Skipped)
             return
         }
 
@@ -484,26 +548,55 @@ internal class BbcToggleCoordinator(
      * bookkeeping/telemetry. A controller must fence its result callbacks on a
      * token captured BEFORE this call (see BbcInjectionToggleController.onToggle),
      * because an inline consumer can deliver the result before we return.
-     * Never blocks on the consumer; superseded intents simply never get a
-     * callback. Mint + enqueue under [enqueueLock] is the #81 atomicity
-     * invariant; [enqueueToggle]'s sequence-aware slot is the phase-2 lane rule.
+     * Never blocks on the consumer.
+     *
+     * S1-4: a dead consumer / failed send is NOT accepted. The call returns
+     * [REJECTED_SEQUENCE] and reports [BbcWriteOutcome.Skipped] to [onResult]
+     * (no durable key was touched), instead of handing out a sequence that will
+     * never run. Mint + admission under [writerLock] is the #81 atomicity
+     * invariant; [enqueueToggleLocked]'s sequence-aware slot is the phase-2
+     * lane rule.
      */
-    fun submit(value: Boolean, onResult: (BbcWriteOutcome) -> Unit): Long =
-        synchronized(enqueueLock) {
-            val seq = state.nextSequence()
-            afterBbcSequenceAllocatedForTests?.invoke(seq)
-            state.noteToggleIntent(seq, value)
-            writes.trySend(Work.Toggle(seq, value, onResult, {}))
-            wake.trySend(Unit) // same single consumer drains the atomic lane
-            seq
+    fun submit(value: Boolean, onResult: (BbcWriteOutcome) -> Unit): Long {
+        var rejected = false
+        val seq = synchronized(writerLock) {
+            // Check liveness/closure BEFORE minting: a rejected submit must
+            // not burn an allocator sequence (S1-2's "no mint then return").
+            if (!consumer.isActive || writes.isClosedForSend || wake.isClosedForSend) {
+                rejected = true
+                REJECTED_SEQUENCE
+            } else {
+                val minted = state.nextSequence()
+                afterBbcSequenceAllocatedForTests?.invoke(minted)
+                val sent = writes.trySend(Work.Toggle(minted, value, onResult, {}))
+                // F-04: record the intent only once the work is really admitted.
+                // The wake channel is CONFLATED and pre-checked open, so after a
+                // successful send the signal cannot block. A failed send must
+                // not leave a phantom "latest intent" behind.
+                if (sent.isSuccess && wake.trySend(Unit).isSuccess) {
+                    state.noteToggleIntent(minted, value)
+                    admittedHighWater.accumulateAndGet(minted, ::maxOf)
+                    minted
+                } else {
+                    // Unreachable after the precheck (consumer active, both
+                    // channels open); fail closed if a future change closes one
+                    // concurrently. Without a wake the work cannot be promised
+                    // to run, so it is reported as Skipped.
+                    rejected = true
+                    REJECTED_SEQUENCE
+                }
+            }
         }
+        if (rejected) notifyResult(onResult, BbcWriteOutcome.Skipped)
+        return seq
+    }
 
     /**
      * TEST-ONLY / explicit-sequence overload, kept for the #81 race test that
      * deliberately allocates in one order and submits in the opposite order.
-     * It does NOT mint a sequence and does NOT take [enqueueLock]; the
-     * pre-commit fence in [executeToggle] keeps stale explicit sequences
-     * harmless. Production callers must use the atomic [submit] above.
+     * It does NOT mint a sequence; the admission fence in [executeToggle] keeps
+     * stale explicit sequences harmless (and reports Skipped to their caller).
+     * Production callers must use the atomic [submit] above.
      */
     @androidx.annotation.VisibleForTesting
     fun submitWithExplicitSequenceForTests(
@@ -522,42 +615,90 @@ internal class BbcToggleCoordinator(
      * claim the same still-owed enable once without duplicating it here. The
      * same-axis slot rule additionally rejects this handoff if a newer toggle
      * is already pending.
+     *
+     * S1-2: the authority check, sequence allocation and slot admission run in
+     * ONE [writerLock] critical section. A Main-thread OFF can no longer land
+     * between "precheck passed" and "minted", burning an allocator sequence
+     * that used to fence that OFF away.
      */
     private suspend fun driveConsumerEnable(
         reason: Long,
         generation: Long,
         session: BbcConsentSessionIdentity? = null,
     ): Boolean {
-        // Authorise BEFORE minting. The counter is SHARED with the holder in
-        // production, so a mint that does not end in an enqueue raises
-        // latestSequence() and lets the #81 fence drop an OFF already queued at
-        // a lower sequence. None of the checks below mints.
+        // Cheap, non-mutating precheck so an already-impossible enable does not
+        // even take the lock. The authoritative re-check happens under it.
+        if (!consumerEnableStillWanted(reason, generation)) return false
+        // TEST-ONLY suspension point: deliberately OUTSIDE writerLock. The
+        // resume path must re-check everything; it may not trust the precheck.
+        beforeEffectSequenceMintHook?.invoke()
+        var effectSequence = -1L
+        var displaced: (() -> Unit)? = null
+        val admitted = synchronized(writerLock) {
+            if (!consumerEnableStillWanted(reason, generation)) {
+                false
+            } else {
+                effectSequence = state.nextSequence()
+                val admission =
+                    enqueueToggleLocked(effectSequence, true, {}, {}, session)
+                when (admission.result) {
+                    // ReplacedOlder is still a committed enable: an older
+                    // pending ON was explicitly superseded by this newer,
+                    // same-axis handoff. Only a newer intent that already owns
+                    // the slot rejects the enable.
+                    BbcWorkEnqueue.Accepted, BbcWorkEnqueue.ReplacedOlder -> {
+                        displaced = admission.displaced
+                        admittedHighWater.accumulateAndGet(effectSequence, ::maxOf)
+                        true
+                    }
+                    BbcWorkEnqueue.SupersededByNewer, BbcWorkEnqueue.Rejected -> false
+                }
+            }
+        }
+        // F-02: the displaced work's callback is foreign code and runs OUTSIDE
+        // the admission lock, exactly like the enqueueToggle wrapper.
+        displaced?.let(::notifyReplaced)
+        if (admitted) effectSequenceMintHook?.invoke(effectSequence)
+        return admitted
+    }
+
+    /**
+     * Non-mutating authority check shared by the precheck and the locked
+     * re-check. Never mints and never enqueues.
+     */
+    private fun consumerEnableStillWanted(reason: Long, generation: Long): Boolean {
         // STRICT ownership: a resync may have claimed a NEWER enable token R.
         // `isEnableHandledBy(S)` would still be true for S<R and would enqueue
         // a second enable; only the exact current owner may drive one.
         if (!consentHolder.isEnableOwner(reason, generation)) return false
         if (consentHolder.latestAbandonSequence() > reason) return false
         if (state.latestIntentProjectedValue() == false) return false
-        // Mint IMMEDIATELY before the committed enqueue: nothing between the
-        // mint and enqueueToggle() mints again, so the enable's sequence equals
-        // the high-water mark and passes the pre-commit fence. An OFF recorded
-        // after the mint takes a strictly newer number and wins via the fence
-        // and the same-axis slot; the post-mint guards below also skip the
-        // enqueue when the test-only hook parked here.
-        val effectSequence = state.nextSequence()
-        effectSequenceMintHook?.invoke(effectSequence)
-        if (!consentHolder.isEnableOwner(reason, generation)) return false
-        if (consentHolder.latestAbandonSequence() > reason) return false
-        if (state.latestIntentProjectedValue() == false) return false
-        // ReplacedOlder is still a committed enable: an older pending ON was
-        // explicitly superseded by this newer, same-axis handoff. Only a newer
-        // intent that already owns the slot rejects the enable.
-        return when (enqueueToggle(effectSequence, true, {}, {}, session)) {
-            BbcWorkEnqueue.Accepted, BbcWorkEnqueue.ReplacedOlder -> true
-            BbcWorkEnqueue.SupersededByNewer, BbcWorkEnqueue.Rejected -> false
-        }
+        // A durable Confirmed(false) newer than the grant is a real OFF; no
+        // pending intent remains after it is acknowledged, so it must veto here.
+        return !newerConfirmedOffVetoes(reason)
     }
 
+    /**
+     * A Confirmed effect is the strongest evidence this process has. An OFF
+     * applied at/after [reason] is newer than the grant, while one applied
+     * before it is only the prior setting (R5-04) and must not veto forever.
+     */
+    private fun newerConfirmedOffVetoes(reason: Long): Boolean {
+        val effect = state.effectStatus.value
+        return effect is BbcEffectStatus.Confirmed && !effect.value &&
+            state.appliedSequence() >= reason
+    }
+
+    /**
+     * Cold-start convergence: enqueue the still-owed runtime enable exactly
+     * once per generation.
+     *
+     * S1-2/S1-6: the sequence is minted INSIDE the admission critical section
+     * and the ACTUAL minted value is the claim token (no `latestSequence()+1`
+     * prediction). Authority re-checks, claim, mint, slot admission and
+     * high-water update therefore observe one consistent ordering; a rejected
+     * path never leaves a burned allocator sequence that could fence an OFF.
+     */
     private suspend fun maybeDriveResyncEnable(
         generation: Long,
         enablePending: Boolean,
@@ -574,45 +715,78 @@ internal class BbcToggleCoordinator(
         // after the durable optin+marker commit landed; the fresh authoritative
         // read verified it and the holder promoted the attempt.
         // The OFF/cancel comparison uses this GRANT sequence, not the freshly
-        // minted one (which would outrank every recorded abandon). The claim
-        // token is fresh so a later Confirmed S cannot regress a resync-owned R.
+        // minted one (which would outrank every recorded abandon).
         val reason = consentHolder.effectiveGrantSequence()
+        if (!resyncEnableStillWanted(reason)) return
+        // TEST-ONLY suspension point: deliberately OUTSIDE writerLock. The
+        // resume path must re-check authority; it may not trust this precheck.
+        beforeEffectSequenceMintHook?.invoke()
+        var effectSequence = -1L
+        var displaced: (() -> Unit)? = null
+        val admitted = synchronized(writerLock) {
+            if (!resyncEnableStillWanted(reason)) {
+                false
+            } else {
+                // Mint FIRST: the real number is the claim token. The allocator
+                // may advance without admission, which is harmless now that the
+                // execute fence uses admittedHighWater, never the allocator.
+                // F-03: a claim can still refuse (ownership already covers this
+                // grant, or a test injected a holder mutation) and the slot can
+                // refuse a newer same-axis toggle. In both cases the mint is
+                // allocator-only, and keeping the claimed owner token prevents a
+                // duplicate enable for this older grant; a genuinely newer grant
+                // can still outrank it.
+                effectSequence = state.nextSequence()
+                if (!consentHolder.tryClaimResyncEnable(
+                        generation, reason, enablePending, effectSequence,
+                    )
+                ) {
+                    false
+                } else {
+                    val admission =
+                        enqueueToggleLocked(effectSequence, true, {}, {}, session)
+                    when (admission.result) {
+                        BbcWorkEnqueue.Accepted, BbcWorkEnqueue.ReplacedOlder -> {
+                            displaced = admission.displaced
+                            admittedHighWater.accumulateAndGet(effectSequence, ::maxOf)
+                            true
+                        }
+                        BbcWorkEnqueue.SupersededByNewer, BbcWorkEnqueue.Rejected -> false
+                    }
+                }
+            }
+        }
+        // F-02: displaced callback outside the lock.
+        displaced?.let(::notifyReplaced)
+        if (admitted) effectSequenceMintHook?.invoke(effectSequence)
+    }
+
+    /**
+     * Non-mutating resync vetoes (S1-2): repeated before and inside the
+     * admission lock. The holder's claim still performs the authoritative
+     * generation/ownership/abandon checks.
+     */
+    private fun resyncEnableStillWanted(reason: Long): Boolean {
         // SEQUENCE-AWARE effect veto (replaces the old blanket `is Confirmed`):
         //  * Confirmed(true) is already ON — no second enable, ever.
         //  * Confirmed(false) APPLIED after the grant is a real newer OFF and
         //    must veto. Applied BEFORE the grant it is only the prior setting
-        //    and must NOT permanently veto the still-owed enable (that was the
-        //    R5-04 bug: ON never converged until a process restart).
-        //  * A newer projected user intent or abandon is checked below / in the
-        //    holder's claim, so OFF remains highest priority.
+        //    and must NOT permanently veto the still-owed enable (R5-04).
         val effect = state.effectStatus.value
         if (effect is BbcEffectStatus.Confirmed) {
-            if (effect.value) return
-            if (state.appliedSequence() >= reason) return
+            if (effect.value) return false
+            if (state.appliedSequence() >= reason) return false
         }
-        if (state.latestIntentProjectedValue() == false) return
-        // Decide the claim BEFORE minting. The sequence counter is SHARED with
-        // the holder, so a claim rejected after a mint would leave a burned
-        // high-water mark: the #81 fence would then drop an OFF already queued
-        // at a lower sequence. The predicted next number is a fresh ownership
-        // token — strictly newer than every intent issued so far (including a
-        // stale dialog S), so a later Confirmed S cannot regress it into a
-        // second enable. Critically, NO second counter bump happens after the
-        // mint: that used to make latestSequence() > effectSequence and caused
-        // every resync enable to be skipped by the fence.
-        val claim = state.latestSequence() + 1L
-        if (!consentHolder.tryClaimResyncEnable(generation, reason, enablePending, claim)) return
-        // Mint IMMEDIATELY before the committed enqueue, after every early
-        // return and after the claim, so no non-enqueueing path raises the
-        // shared fence. An OFF recorded after this mint takes a strictly newer
-        // number and wins via the fence / same-axis slot; the post-mint guards
-        // below also skip the enqueue when the test-only hook parked here.
-        val effectSequence = state.nextSequence()
-        effectSequenceMintHook?.invoke(effectSequence)
-        if (consentHolder.latestAbandonSequence() > reason) return
-        if (state.latestIntentProjectedValue() == false) return
-        enqueueToggle(effectSequence, true, {}, {}, session)
+        if (state.latestIntentProjectedValue() == false) return false
+        if (consentHolder.latestAbandonSequence() > reason) return false
+        return true
     }
+
+    /** One slot admission plus the displaced callback, if any. */
+    private class ToggleAdmission(
+        val result: BbcWorkEnqueue,
+        val displaced: (() -> Unit)? = null,
+    )
 
     private fun enqueueToggle(
         sequence: Long,
@@ -621,37 +795,51 @@ internal class BbcToggleCoordinator(
         onReplaced: () -> Unit,
         authorizingSession: BbcConsentSessionIdentity? = null,
     ): BbcWorkEnqueue {
-        // Callbacks are invoked AFTER leaving slotLock: they are foreign code
+        // Callbacks are invoked AFTER leaving writerLock: they are foreign code
         // and must never be able to re-enter this serializer while it holds
         // the slot invariant. Callers must not rely on re-entrant enqueueing
         // from within onReplaced/onCoalesced.
-        var displaced: (() -> Unit)? = null
-        val result = synchronized(slotLock) {
-            val old = pendingToggle.get()
-            if (old != null && old.sequence >= sequence) {
-                BbcWorkEnqueue.SupersededByNewer
-            } else {
-                val work = Work.Toggle(sequence, value, onResult, onReplaced, authorizingSession)
-                pendingToggle.set(work)
-                // Accepted must mean SOMETHING WILL RUN. A closed channel or a
-                // dead consumer invalidates the promise: restore the slot and
-                // report Rejected. No replaced callback fires (nothing was
-                // displaced). The slotLock guard keeps the consumer from
-                // popping the slot between set and wake.
-                if (!wakeConsumer()) {
-                    pendingToggle.compareAndSet(work, old)
-                    BbcWorkEnqueue.Rejected
-                } else {
-                    state.noteToggleIntent(sequence, value)
-                    if (old == null) BbcWorkEnqueue.Accepted else {
-                        displaced = old.onReplaced
-                        BbcWorkEnqueue.ReplacedOlder
-                    }
-                }
-            }
+        val admission = synchronized(writerLock) {
+            enqueueToggleLocked(sequence, value, onResult, onReplaced, authorizingSession)
         }
-        displaced?.let(::notifyReplaced)
-        return result
+        admission.displaced?.let(::notifyReplaced)
+        return admission.result
+    }
+
+    /**
+     * Slot admission; the caller MUST hold [writerLock]. A successful
+     * admission updates [admittedHighWater] in the same critical section, so
+     * "accepted" and "visible to the execute fence" can never disagree.
+     */
+    private fun enqueueToggleLocked(
+        sequence: Long,
+        value: Boolean,
+        onResult: (BbcWriteOutcome) -> Unit,
+        onReplaced: () -> Unit,
+        authorizingSession: BbcConsentSessionIdentity? = null,
+    ): ToggleAdmission {
+        val old = pendingToggle.get()
+        if (old != null && old.sequence >= sequence) {
+            return ToggleAdmission(BbcWorkEnqueue.SupersededByNewer)
+        }
+        val work = Work.Toggle(sequence, value, onResult, onReplaced, authorizingSession)
+        pendingToggle.set(work)
+        // Accepted must mean SOMETHING WILL RUN. A closed channel or a dead
+        // consumer invalidates the promise: restore the slot and report
+        // Rejected. No replaced callback fires (nothing was displaced). The
+        // writerLock guard keeps the consumer from popping the slot between
+        // set and wake.
+        if (!wakeConsumer()) {
+            pendingToggle.compareAndSet(work, old)
+            return ToggleAdmission(BbcWorkEnqueue.Rejected)
+        }
+        state.noteToggleIntent(sequence, value)
+        admittedHighWater.accumulateAndGet(sequence, ::maxOf)
+        return if (old == null) {
+            ToggleAdmission(BbcWorkEnqueue.Accepted)
+        } else {
+            ToggleAdmission(BbcWorkEnqueue.ReplacedOlder, old.onReplaced)
+        }
     }
 
     private fun enqueueConsentWrite(
@@ -661,7 +849,7 @@ internal class BbcToggleCoordinator(
         onReplaced: () -> Unit,
     ): BbcWorkEnqueue {
         var displaced: (() -> Unit)? = null
-        val result = synchronized(slotLock) {
+        val result = synchronized(writerLock) {
             val old = pendingConsentWrite.get()
             if (old != null && old.sequence >= sequence) {
                 BbcWorkEnqueue.SupersededByNewer
@@ -705,10 +893,13 @@ internal class BbcToggleCoordinator(
      * Never blocks. [BbcWorkEnqueue] tells the caller whether this intent will
      * run, replaced an older same-axis intent, was rejected because a newer
      * same-axis intent owns the slot, or was rejected because the app-lifetime
-     * consumer is gone. P1-3: the accepted intent is
-     * recorded app-scoped BEFORE enqueueing so a rebuilt View can project it
-     * while the commit is still in flight (or after an Unknown outcome) instead
-     * of replaying a stale Confirmed effect.
+     * consumer is gone. A work that IS admitted but is later dropped by the
+     * pre-commit admission fence still receives [BbcWriteOutcome.Skipped] on
+     * [onResult] (never a silent disappearance). A REJECTED enqueue delivers no
+     * result callback at all: the returned enum is the answer. P1-3: the
+     * accepted intent is recorded app-scoped BEFORE enqueueing so a rebuilt
+     * View can project it while the commit is still in flight (or after an
+     * Unknown outcome) instead of replaying a stale Confirmed effect.
      */
     fun submit(
         sequence: Long,
@@ -740,7 +931,7 @@ internal class BbcToggleCoordinator(
         onResult: (BbcConsentAuthoritativeRead) -> Unit = {},
     ): BbcWorkEnqueue {
         var coalesced: (() -> Unit)? = null
-        val result = synchronized(slotLock) {
+        val result = synchronized(writerLock) {
             val old = pendingRead.get()
             val work = Work.ConsentRead(onResult, onCoalesced)
             pendingRead.set(work)
@@ -769,7 +960,7 @@ internal class BbcToggleCoordinator(
         onResult: (BbcRuntimePrefValue) -> Unit = {},
     ): BbcWorkEnqueue {
         var coalesced: (() -> Unit)? = null
-        val result = synchronized(slotLock) {
+        val result = synchronized(writerLock) {
             val old = pendingEffectRead.get()
             val work = Work.EffectRead(onResult, onCoalesced)
             pendingEffectRead.set(work)
@@ -787,12 +978,37 @@ internal class BbcToggleCoordinator(
         return result
     }
 
-    /** Last user-intent sequence issued in this app process (for tests/telemetry). */
+    /**
+     * Last ALLOCATOR sequence issued in this app process (tests/telemetry).
+     * This is deliberately NOT the admission fence: dialog/consent/enable
+     * bookkeeping also allocates. The writer fence is [admittedHighWater].
+     */
     fun latestSequence(): Long = state.latestSequence()
 
     /** Test seam: the app-lifetime consumer must survive controller disposal. */
     internal fun isConsumerActive(): Boolean = consumer.isActive
 
-    /** Test seam: how many dequeued writes the sequence fence rejected before commit. */
+    /** Test seam: how many dequeued writes the admission fence rejected before commit. */
     internal fun skippedWrites(): Int = skippedWrites
+
+    /** Test seam: the newest sequence actually admitted to a writer lane. */
+    internal fun admittedHighWater(): Long = admittedHighWater.get()
+
+    private fun notifyResult(callback: (BbcWriteOutcome) -> Unit, outcome: BbcWriteOutcome) {
+        try {
+            callback(outcome)
+        } catch (_: Throwable) {
+            // A caller callback must never kill the process-wide consumer.
+        }
+    }
+
+    internal companion object {
+        /**
+         * Returned by the atomic [submit] when the intent was NOT admitted
+         * (dead consumer / closed lane). It is never a valid sequence: the
+         * allocator starts at 1. The caller's `onResult` receives
+         * [BbcWriteOutcome.Skipped] in the same situation.
+         */
+        const val REJECTED_SEQUENCE: Long = -1L
+    }
 }

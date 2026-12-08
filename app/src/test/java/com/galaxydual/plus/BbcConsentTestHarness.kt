@@ -42,6 +42,8 @@ internal class BbcConsentTestHarness(
     val failureToasts: MutableList<Long> = Collections.synchronizedList(mutableListOf())
     /** Inherited-Confirmed CheckBox rewrites observed on this UI. */
     val restored: MutableList<Boolean> = Collections.synchronizedList(mutableListOf())
+    /** Every per-intent effect outcome delivered to the controller (exactly-once probes). */
+    val toggleOutcomes: MutableList<BbcWriteOutcome> = Collections.synchronizedList(mutableListOf())
 
     @Volatile
     var alive: Boolean = true
@@ -130,6 +132,7 @@ internal class BbcConsentTestHarness(
     private val uiScope = CoroutineScope(SupervisorJob() + main)
 
     init {
+        controller.outcomeObserverForTests = { outcome -> toggleOutcomes.add(outcome) }
         // Mirrors MainActivity's lifecycle-aware consent-state collector. The
         // app-scoped StateFlow replays the current state to a rebuilt UI, which
         // is exactly how a rotated Activity learns about a grant that landed
@@ -241,13 +244,14 @@ internal class BbcConsentTestHarness(
         activeSeq = holder.supersedeActiveIntent()
         dialogPending = false
         controller.setConsentPending(false)
-        pendingIntentChecked = lastSettledChecked
-        // MainActivity writes the restored value through the ONE writer
-        // directly (ZERO effect writes, NO projection render) and drops any
-        // stale app-scoped intent that could repaint it on a later render.
-        coordinator.state.abandonLatestUserIntent()
-        setToggleChecked(lastSettledChecked)
-        controller.restoreConsentUi(lastSettledChecked)
+        // Mirror MainActivity (S1-7): a pending OFF predates the dialog and must
+        // survive cancel; never invent an ON restore that masks the effect.
+        val pendingOff = coordinator.state.latestIntentProjectedValue() == false
+        if (!pendingOff) coordinator.state.abandonLatestUserIntent()
+        pendingIntentChecked = if (pendingOff) false else null
+        val restoreTarget = if (pendingOff) false else lastSettledChecked
+        setToggleChecked(restoreTarget)
+        controller.restoreConsentUi(restoreTarget)
     }
 
     /**

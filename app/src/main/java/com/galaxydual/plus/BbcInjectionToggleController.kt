@@ -171,6 +171,7 @@ internal class BbcInjectionToggleController(
         // mistake this very intent for a stale one and drop its result.
         val myIntent = generation
         val seq = coordinator.submit(checked) { outcome ->
+            outcomeObserverForTests?.invoke(outcome)
             // Coordinator consumer thread: bookkeeping advances on EVERY
             // successful commit, BEFORE the fence below — a stale commit really
             // did write to storage. D04: this value is NEVER consulted for a
@@ -200,7 +201,11 @@ internal class BbcInjectionToggleController(
         }
         // F03/telemetry only — the result fence above uses myIntent/generation,
         // which is already published before submit() can deliver a result.
-        lastSubmittedSequence = seq
+        // A rejected atomic submit returns REJECTED_SEQUENCE (-1): keep the
+        // previous token so `lastSubmittedSequence == 0L` still means "this
+        // dialog issued no tap" and inherited-Confirmed sync is not disabled
+        // forever by a dead-consumer rejection.
+        if (seq > 0L) lastSubmittedSequence = seq
     }
 
     /**
@@ -241,4 +246,12 @@ internal class BbcInjectionToggleController(
     internal fun currentGeneration(): Long = generation
 
     internal fun isAlive(): Boolean = alive
+
+    /**
+     * TEST-ONLY observer of every per-intent outcome, invoked BEFORE the UI
+     * fence/queue. Lets a JVM test assert exactly-once delivery (e.g. one
+     * Confirmed(false) for a queued OFF) without depending on dispatcher timing.
+     */
+    @Volatile
+    internal var outcomeObserverForTests: ((BbcWriteOutcome) -> Unit)? = null
 }

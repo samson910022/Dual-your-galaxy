@@ -52,9 +52,10 @@ internal class BbcToggleRuntimeState(
     /**
      * Shared with [BbcActivationConsentHolder] in production so a user OFF and
      * a pending consent intent are compared in ONE app-scoped sequence domain.
-     * A standalone holder keeps its own counter unless one is supplied.
+     * [BbcToggleCoordinator] refuses to wire a holder and a state that do not
+     * share this exact instance. A standalone holder keeps its own counter.
      */
-    private val sequence: AtomicLong = AtomicLong(),
+    internal val sequence: AtomicLong = AtomicLong(),
 ) {
     /**
      * Immutable snapshot so the sequence fence and value can move in one CAS.
@@ -169,10 +170,11 @@ internal class BbcToggleRuntimeState(
     fun nextSequence(): Long = sequence.incrementAndGet()
 
     /**
-     * The last sequence ISSUED by [nextSequence] (0 before the first intent),
-     * not the last one applied by [mark]. The coordinator reads this before
-     * committing (#81) to drop a write whose user intent was superseded while
-     * it waited in the CONFLATED channel; [mark] separately fences the result.
+     * The last sequence ISSUED by [nextSequence] (0 before the first intent) —
+     * the allocator high-water, NOT the writer-admission fence. Dialog, consent
+     * and auto-enable bookkeeping also allocate here; [BbcToggleCoordinator]
+     * owns the separate admitted high-water used to fence writes (R6-01/S1-1).
+     * [mark] separately fences results.
      */
     fun latestSequence(): Long = sequence.get()
 

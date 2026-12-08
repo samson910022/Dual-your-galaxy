@@ -63,7 +63,7 @@ class BbcRuntimeAbsentOffTest {
         coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
         return BbcToggleCoordinator(
             scope = appScope,
-            state = BbcToggleRuntimeState(), // production-neutral seed
+            state = BbcToggleRuntimeState(sequence = holder.sequence), // production-neutral seed
             commit = { value -> commits.add(value); BbcWriteOutcome.Confirmed(value) },
             io = io,
             consentCommitAt = { generation ->
