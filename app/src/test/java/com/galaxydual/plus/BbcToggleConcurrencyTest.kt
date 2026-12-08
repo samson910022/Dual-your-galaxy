@@ -861,6 +861,102 @@ class BbcToggleConcurrencyTest {
         assertEquals(6L, state.appliedSequence())
     }
 
+    /**
+     * R6-02/S2-2 (TR-01): a late outcome from an OLDER session is rejected by
+     * the state fold even when its sequence is higher. The applied mark, its
+     * session and the published effect projection stay exactly as the newer
+     * session left them.
+     */
+    @Test
+    fun olderSessionMarkIsRejected_andDoesNotTouchAppliedState() {
+        val state = BbcToggleRuntimeState()
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        assertTrue(state.mark(BbcWriteOutcome.Confirmed(true), 5L, s2))
+        assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+        assertTrue(s2 isSameSession state.appliedSession())
+
+        assertFalse("an older session's late reply may not overwrite",
+            state.mark(BbcWriteOutcome.Confirmed(false), 6L, s1))
+        assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+        assertTrue(s2 isSameSession state.appliedSession())
+        assertEquals(5L, state.appliedSequence())
+    }
+
+    /**
+     * R6-02/S2-2 (TR-01): the legacy no-sequence overload carries no session,
+     * so it deliberately CLEARS the session stamp (documented on [mark]). It
+     * still folds its value and leaves the sequence fence alone.
+     */
+    @Test
+    fun legacyUnstampedMarkAfterStampedMarkClearsSessionStamp() {
+        val state = BbcToggleRuntimeState()
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        assertTrue(state.mark(BbcWriteOutcome.Confirmed(true), 5L, s2))
+
+        assertTrue("the legacy overload applies unconditionally",
+            state.mark(BbcWriteOutcome.Confirmed(false)))
+        assertEquals(BbcEffectStatus.Confirmed(false), state.effectStatus.value)
+        assertNull("a legacy mark cannot attribute its outcome to an I/O session",
+            state.appliedSession())
+        assertEquals("the legacy overload does not advance the fence",
+            5L, state.appliedSequence())
+    }
+
+    /**
+     * R6-02/S2-1 (TR-02): the session-aware seed rule observed directly on the
+     * holder. Same session and a newer agreeing TRUE keep a Confirmed ON; a
+     * newer FALSE/ABSENT/UNAVAILABLE replaces it with a provisional status; an
+     * older stamped read never overwrites a newer mark; a Confirmed OFF is
+     * R5-04 evidence and is never downgraded.
+     */
+    @Test
+    fun seedFromPersistedRead_isSessionAware() {
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        val s3 = BbcConsentSessionIdentity(3L, Any(), Any())
+
+        fun confirmedOn(): BbcToggleRuntimeState = BbcToggleRuntimeState().also {
+            assertTrue(it.mark(BbcWriteOutcome.Confirmed(true), 1L, s1))
+        }
+
+        // Same session: a Confirmed write is never downgraded by a read.
+        confirmedOn().also { state ->
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s1)
+            assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+        }
+        // A newer session that still reads TRUE agrees with the ON: keep it.
+        confirmedOn().also { state ->
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE, s2)
+            assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+        }
+        // A newer session with FALSE/ABSENT/UNAVAILABLE disproves the stale ON.
+        listOf(
+            BbcRuntimePrefValue.FALSE to BbcEffectStatus.ProvisionalRead(false),
+            BbcRuntimePrefValue.ABSENT to
+                BbcEffectStatus.ProvisionalRuntimeRead(BbcRuntimePrefValue.ABSENT, null),
+            BbcRuntimePrefValue.UNAVAILABLE to
+                BbcEffectStatus.ProvisionalRuntimeRead(BbcRuntimePrefValue.UNAVAILABLE, null),
+        ).forEach { (read, expected) ->
+            confirmedOn().also { state ->
+                state.seedEffectFromPersistedRead(read, s2)
+                assertEquals(expected, state.effectStatus.value)
+            }
+        }
+        // An older stamped read cannot overwrite the newer session's mark.
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(BbcWriteOutcome.Confirmed(false), 2L, s2))
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE, s1)
+            assertEquals(BbcEffectStatus.Confirmed(false), state.effectStatus.value)
+        }
+        // A Confirmed OFF is the newer durable OFF (R5-04): never downgraded.
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(BbcWriteOutcome.Confirmed(false), 2L, s2))
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE, s3)
+            assertEquals(BbcEffectStatus.Confirmed(false), state.effectStatus.value)
+        }
+    }
+
     // --- PR #90 Phase 2: split lanes, explicit same-axis supersession --------
 
     private fun TestScope.splitLaneCoordinator(
@@ -873,7 +969,9 @@ class BbcToggleConcurrencyTest {
         state: BbcToggleRuntimeState = BbcToggleRuntimeState(
             initialConfirmed = false, sequence = holder.sequence,
         ),
-        effectRead: suspend () -> BbcRuntimePrefValue = { BbcRuntimePrefValue.UNAVAILABLE },
+        effectRead: suspend () -> BbcEffectReadResult = {
+            BbcEffectReadResult(BbcRuntimePrefValue.UNAVAILABLE)
+        },
     ): BbcToggleCoordinator {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val appScope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -1108,7 +1206,8 @@ class BbcToggleConcurrencyTest {
         val state = BbcToggleRuntimeState(sequence = holder.sequence) // production-neutral seed
         var reads = 0
         val coordinator = splitLaneCoordinator(
-            sink, holder, state = state, effectRead = { reads++; BbcRuntimePrefValue.FALSE },
+            sink, holder, state = state,
+            effectRead = { reads++; BbcEffectReadResult(BbcRuntimePrefValue.FALSE) },
         )
 
         assertEquals(BbcWorkEnqueue.Accepted, coordinator.submitEffectRead())
@@ -1757,7 +1856,7 @@ class BbcToggleConcurrencyTest {
             },
             commitWithSession = { value, session ->
                 commits.add(value to session)
-                sink.commit(value)
+                BbcRuntimeWriteResult(sink.commit(value), current)
             },
             currentSession = { current },
             consentHolder = holder,

@@ -72,7 +72,7 @@ class BbcRuntimeAbsentOffTest {
             },
             consentRead = { generation -> read(generation) },
             consentHolder = holder,
-            effectRead = { runtimePref },
+            effectRead = { BbcEffectReadResult(runtimePref) },
         )
     }
 
@@ -412,7 +412,7 @@ class BbcRuntimeAbsentOffTest {
             commit = { value -> commits.add(value); BbcWriteOutcome.Confirmed(value) },
             io = io,
             consentHolder = holder,
-            effectRead = { BbcRuntimePrefValue.ABSENT },
+            effectRead = { BbcEffectReadResult(BbcRuntimePrefValue.ABSENT) },
         )
         holder.onServiceGenerationChanged(1L)
         holder.resolve(read(1L, optIn = BbcOptInValue.TRUE, runtime = BbcRuntimePrefValue.ABSENT))

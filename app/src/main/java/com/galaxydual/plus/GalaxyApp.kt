@@ -150,7 +150,7 @@ class GalaxyApp : Application(), XposedServiceHelper.OnServiceListener {
         scope = scope,
         io = io,
         state = bbcToggleRuntimeState,
-        commit = { enabled -> performBbcRuntimeCommit(enabled, null) },
+        commit = { enabled -> performBbcRuntimeCommit(enabled, null).outcome },
         commitWithSession = { enabled, authorizer ->
             performBbcRuntimeCommit(enabled, authorizer)
         },
@@ -166,6 +166,8 @@ class GalaxyApp : Application(), XposedServiceHelper.OnServiceListener {
         consentRead = { generation -> performBbcConsentRead(generation) },
         // R5-02: the persisted effect value is read on this SAME app IO lane,
         // never on Main. R5-03: from the current session's prefs instance.
+        // R6-02/S2-3: the result carries that session so a rebind before the
+        // fold cannot seed the rebuilt UI with a dead instance's value.
         effectRead = { performBbcEffectRead() },
         currentSession = { currentBbcSessionIdentity() },
         consentHolder = bbcActivationConsentHolder,
@@ -199,25 +201,57 @@ class GalaxyApp : Application(), XposedServiceHelper.OnServiceListener {
      * failed currency check we re-read the session and retry the SAME OFF write
      * ONCE against the genuinely current prefs. A second rebind, an absent
      * session or an unresolvable prefs instance reports Unknown honestly.
+     *
+     * R6-02/S2-2/S2-4: the result is stamped with the session actually touched
+     * so a reply that outlived a rebind can never be folded as Confirmed for the
+     * new instance. The retry is OFF-ONLY: replaying a user ON onto a new,
+     * unauthorized session would flip the effect and clear its enable-pending
+     * marker before that session's own resync verified the grant.
+     *
+     * Q1 (known limitation, deliberate): a `Legacy` install's ON that races a
+     * rebind is NOT recovered by resync, because [BbcToggleCoordinator]'s
+     * resync claim only authorizes an explicit `Granted` state. Telemetry/Ux
+     * recovery is the user tapping ON again on the new session. Never writing
+     * ON without verified authority is the higher-priority invariant.
      */
     private fun performBbcRuntimeCommit(
         enabled: Boolean,
         authorizer: BbcConsentSessionIdentity?,
-    ): BbcWriteOutcome {
-        val session = bbcIoSession.get() ?: return BbcWriteOutcome.Unknown
-        val prefs = session.resolvePrefs() ?: return BbcWriteOutcome.Unknown
-        if (authorizer != null && !(authorizer isSameSession session.identity())) {
-            return BbcWriteOutcome.Unknown
+    ): BbcRuntimeWriteResult {
+        val session = bbcIoSession.get()
+            ?: return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown)
+        val prefs = session.resolvePrefs()
+            ?: return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, session.identity())
+        val identity = session.identity()
+        if (authorizer != null && !(authorizer isSameSession identity)) {
+            return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, identity)
         }
         val outcome = commitBbcRuntime(prefs, enabled)
-        if (session.isCurrent(bbcIoSession.get())) return outcome
-        if (authorizer != null) return BbcWriteOutcome.Unknown // never retry an enabled grant
+        if (session.isCurrent(bbcIoSession.get())) {
+            return BbcRuntimeWriteResult(outcome, identity)
+        }
+        if (authorizer != null) {
+            return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, identity) // never retry an enabled grant
+        }
+        // S2-4: only the user's OFF is retried. An ON leaves convergence to the
+        // new session's resync, which re-verifies opt-in + marker first.
+        if (enabled) return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, identity)
 
-        val current = bbcIoSession.get() ?: return BbcWriteOutcome.Unknown
-        if (current === session) return BbcWriteOutcome.Unknown
-        val currentPrefs = current.resolvePrefs() ?: return BbcWriteOutcome.Unknown
+        // S2-6: isCurrent() already includes `current === this`; the old
+        // separate identity check was unreachable.
+        val current = bbcIoSession.get()
+            ?: return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, identity)
+        // F2: resolve prefs BEFORE taking the identity so a resolved instance is
+        // always attributed to its real session (never a null stamp).
+        val currentPrefs = current.resolvePrefs()
+            ?: return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, identity)
+        val currentIdentity = current.identity()
         val retry = commitBbcRuntime(currentPrefs, enabled)
-        return if (current.isCurrent(bbcIoSession.get())) retry else BbcWriteOutcome.Unknown
+        return if (current.isCurrent(bbcIoSession.get())) {
+            BbcRuntimeWriteResult(retry, currentIdentity)
+        } else {
+            BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, currentIdentity)
+        }
     }
 
     /**
@@ -251,11 +285,20 @@ class GalaxyApp : Application(), XposedServiceHelper.OnServiceListener {
         return snapshot.forSession(identity)
     }
 
-    /** R5-03: authoritative four-state effect read from the session's prefs. */
-    private fun performBbcEffectRead(): BbcRuntimePrefValue {
-        val session = bbcIoSession.get() ?: return BbcRuntimePrefValue.UNAVAILABLE
-        val prefs = session.resolvePrefs() ?: return BbcRuntimePrefValue.UNAVAILABLE
-        if (!session.isCurrent(bbcIoSession.get())) return BbcRuntimePrefValue.UNAVAILABLE
+    /**
+     * R5-03: authoritative four-state effect read from the session's prefs.
+     * R6-02/S2-3: the producing session is stamped on the result so the
+     * coordinator can drop it after a rebind instead of seeding a dead value.
+     */
+    private fun performBbcEffectRead(): BbcEffectReadResult {
+        val session = bbcIoSession.get()
+            ?: return BbcEffectReadResult(BbcRuntimePrefValue.UNAVAILABLE)
+        val prefs = session.resolvePrefs()
+            ?: return BbcEffectReadResult(BbcRuntimePrefValue.UNAVAILABLE, session.identity())
+        val identity = session.identity()
+        if (!session.isCurrent(bbcIoSession.get())) {
+            return BbcEffectReadResult(BbcRuntimePrefValue.UNAVAILABLE, identity)
+        }
         val value = try {
             remoteHookPolicyStore { prefs }.readBbcInjectionEnabledAuthoritative()
         } catch (ce: CancellationException) {
@@ -263,7 +306,11 @@ class GalaxyApp : Application(), XposedServiceHelper.OnServiceListener {
         } catch (_: Throwable) {
             BbcRuntimePrefValue.UNAVAILABLE
         }
-        return if (session.isCurrent(bbcIoSession.get())) value else BbcRuntimePrefValue.UNAVAILABLE
+        return if (session.isCurrent(bbcIoSession.get())) {
+            BbcEffectReadResult(value, identity)
+        } else {
+            BbcEffectReadResult(BbcRuntimePrefValue.UNAVAILABLE, identity)
+        }
     }
 
     // PR #90 Phase C: monotonic service-instance generation for consent trust.

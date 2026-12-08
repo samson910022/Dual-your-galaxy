@@ -902,6 +902,7 @@ class BbcConsentDurabilityFenceTest {
                     legacyRuntimeEnabled = true,
                 ).forSession(readSession)
             },
+            currentSession = { readSession },
             consentHolder = holder,
         )
 

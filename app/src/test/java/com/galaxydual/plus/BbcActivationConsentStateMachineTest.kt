@@ -9,6 +9,7 @@ import com.galaxydual.hook.PolicySource
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
@@ -62,6 +63,32 @@ class BbcActivationConsentStateMachineTest {
         enablePending: Boolean? = null,
     ) = BbcConsentAuthoritativeRead(
         generation, optIn, classification, migrated, runtime, coherent, enablePending,
+    )
+
+    /**
+     * R6-02: explicit four-state runtime read. The Boolean helpers above cannot
+     * express ABSENT/UNAVAILABLE, which the resync veto must distinguish.
+     */
+    private fun runtimeRead(
+        generation: Long,
+        runtime: BbcRuntimePrefValue,
+        optIn: BbcOptInValue = BbcOptInValue.TRUE,
+        enablePending: Boolean? = true,
+        session: BbcConsentSessionIdentity? = null,
+    ) = BbcConsentAuthoritativeRead(
+        serviceGeneration = generation,
+        optIn = optIn,
+        classification = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+        migrated = null,
+        legacyRuntimeEnabled = when (runtime) {
+            BbcRuntimePrefValue.TRUE -> true
+            BbcRuntimePrefValue.FALSE -> false
+            else -> null
+        },
+        coherent = runtime != BbcRuntimePrefValue.UNAVAILABLE,
+        enablePending = enablePending,
+        runtime = runtime,
+        session = session,
     )
 
     /** Shared app-scoped coordinator on one TestScheduler, as in BbcToggleConcurrencyTest. */
@@ -711,8 +738,42 @@ class BbcActivationConsentStateMachineTest {
         testScheduler.advanceUntilIdle()
         assertEquals("optin=true alone is not a pending enable", BbcActivationConsentState.Granted, holder.currentState())
         assertTrue("no enable commit may be enqueued", effectCommits.isEmpty())
-        assertEquals("the provisional effect seed must stay untouched",
-            BbcEffectStatus.Provisional, runtime.effectStatus.value)
+        // R6-02/S2-5: the coherent snapshot's runtime is now folded as a
+        // PROVISIONAL read (it was dead data before). It is still never Confirmed
+        // and never drives the effect preference.
+        assertEquals(BbcEffectStatus.ProvisionalRead(false), runtime.effectStatus.value)
+    }
+
+    /**
+     * R6-02/S2-5: the runtime carried by the coherent consent snapshot is
+     * actually consumed by the app state (provisional, session-stamped) instead
+     * of being dead data read by nobody.
+     */
+    @Test
+    fun coherentConsentReadFoldsRuntimeProvisional() = runTest {
+        val sequence = AtomicLong(0L)
+        val holder = BbcActivationConsentHolder(sequence)
+        val runtime = BbcToggleRuntimeState(sequence = sequence)
+        holder.onServiceGenerationChanged(1L)
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = runtime,
+            commit = { BbcWriteOutcome.Confirmed(it) }, io = dispatcher,
+            consentRead = { gen ->
+                runtimeRead(gen, BbcRuntimePrefValue.FALSE, enablePending = false, session = s1)
+            },
+            currentSession = { s1 },
+            consentHolder = holder,
+        )
+
+        coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(BbcEffectStatus.ProvisionalRead(false), runtime.effectStatus.value)
+        assertNull("a read is never a write acknowledgement", runtime.confirmedOrUnknown)
     }
 
     @Test
@@ -1033,7 +1094,7 @@ class BbcActivationConsentStateMachineTest {
                 commits.add(value)
                 durable.runtimeEnabled = value
                 durable.pending = false // every runtime commit clears the marker atomically
-                BbcWriteOutcome.Confirmed(value)
+                BbcRuntimeWriteResult(BbcWriteOutcome.Confirmed(value), session ?: current)
             },
             io = dispatcher,
             consentCommitAt = { gen ->
@@ -1118,7 +1179,7 @@ class BbcActivationConsentStateMachineTest {
                 commits.add(value)
                 durable.runtimeEnabled = value
                 durable.pending = false // every runtime commit clears the marker
-                BbcWriteOutcome.Confirmed(value)
+                BbcRuntimeWriteResult(BbcWriteOutcome.Confirmed(value), current)
             },
             io = dispatcher,
             consentCommitAt = { gen ->
@@ -1159,12 +1220,152 @@ class BbcActivationConsentStateMachineTest {
     }
 
     /**
-     * R5-04: Confirmed(true) is already authoritative. Even with durable
-     * optin=true + marker=true on a fresh session, the resync must not write a
-     * SECOND enable (monotonic, generation-scoped ownership).
+     * R6-02/S2-1: a prior Confirmed(true) is only proof the CURRENT session is
+     * ON when the fresh coherent runtime read agrees. Here it really is ON:
+     * no second enable may be written (monotonic, generation-scoped ownership).
      */
     @Test
-    fun priorConfirmedTrue_resyncNeverWritesSecondEnable() = runTest {
+    fun priorConfirmedTrue_runtimeAlreadyTrue_doesNotEnableAgain() = runTest {
+        val setup = priorConfirmedTrueSetup { gen ->
+            runtimeRead(gen, BbcRuntimePrefValue.TRUE, enablePending = true)
+        }
+
+        setup.holder.onServiceGenerationChanged(2L)
+        repeat(2) {
+            setup.coordinator.submitConsentRead {}
+            testScheduler.advanceUntilIdle()
+        }
+        assertEquals("the resync read really ran twice", 2, setup.reads.get())
+        assertEquals(BbcActivationConsentState.Granted, setup.holder.currentState())
+        assertEquals("no second enable while the runtime is genuinely ON",
+            emptyList<Boolean>(), setup.commits)
+        assertEquals(BbcEffectStatus.Confirmed(true), setup.runtime.effectStatus.value)
+    }
+
+    /**
+     * R6-02/S2-1: the old Confirmed(true) must NOT veto the owed enable when the
+     * fresh coherent snapshot says the runtime is FALSE and the durable marker
+     * is still pending. Exactly one idempotent ON converges; the next read does
+     * not duplicate it (generation-scoped ownership).
+     */
+    @Test
+    fun priorConfirmedTrue_runtimeFalsePending_convergesExactlyOnce() = runTest {
+        val setup = priorConfirmedTrueSetup { gen ->
+            runtimeRead(gen, BbcRuntimePrefValue.FALSE, enablePending = true)
+        }
+
+        setup.holder.onServiceGenerationChanged(2L)
+        setup.coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("the resync read really ran", 1, setup.reads.get())
+        assertEquals(BbcActivationConsentState.Granted, setup.holder.currentState())
+        assertEquals("a stale Confirmed(true) may not veto the owed enable",
+            listOf(true), setup.commits)
+
+        setup.coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+        assertEquals("the idempotent ON converges at most once per generation",
+            listOf(true), setup.commits)
+    }
+
+    /**
+     * R6-02/S2-1: the same convergence when the authoritative read is stamped
+     * with the fresh session identity. The veto must depend on the coherent
+     * runtime, not on whether the read happens to be stamped.
+     */
+    @Test
+    fun priorConfirmedTrue_runtimeFalsePending_stampedSessionConvergesOnce() = runTest {
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        val setup = priorConfirmedTrueSetup(session = s2) { gen ->
+            runtimeRead(gen, BbcRuntimePrefValue.FALSE, enablePending = true, session = s2)
+        }
+
+        setup.holder.onServiceGenerationChanged(2L)
+        setup.coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("a stamped read still drives the owed enable exactly once",
+            listOf(true), setup.commits)
+        assertEquals(BbcEffectStatus.Confirmed(true), setup.runtime.effectStatus.value)
+    }
+
+    /**
+     * R6-02/S2-1 + R5-04/TR-03: a Confirmed(false) APPLIED after the grant is a
+     * real newer OFF. A fresh STAMPED session reading runtime=FALSE must not
+     * downgrade it: the seed keeps a Confirmed OFF, so the sequence veto stays
+     * effective and no enable may be claimed.
+     */
+    @Test
+    fun newerConfirmedFalseStillVetoesResyncAfterGrant() = runTest {
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        val setup = priorConfirmedTrueSetup(session = s2) { gen ->
+            runtimeRead(gen, BbcRuntimePrefValue.FALSE, enablePending = true, session = s2)
+        }
+
+        setup.holder.onServiceGenerationChanged(2L)
+        assertTrue(setup.runtime.mark(
+            BbcWriteOutcome.Confirmed(false), setup.runtime.nextSequence(), s1,
+        ))
+        setup.coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("the resync read really ran", 1, setup.reads.get())
+        assertEquals("a newer durable OFF must never be overridden",
+            emptyList<Boolean>(), setup.commits)
+        assertEquals(BbcEffectStatus.Confirmed(false), setup.runtime.effectStatus.value)
+        assertTrue("the OFF evidence keeps its own session",
+            s1 isSameSession setup.runtime.appliedSession())
+    }
+
+    /**
+     * R6-02/S2-1 + TR-04: an UNAVAILABLE runtime is never evidence that the
+     * effect is ON. With a Granted holder and a prior Confirmed(true), no enable
+     * may be claimed from a failed read; the NEXT coherent FALSE read converges
+     * exactly once.
+     */
+    @Test
+    fun resyncWithUnavailableRuntime_doesNotClaimOn_thenCoherentFalseConvergesOnce() = runTest {
+        var runtimeValue = BbcRuntimePrefValue.TRUE
+        val setup = priorConfirmedTrueSetup { gen ->
+            runtimeRead(gen, runtimeValue, enablePending = true)
+        }
+        setup.holder.onServiceGenerationChanged(2L)
+
+        // 1) Coherent TRUE: the holder becomes Granted and the runtime vetoes.
+        setup.coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+        assertEquals(BbcActivationConsentState.Granted, setup.holder.currentState())
+        assertTrue(setup.commits.isEmpty())
+
+        // 2) Unreadable runtime: never claim ON from a failed read.
+        runtimeValue = BbcRuntimePrefValue.UNAVAILABLE
+        setup.coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+        assertEquals("a failed read may not drive an enable",
+            emptyList<Boolean>(), setup.commits)
+
+        // 3) Coherent FALSE: the owed enable converges exactly once.
+        runtimeValue = BbcRuntimePrefValue.FALSE
+        setup.coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(true), setup.commits)
+    }
+
+    /** Shared setup for the prior-Confirmed(true) resync cases above. */
+    private class PriorConfirmedTrueSetup(
+        val holder: BbcActivationConsentHolder,
+        val runtime: BbcToggleRuntimeState,
+        val coordinator: BbcToggleCoordinator,
+        val commits: MutableList<Boolean>,
+        val reads: AtomicInteger,
+    )
+
+    private fun TestScope.priorConfirmedTrueSetup(
+        session: BbcConsentSessionIdentity? = null,
+        read: (Long) -> BbcConsentAuthoritativeRead,
+    ): PriorConfirmedTrueSetup {
         val sequence = AtomicLong(0L)
         val holder = BbcActivationConsentHolder(sequence)
         val runtime = BbcToggleRuntimeState(initialConfirmed = false, sequence = sequence)
@@ -1174,8 +1375,168 @@ class BbcActivationConsentStateMachineTest {
         assertTrue(holder.markConsentWriteOutcome(
             BbcWriteOutcome.Confirmed(true), grant, 1L, consumerOwnsEnable = true,
         ))
-        assertTrue(runtime.mark(BbcWriteOutcome.Confirmed(true), runtime.nextSequence()))
+        // A stamped scenario marks the stale ON on the PRIOR session so the
+        // fresh read must correct it; unstamped keeps the legacy mark shape.
+        val priorSession = session?.let {
+            BbcConsentSessionIdentity(it.generation - 1, Any(), Any())
+        }
+        assertTrue(runtime.mark(
+            BbcWriteOutcome.Confirmed(true), runtime.nextSequence(), priorSession,
+        ))
+        assertEquals("precondition: the stale ON is what used to veto",
+            BbcEffectStatus.Confirmed(true), runtime.effectStatus.value)
 
+        val commits = mutableListOf<Boolean>()
+        val reads = AtomicInteger()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = runtime,
+            commit = { value -> commits.add(value); BbcWriteOutcome.Confirmed(value) },
+            io = dispatcher,
+            consentRead = { gen ->
+                reads.incrementAndGet()
+                read(gen)
+            },
+            currentSession = { session },
+            consentHolder = holder,
+        )
+        return PriorConfirmedTrueSetup(holder, runtime, coordinator, commits, reads)
+    }
+
+    /**
+     * R6-02/S2-2: a Confirmed reply that outlives its session must be folded as
+     * Unknown, attributed to the session that actually touched prefs. The new
+     * session's resync must then be free to converge the owed enable.
+     */
+    @Test
+    fun runtimeCommitOutcomeCarriesTouchedSession() = runTest {
+        val sequence = AtomicLong(0L)
+        val holder = BbcActivationConsentHolder(sequence)
+        val runtime = BbcToggleRuntimeState(initialConfirmed = false, sequence = sequence)
+        holder.onServiceGenerationChanged(1L)
+        holder.resolve(read(1L, optIn = true))
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        var current: BbcConsentSessionIdentity = s1
+        var rebindOnCommit = true
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+        val commits = mutableListOf<Boolean>()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = runtime,
+            commit = { value -> commits.add(value); BbcWriteOutcome.Confirmed(value) },
+            commitWithSession = { value, session ->
+                // The synchronous commit really touches s1, then a rebind lands
+                // before its reply is folded into the app state.
+                if (rebindOnCommit) {
+                    rebindOnCommit = false
+                    current = s2
+                    holder.onServiceGenerationChanged(2L)
+                }
+                commits.add(value)
+                BbcRuntimeWriteResult(BbcWriteOutcome.Confirmed(value), session ?: s1)
+            },
+            io = dispatcher,
+            consentRead = { gen -> runtimeRead(gen, BbcRuntimePrefValue.FALSE, session = s2) },
+            currentSession = { current },
+            consentHolder = holder,
+        )
+
+        coordinator.submit(true) { outcomes.add(it) }
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("a Confirmed reply from a rebound session folds as Unknown",
+            listOf<BbcWriteOutcome>(BbcWriteOutcome.Unknown), outcomes)
+        assertEquals(BbcEffectStatus.Unknown, runtime.effectStatus.value)
+        assertTrue("the applied mark remembers the session that actually touched prefs",
+            s1 isSameSession runtime.appliedSession())
+
+        // The stale Unknown is not a Confirmed(true) veto: the new session's
+        // resync converges the still-owed enable.
+        coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+        assertEquals("the owed enable converges on the new session",
+            listOf(true, true), commits)
+    }
+
+    /**
+     * R6-02/S2-3 + F3: an effect read that finishes after a rebind describes a
+     * dead instance. It must not seed the rebuilt UI; the coordinator queues ONE
+     * fresh read for the new session, which is the one that is folded.
+     */
+    @Test
+    fun effectReadFromDeadSession_isNotFoldedAfterRebind() = runTest {
+        val sequence = AtomicLong(0L)
+        val holder = BbcActivationConsentHolder(sequence)
+        val runtime = BbcToggleRuntimeState(sequence = sequence)
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        var current: BbcConsentSessionIdentity = s1
+        var readValue = BbcRuntimePrefValue.TRUE
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val reported = mutableListOf<BbcRuntimePrefValue>()
+        var calls = 0
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = runtime,
+            commit = { BbcWriteOutcome.Confirmed(it) }, io = dispatcher,
+            currentSession = { current },
+            effectRead = {
+                calls++
+                // Production samples the session at read START and stamps it.
+                val captured = current
+                if (calls == 1) {
+                    entered.complete(Unit)
+                    release.await()
+                }
+                BbcEffectReadResult(readValue, captured)
+            },
+            consentHolder = holder,
+        )
+
+        coordinator.submitEffectRead(onResult = { reported.add(it) })
+        testScheduler.advanceUntilIdle()
+        assertTrue(entered.isCompleted)
+
+        // Rebind while the read is in flight: its value belongs to the dead one.
+        current = s2
+        readValue = BbcRuntimePrefValue.FALSE
+        release.complete(Unit)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("the stale read is retried exactly once for the new session",
+            2, calls)
+        assertEquals("the dead read's caller gets an honest UNAVAILABLE; the " +
+            "internal retry only converges state and delivers no second UI callback",
+            listOf<BbcRuntimePrefValue>(BbcRuntimePrefValue.UNAVAILABLE), reported)
+        assertEquals(BbcEffectStatus.ProvisionalRead(false), runtime.effectStatus.value)
+    }
+
+    /**
+     * R6-02/S2-3 (TR-05): a CONSENT read that finishes after a rebind must
+     * neither fold its runtime into the effect axis nor drive the owed enable
+     * from its marker. The new session's own read does both.
+     */
+    @Test
+    fun consentReadFromDeadSession_isNotFoldedAndDrivesNoEnable() = runTest {
+        val sequence = AtomicLong(0L)
+        val holder = BbcActivationConsentHolder(sequence)
+        val runtime = BbcToggleRuntimeState(sequence = sequence)
+        holder.onServiceGenerationChanged(1L)
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        var current: BbcConsentSessionIdentity = s1
+        var readSession: BbcConsentSessionIdentity = s1
+        var readPending = true
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
         val commits = mutableListOf<Boolean>()
         val dispatcher = StandardTestDispatcher(testScheduler)
         val appScope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -1185,18 +1546,37 @@ class BbcActivationConsentStateMachineTest {
             commit = { value -> commits.add(value); BbcWriteOutcome.Confirmed(value) },
             io = dispatcher,
             consentRead = { gen ->
-                read(gen, optIn = BbcOptInValue.TRUE, runtime = false, enablePending = true)
+                entered.complete(Unit)
+                release.await()
+                runtimeRead(
+                    gen, BbcRuntimePrefValue.FALSE,
+                    enablePending = readPending, session = readSession,
+                )
             },
+            currentSession = { current },
             consentHolder = holder,
         )
 
+        coordinator.submitConsentRead {}
+        testScheduler.runCurrent()
+        assertTrue(entered.isCompleted)
+
+        current = s2
         holder.onServiceGenerationChanged(2L)
-        repeat(2) {
-            coordinator.submitConsentRead {}
-            testScheduler.advanceUntilIdle()
-        }
-        assertEquals("no second enable after Confirmed(true)", 0, commits.size)
-        assertEquals(BbcEffectStatus.Confirmed(true), runtime.effectStatus.value)
+        release.complete(Unit)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("a dead session's runtime must not seed the effect axis",
+            BbcEffectStatus.Provisional, runtime.effectStatus.value)
+        assertTrue("a dead session's marker must not drive an enable", commits.isEmpty())
+
+        // The new session's own read folds (and the cleared marker enables none).
+        readSession = s2
+        readPending = false
+        coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+        assertEquals(BbcEffectStatus.ProvisionalRead(false), runtime.effectStatus.value)
+        assertTrue(commits.isEmpty())
     }
 
     /**

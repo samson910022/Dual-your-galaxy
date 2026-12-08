@@ -83,6 +83,32 @@ internal data class BbcConsentWriteResult(
 )
 
 /**
+ * R6-02/S2-2: result of one runtime effect commit.
+ *
+ * [touchedSession] is the I/O session the commit ACTUALLY addressed (identity of
+ * service + prefs + generation), not merely the one captured when the intent was
+ * admitted. A rebind can land while the synchronous commit is in flight; the
+ * reply then belongs to the OLD instance and must never be folded as
+ * `Confirmed` for the new one. `null` keeps legacy/stampless callers compiling.
+ */
+internal data class BbcRuntimeWriteResult(
+    val outcome: BbcWriteOutcome,
+    val touchedSession: BbcConsentSessionIdentity? = null,
+)
+
+/**
+ * R6-02/S2-3: result of one authoritative effect read.
+ *
+ * [session] is the I/O session that produced [value]. The coordinator refuses to
+ * fold it into the UI projection after a rebind: the value describes a dead
+ * instance. `null` keeps legacy/stampless callers compiling.
+ */
+internal data class BbcEffectReadResult(
+    val value: BbcRuntimePrefValue,
+    val session: BbcConsentSessionIdentity? = null,
+)
+
+/**
  * Process-wide serializer for BBC preference writes and consent reads.
  *
  * **App-process-local.** Constructed ONCE for the Application lifetime and
@@ -184,17 +210,26 @@ internal class BbcToggleCoordinator(
      * The value is folded into [BbcToggleRuntimeState] as a PROVISIONAL read,
      * never as a Confirmed write acknowledgement. Defaults to UNAVAILABLE so a
      * caller that forgot to wire it leaves the row neutral.
+     *
+     * R6-02/S2-3: the result carries the session that produced it; a value from
+     * a session that was rebound before the fold is dropped.
      */
-    private val effectRead: suspend () -> BbcRuntimePrefValue = { BbcRuntimePrefValue.UNAVAILABLE },
+    private val effectRead: suspend () -> BbcEffectReadResult =
+        { BbcEffectReadResult(BbcRuntimePrefValue.UNAVAILABLE) },
     /**
      * R5-03: session-aware runtime commit. [session] is non-null ONLY for
      * auto-enable work that carries the authorizing session; a rebind between
      * authorization and the commit must never write ON to a new, unverified
      * prefs instance. A user OFF passes null and is always written against the
      * CURRENT session. Defaults to the legacy [commit] seam.
+     *
+     * R6-02/S2-2: the result also reports the session actually touched, so a
+     * rebind between the seam's return and the state fold can downgrade a
+     * stale `Confirmed` to `Unknown` instead of confirming the new instance.
      */
-    private val commitWithSession: suspend (Boolean, BbcConsentSessionIdentity?) -> BbcWriteOutcome =
-        { value, _ -> commit(value) },
+    private val commitWithSession:
+        suspend (Boolean, BbcConsentSessionIdentity?) -> BbcRuntimeWriteResult =
+        { value, _ -> BbcRuntimeWriteResult(commit(value)) },
     /**
      * R5-03: supplier for the CURRENT immutable I/O session identity. Used at
      * execution time to reject enable work whose authorizing session was
@@ -292,6 +327,14 @@ internal class BbcToggleCoordinator(
     // during draining is buffered, so no work is lost.
     private val wake = Channel<Unit>(Channel.CONFLATED)
 
+    /**
+     * R6-02/F3: highest rebind generation for which a dropped stale effect read
+     * already triggered ONE automatic re-read. Bounds the retry so a seam that
+     * keeps returning a dead identity can never spin the consumer.
+     */
+    @Volatile
+    private var effectReadRetriedGeneration: Long = -1L
+
     // #81 atomic-submit lane: the 2-arg submit() mints its sequence and enqueues
     // its Work here INSIDE writerLock, so mint+enqueue are one critical section.
     // The phase-2 per-axis slots above carry the explicit-sequence overloads.
@@ -386,10 +429,30 @@ internal class BbcToggleCoordinator(
         // local mMap value can never clear the fence (the holder enforces the
         // generation rule).
         consentHolder.resolve(result)
+        // R6-02/S2-3: a stamped read from a session that was rebound while the
+        // read ran describes a dead instance. Do not fold it into the live UI
+        // projection and do not use its runtime as evidence about the new one.
+        val readSession = result.session
+        val sessionIsCurrent = readSession == null || readSession isSameSession currentSession()
+        // R6-02/F5: an incoherent snapshot is all-or-nothing evidence; its
+        // runtime must never be trusted even if a caller filled it in.
+        val coherentRuntime = if (sessionIsCurrent && result.coherent) {
+            // R6-02/S2-5: the coherent snapshot's runtime is the SAME evidence
+            // as optin/marker, so fold it (provisionally, session-stamped)
+            // instead of leaving it as dead data. A read is never Confirmed.
+            state.seedEffectFromPersistedRead(result.runtime, readSession)
+            result.runtime
+        } else {
+            BbcRuntimePrefValue.UNAVAILABLE
+        }
         // Phase-2 convergence: a fresh process / rebind with durable opt-in=true
         // but runtime=false must write the effect enable without waiting for a
         // UI callback or a state-flow replay. Claimed once per generation.
-        maybeDriveResyncEnable(generation, result.enablePending == true, result.session)
+        // R6-02/S2-1: the veto compares against THIS coherent runtime; it never
+        // re-reads the effect preference.
+        maybeDriveResyncEnable(
+            generation, result.enablePending == true, readSession, coherentRuntime,
+        )
         try {
             read.onResult(result)
         } catch (_: Throwable) {
@@ -407,17 +470,36 @@ internal class BbcToggleCoordinator(
      */
     private suspend fun drainEffectRead() {
         val read = pendingEffectRead.getAndSet(null) ?: return
-        val value = try {
+        val result = try {
             withContext(io) { effectRead() }
         } catch (ce: CancellationException) {
             if (!scope.isActive) throw ce
-            BbcRuntimePrefValue.UNAVAILABLE
+            BbcEffectReadResult(BbcRuntimePrefValue.UNAVAILABLE)
         } catch (_: Throwable) {
-            BbcRuntimePrefValue.UNAVAILABLE
+            BbcEffectReadResult(BbcRuntimePrefValue.UNAVAILABLE)
         }
-        state.seedEffectFromPersistedRead(value)
+        // R6-02/S2-3: a read whose session is no longer current must not seed
+        // the rebuilt UI with a dead instance's value. The new bind submits its
+        // own read; report UNAVAILABLE honestly instead of a stale value.
+        val usable = result.session == null || result.session isSameSession currentSession()
+        if (usable) {
+            state.seedEffectFromPersistedRead(result.value, result.session)
+        } else {
+            // R6-02/F3: a dropped read leaves the new instance with no read at
+            // all. Queue exactly ONE fresh read per rebound generation; the
+            // production seam samples the CURRENT session when it executes, so
+            // this converges. The generation guard keeps a permanently stale
+            // seam from spinning the consumer.
+            val current = currentSession()
+            if (result.session != null && current != null &&
+                current.generation > effectReadRetriedGeneration
+            ) {
+                effectReadRetriedGeneration = current.generation
+                submitEffectRead()
+            }
+        }
         try {
-            read.onResult(value)
+            read.onResult(if (usable) result.value else BbcRuntimePrefValue.UNAVAILABLE)
         } catch (_: Throwable) {
             // A UI callback must never kill the process-wide consumer.
         }
@@ -441,7 +523,7 @@ internal class BbcToggleCoordinator(
             return
         }
 
-        val outcome = try {
+        val result = try {
             // A synchronous, non-cancellable commit is never abandoned
             // mid-call by UI disposal: the app scope outlives every UI.
             withContext(io) {
@@ -452,7 +534,7 @@ internal class BbcToggleCoordinator(
                     // generation's own resync re-verifies durable opt-in+marker
                     // before claiming the still-owed enable. A user OFF never
                     // carries an authorizer and is therefore never gated here.
-                    BbcWriteOutcome.Unknown
+                    BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, authorizer)
                 } else {
                     commitWithSession(work.value, authorizer)
                 }
@@ -464,16 +546,28 @@ internal class BbcToggleCoordinator(
             // later submits Accepted-but-never-run. Report honest Unknown and
             // keep draining. Propagate ONLY when the whole app scope is ending.
             if (!scope.isActive) throw ce
-            BbcWriteOutcome.Unknown
+            BbcRuntimeWriteResult(BbcWriteOutcome.Unknown)
         } catch (_: Throwable) {
+            BbcRuntimeWriteResult(BbcWriteOutcome.Unknown)
+        }
+
+        // R6-02/S2-2: the seam may return AFTER a rebind. A Confirmed reply only
+        // certifies the session it actually touched; if that is no longer
+        // current, fold Unknown together with the touched identity so the new
+        // instance is never confirmed by the old one's reply.
+        val touched = result.touchedSession
+        val outcome = if (touched != null && !(touched isSameSession currentSession())) {
             BbcWriteOutcome.Unknown
+        } else {
+            result.outcome
         }
 
         // mark() is sequence-aware: an outcome older than one already applied
         // is ignored. Defensive — the single consumer already serializes in
         // submit order — but it also covers a multi-threaded caller racing
-        // nextSequence() against submit().
-        val applied = state.mark(outcome, work.sequence)
+        // nextSequence() against submit(). The session stamp keeps the effect
+        // projection attributable to the instance that produced it.
+        val applied = state.mark(outcome, work.sequence, touched)
         if (!applied) return
         try {
             work.onResult(outcome)
@@ -703,6 +797,7 @@ internal class BbcToggleCoordinator(
         generation: Long,
         enablePending: Boolean,
         session: BbcConsentSessionIdentity? = null,
+        runtime: BbcRuntimePrefValue = BbcRuntimePrefValue.UNAVAILABLE,
     ) {
         // Cold-start convergence requires the APP-ONLY durable marker from the
         // SAME coherent snapshot as optin=true. optin=true alone is NOT enough:
@@ -717,14 +812,14 @@ internal class BbcToggleCoordinator(
         // The OFF/cancel comparison uses this GRANT sequence, not the freshly
         // minted one (which would outrank every recorded abandon).
         val reason = consentHolder.effectiveGrantSequence()
-        if (!resyncEnableStillWanted(reason)) return
+        if (!resyncEnableStillWanted(reason, runtime)) return
         // TEST-ONLY suspension point: deliberately OUTSIDE writerLock. The
         // resume path must re-check authority; it may not trust this precheck.
         beforeEffectSequenceMintHook?.invoke()
         var effectSequence = -1L
         var displaced: (() -> Unit)? = null
         val admitted = synchronized(writerLock) {
-            if (!resyncEnableStillWanted(reason)) {
+            if (!resyncEnableStillWanted(reason, runtime)) {
                 false
             } else {
                 // Mint FIRST: the real number is the claim token. The allocator
@@ -765,17 +860,29 @@ internal class BbcToggleCoordinator(
      * Non-mutating resync vetoes (S1-2): repeated before and inside the
      * admission lock. The holder's claim still performs the authoritative
      * generation/ownership/abandon checks.
+     *
+     * R6-02/S2-1: [runtime] is the CURRENT session's coherent runtime value from
+     * the SAME authoritative snapshot as optin/marker. A Confirmed effect is
+     * judged against it, never assumed to describe the current instance:
+     *  * Confirmed(true) + runtime TRUE: genuinely ON, no second enable;
+     *  * Confirmed(true) + runtime FALSE/ABSENT: the old mark is not proof the
+     *    new session is ON. The owed enable may converge ONCE (generation-scoped
+     *    ownership still prevents duplicates for the same generation);
+     *  * Confirmed(true) + runtime UNAVAILABLE: never claim ON from a failed
+     *    read; stay neutral and retry on the next coherent read;
+     *  * Confirmed(false) APPLIED after the grant is a real newer OFF and must
+     *    veto. Applied BEFORE the grant it is only the prior setting and must
+     *    NOT permanently veto the still-owed enable (R5-04).
      */
-    private fun resyncEnableStillWanted(reason: Long): Boolean {
-        // SEQUENCE-AWARE effect veto (replaces the old blanket `is Confirmed`):
-        //  * Confirmed(true) is already ON — no second enable, ever.
-        //  * Confirmed(false) APPLIED after the grant is a real newer OFF and
-        //    must veto. Applied BEFORE the grant it is only the prior setting
-        //    and must NOT permanently veto the still-owed enable (R5-04).
+    private fun resyncEnableStillWanted(reason: Long, runtime: BbcRuntimePrefValue): Boolean {
+        if (runtime == BbcRuntimePrefValue.UNAVAILABLE) return false
         val effect = state.effectStatus.value
         if (effect is BbcEffectStatus.Confirmed) {
-            if (effect.value) return false
-            if (state.appliedSequence() >= reason) return false
+            if (!effect.value) {
+                if (state.appliedSequence() >= reason) return false
+            } else if (runtime == BbcRuntimePrefValue.TRUE) {
+                return false
+            }
         }
         if (state.latestIntentProjectedValue() == false) return false
         if (consentHolder.latestAbandonSequence() > reason) return false

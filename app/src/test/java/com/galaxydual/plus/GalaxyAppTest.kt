@@ -1428,6 +1428,101 @@ class GalaxyAppTest {
     }
 
     /**
+     * R6-02/S2-4: the one-shot rebind retry is for a USER OFF only. An ON whose
+     * commit raced a rebind must not be replayed onto the new, unauthorized
+     * session: that would flip the effect ON and clear the new instance's
+     * enable-pending marker before its own resync has verified the grant.
+     * The ON is left to the new session's authoritative resync instead.
+     */
+    @Test
+    fun userOnRebindDuringCommit_doesNotWriteOnToUnauthorizedNewSession() {
+        val dispatcher = GateDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val scopeField = GalaxyApp::class.java.declaredFields
+            .first { it.name.startsWith("bbcClassificationScope") }
+        scopeField.isAccessible = true
+        val previousScope = scopeField.get(app)
+        scopeField.set(app, lazy { scope })
+
+        val scheduler = TestCoroutineScheduler()
+        val coordinatorDispatcher = StandardTestDispatcher(scheduler)
+        val coordinatorScope = CoroutineScope(SupervisorJob() + coordinatorDispatcher)
+        val coordinator = app.buildBbcToggleCoordinator(coordinatorScope, coordinatorDispatcher)
+        val coordinatorField = GalaxyApp::class.java.declaredFields
+            .first { it.name.startsWith("bbcToggleCoordinator") }
+        coordinatorField.isAccessible = true
+        val previousCoordinator = coordinatorField.get(app)
+        coordinatorField.set(app, lazy { coordinator })
+        clearPendingBbcClassification()
+        resetRemotePoisonForTests()
+
+        val optinKey = PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN
+        val classKey = PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION
+        val runtimeKey = PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED
+        val pendingKey = BBC_ENABLE_PENDING_PREF_KEY
+        val durable = linkedMapOf<String, Any>(
+            optinKey to true,
+            pendingKey to true, // an enable is still owed before the ON
+            runtimeKey to false,
+            classKey to PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+        )
+        val prefs1 = MemPrefs(durable)
+        val prefs2 = MemPrefs(durable)
+        var currentPrefs: SharedPreferences = prefs1
+        app.bbcClassificationPrefsProvider = { currentPrefs }
+        val holder = app.bbcActivationConsentHolder
+        val service1 = createFakeXposedService()
+        val service2 = createFakeXposedService()
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+        try {
+            app.onServiceBind(service1)
+            assertEquals(1L, holder.currentGeneration())
+
+            // The rebind lands INSIDE the ON commit, before MemPrefs applies
+            // the edit: the reply belongs to the old session.
+            prefs1.beforeCommit = {
+                currentPrefs = prefs2
+                app.onServiceBind(service2)
+            }
+            val onSequence = coordinator.submit(true) { outcomes.add(it) }
+            assertTrue("the ON must be admitted", onSequence > 0L)
+            scheduler.advanceUntilIdle()
+
+            assertEquals("a rebind happened during the ON commit", 2L, holder.currentGeneration())
+            assertEquals("the ON did land on the old instance", true, prefs1.data[runtimeKey])
+            assertEquals("an ON must never be retried on the new unauthorized session",
+                false, prefs2.data[runtimeKey])
+            assertEquals("the new instance's enable-pending marker must survive",
+                true, prefs2.data[pendingKey])
+            assertEquals("the stale ON reply is Unknown, never Confirmed",
+                listOf<BbcWriteOutcome>(BbcWriteOutcome.Unknown), outcomes)
+
+            // The new session's own resync converges the still-owed ON exactly
+            // once: the durable grant marker is pending and no OFF exists.
+            dispatcher.drainQueued()
+            scheduler.advanceUntilIdle()
+            assertEquals("the new session converges the owed ON",
+                true, prefs2.data[runtimeKey])
+            assertEquals("the converged enable clears the marker",
+                false, prefs2.data[pendingKey])
+            val commitsAfterConvergence = prefs2.commitCount
+            coordinator.submitConsentRead {}
+            scheduler.advanceUntilIdle()
+            assertEquals("a repeated resync must not enable twice",
+                commitsAfterConvergence, prefs2.commitCount)
+        } finally {
+            prefs1.beforeCommit = null
+            coordinatorScope.cancel()
+            scope.cancel()
+            scopeField.set(app, previousScope)
+            coordinatorField.set(app, previousCoordinator)
+            app.bbcClassificationPrefsProvider = { null }
+            clearPendingBbcClassification()
+            resetRemotePoisonForTests()
+        }
+    }
+
+    /**
      * R5 Phase 3a (BLOCKING): a no-commit bind failure must NOT install an
      * Unknown fence. When prefs cannot be resolved (non-owner UID / transient
      * binder throwable) NO commit ever entered, so there is no optimistic local

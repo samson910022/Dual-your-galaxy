@@ -61,11 +61,16 @@ internal class BbcToggleRuntimeState(
      * Immutable snapshot so the sequence fence and value can move in one CAS.
      * [confirmed] distinguishes a real Confirmed effect mark from an Unknown
      * outcome: only a Confirmed mark may acknowledge the user's latest intent.
+     * [session] is the I/O session the mark belongs to (R6-02/S2-2): a
+     * Confirmed reply from a session that has since been rebound must never be
+     * read as evidence about the NEW instance. `null` is the legacy/unstamped
+     * case (framework-free callers, no session known).
      */
     private data class MarkedState(
         val sequence: Long,
         val value: Boolean?,
         val confirmed: Boolean,
+        val session: BbcConsentSessionIdentity? = null,
     )
 
     /**
@@ -122,6 +127,15 @@ internal class BbcToggleRuntimeState(
     fun appliedSequence(): Long = state.get().sequence
 
     /**
+     * R6-02/S2-2: the I/O session attributed to the last APPLIED [mark], or
+     * `null` for a legacy/unstamped mark. The runtime effect projection is
+     * judged per session: a Confirmed from an old session is not evidence
+     * about the current one.
+     */
+    @androidx.annotation.VisibleForTesting
+    fun appliedSession(): BbcConsentSessionIdentity? = state.get().session
+
+    /**
      * PR #90 Phase 3 (R3-06a/E2): fold an authoritative persisted value that was
      * read on the app IO lane into the UI projection as a NEUTRAL seed.
      *
@@ -129,8 +143,10 @@ internal class BbcToggleRuntimeState(
      * fence: a read is not a write outcome. It emits
      * [BbcEffectStatus.ProvisionalRead] (unverified presentation) instead of
      * [BbcEffectStatus.Confirmed], so the checkbox shows the persisted value
-     * without claiming the daemon acknowledged a write. A later Confirmed mark
-     * always wins; a confirmed write is never downgraded by a late read.
+     * without claiming the daemon acknowledged a write. A Confirmed mark is
+     * kept for the SAME session (or when either side is legacy/unstamped); only
+     * a genuinely newer session's read may replace a Confirmed ON (see the
+     * session-aware overload). A `Confirmed(false)` is never downgraded.
      *
      * `null` (absent / unreadable key) supplies no value — the row stays neutral
      * rather than fabricating the legacy default-true seed.
@@ -149,11 +165,43 @@ internal class BbcToggleRuntimeState(
      * (unverified) on ABSENT while a failed read stays neutral and never ON.
      *
      * Still NEVER calls [mark], NEVER advances the sequence fence and NEVER
-     * emits [BbcEffectStatus.Confirmed]; an existing Confirmed mark wins.
+     * emits [BbcEffectStatus.Confirmed].
+     *
+     * R6-02/S2-1: a Confirmed mark wins only while the read cannot disprove it:
+     *  * same session (or either side unstamped/legacy): Confirmed wins, exactly
+     *    as before;
+     *  * a genuinely NEWER session's read: a definite TRUE agrees with the old
+     *    ON and keeps it, while FALSE/ABSENT/UNAVAILABLE REPLACES a Confirmed
+     *    TRUE with a provisional status. An old session's Confirmed(true) must
+     *    not permanently mask the new instance's coherent evidence.
+     *  * a Confirmed FALSE is never downgraded: it is the durable OFF evidence
+     *    that R5-04's `appliedSequence() >= reason` veto reads. A read is weaker
+     *    than a write acknowledgement, so it cannot erase a real OFF.
+     *  * an OLDER session's late read never overwrites a newer session's mark.
      */
     @Synchronized
-    internal fun seedEffectFromPersistedRead(runtime: BbcRuntimePrefValue) {
-        if (_effectStatus.value is BbcEffectStatus.Confirmed) return
+    internal fun seedEffectFromPersistedRead(
+        runtime: BbcRuntimePrefValue,
+        session: BbcConsentSessionIdentity? = null,
+    ) {
+        val current = _effectStatus.value
+        if (current is BbcEffectStatus.Confirmed) {
+            val marked = state.get().session
+            if (marked == null || session == null || session isSameSession marked) {
+                return
+            }
+            // R6-02/F4: a repeated bind of the SAME prefs map is not fresh
+            // evidence, even at a higher generation. Production bumps the
+            // generation on every bind, so generation ORDER identifies a
+            // genuinely newer session; prefs identity catches the same-map case.
+            if (session isSamePrefs marked) return
+            if (session.generation < marked.generation) return
+            // R6-02/TR-03: never erase a Confirmed OFF (R5-04 veto evidence).
+            if (!current.value) return
+            // A newer session that still reads TRUE agrees with the old ON:
+            // keep it so the resync veto cannot enqueue a redundant enable.
+            if (runtime == BbcRuntimePrefValue.TRUE) return
+        }
         val definite = when (runtime) {
             BbcRuntimePrefValue.TRUE -> true
             BbcRuntimePrefValue.FALSE -> false
@@ -254,24 +302,34 @@ internal class BbcToggleRuntimeState(
      * a newer intent's outcome). The CAS over the combined sequence+value state
      * keeps two concurrent marks from letting an older sequence's value win.
      *
+     * R6-02/S2-2: [session] is the I/O session the outcome belongs to. A mark
+     * from an OLDER session than the one already recorded is rejected, and the
+     * session is stored with the applied mark so later reads/resyncs can tell
+     * whether a Confirmed still describes the current instance.
+     *
      * @return true iff this outcome was applied; the caller uses that to decide
      *   whether to deliver the result callback.
      */
-    fun mark(outcome: BbcWriteOutcome, sequence: Long): Boolean =
-        applyOutcome(outcome, sequence)
+    fun mark(
+        outcome: BbcWriteOutcome,
+        sequence: Long,
+        session: BbcConsentSessionIdentity? = null,
+    ): Boolean = applyOutcome(outcome, sequence, session)
 
     /**
      * Compatibility overload for legacy callers with no intent sequence. It
      * applies unconditionally and does NOT advance the sequence fence (so
      * [nextSequence] stays meaningful for the global writer), while still
-     * folding the value in via the same atomic CAS.
+     * folding the value in via the same atomic CAS. It carries NO session, so
+     * the applied mark's session becomes `null` even after a stamped mark: a
+     * legacy caller cannot attribute its outcome to an I/O instance.
      *
      * @return always true.
      */
-    fun mark(outcome: BbcWriteOutcome): Boolean = applyOutcome(outcome, null)
+    fun mark(outcome: BbcWriteOutcome): Boolean = applyOutcome(outcome, null, null)
 
     /**
-     * Single CAS applier shared by both [mark] overloads: the sequence fence
+     * Single CAS applier shared by all [mark] overloads: the sequence fence
      * and value still move together in the existing atomic state, and only a
      * CAS winner publishes the UI projection. A stale outcome returns false
      * before publishing, so a late/duplicate failure can never grey out the UI
@@ -285,9 +343,16 @@ internal class BbcToggleRuntimeState(
      *
      * @param targetSequence non-null for the sequence-aware overload; `null`
      *   for the legacy overload, which leaves the fence untouched.
+     * @param session the I/O session the outcome belongs to (R6-02/S2-2). An
+     *   outcome from an older session than the recorded one is rejected: it
+     *   can never confirm a newer instance.
      */
     @Synchronized // keep the CAS state and the UI projection in one critical section
-    private fun applyOutcome(outcome: BbcWriteOutcome, targetSequence: Long?): Boolean {
+    private fun applyOutcome(
+        outcome: BbcWriteOutcome,
+        targetSequence: Long?,
+        session: BbcConsentSessionIdentity?,
+    ): Boolean {
         if (outcome is BbcWriteOutcome.Skipped) return true
         val value = when (outcome) {
             is BbcWriteOutcome.Confirmed -> outcome.value
@@ -299,12 +364,19 @@ internal class BbcToggleRuntimeState(
         }
         while (true) {
             val cur = state.get()
+            // R6-02/S2-2: a late reply from a dead session must never overwrite
+            // the mark of a newer one (the sequence fence alone cannot see this
+            // when the old intent held a higher number).
+            val curSession = cur.session
+            if (session != null && curSession != null && session.generation < curSession.generation) {
+                return false
+            }
             val confirmed = outcome is BbcWriteOutcome.Confirmed
             val next = if (targetSequence == null) {
-                MarkedState(cur.sequence, value, confirmed)
+                MarkedState(cur.sequence, value, confirmed, session)
             } else {
                 if (targetSequence <= cur.sequence) return false
-                MarkedState(targetSequence, value, confirmed)
+                MarkedState(targetSequence, value, confirmed, session)
             }
             if (state.compareAndSet(cur, next)) {
                 _effectStatus.value = status
