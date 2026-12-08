@@ -458,6 +458,13 @@ class GalaxyApp : Application(), XposedServiceHelper.OnServiceListener {
         // captures the ACTUAL service (not the global serviceRef) together with
         // the generation and the resolver; prefs are resolved FROM THAT SERVICE
         // on the IO lane below. No BBC I/O re-samples the global at execution.
+        //
+        // NF-3: the stamped generation MUST stay UNIQUE per session. Every bind
+        // bumps it ([bumpBbcConsentServiceGeneration], monotonic), and
+        // BbcToggleRuntimeState's session-aware read folding
+        // (seedEffectFromPersistedRead) relies on strict generation ORDER to
+        // tell genuinely fresh evidence from a repeated bind of the same prefs
+        // map. Never reuse a generation for a new BbcIoSession.
         val session = BbcIoSession(generation, service, bbcClassificationPrefsProvider)
         bbcIoSession.set(session)
         // PR #90 P1-1: confirm classification on EVERY bind, including a rebind

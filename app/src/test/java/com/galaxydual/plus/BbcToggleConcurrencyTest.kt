@@ -80,6 +80,18 @@ class BbcToggleConcurrencyTest {
         }
     }
 
+    /**
+     * Test-only fault injection: close one private lane of the coordinator
+     * (a dead writer or wake) without adding a production seam. Closing is
+     * idempotent and leaves the other lane untouched.
+     */
+    private fun closeLane(coordinator: BbcToggleCoordinator, name: String) {
+        val field = BbcToggleCoordinator::class.java.getDeclaredField(name)
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (field.get(coordinator) as kotlinx.coroutines.channels.Channel<Any?>).close()
+    }
+
     // Shared app-scoped coordinator + controller under one TestScheduler.
     private fun TestScope.testCoordinator(
         sink: Sink,
@@ -1796,6 +1808,118 @@ class BbcToggleConcurrencyTest {
             c.dispose()
             appScope.cancel()
         }
+    }
+
+    /**
+     * N-02: the intent must be recorded BEFORE the wake. Under an inline
+     * (Unconfined) consumer the work runs inside `wake.trySend`, so a commit
+     * that reads the app-scoped intent must already see it; recording after the
+     * wake would make the very intent being committed invisible.
+     */
+    @Test
+    fun inlineConsumer_observesRecordedIntentBeforeCommit() = runTest {
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val state = BbcToggleRuntimeState(initialConfirmed = false)
+        val seen = mutableListOf<Boolean?>()
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope,
+            state = state,
+            commit = { value ->
+                seen.add(state.latestIntentProjectedValue())
+                BbcWriteOutcome.Confirmed(value)
+            },
+            io = Dispatchers.Unconfined,
+        )
+        try {
+            val seq = coordinator.submit(true) {}
+            assertTrue(seq > 0L)
+            assertEquals(
+                "the intent must be visible to the inline consumer that commits it",
+                listOf<Boolean?>(true), seen,
+            )
+        } finally {
+            appScope.cancel()
+        }
+    }
+
+    /**
+     * F-02(2): the intent is recorded only after `writes.trySend` succeeded.
+     * With the writer lane closed right after the sequence mint, the submit is
+     * rejected and must leave NO phantom "latest intent" behind.
+     */
+    @Test
+    fun atomicSubmit_writerClosedAfterMint_recordsNoPhantomIntent() = runTest {
+        val sink = Sink(initial = false)
+        val state = BbcToggleRuntimeState(initialConfirmed = false)
+        val coordinator = testCoordinator(sink, state)
+        coordinator.afterBbcSequenceAllocatedForTests = { closeLane(coordinator, "writes") }
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+
+        val seq = coordinator.submit(true) { outcomes.add(it) }
+
+        assertEquals(BbcToggleCoordinator.REJECTED_SEQUENCE, seq)
+        assertEquals(listOf<BbcWriteOutcome>(BbcWriteOutcome.Skipped), outcomes)
+        assertNull(
+            "work that never entered the lane must not leave a phantom intent",
+            state.latestIntentProjectedValue(),
+        )
+        assertEquals(0L, coordinator.admittedHighWater())
+    }
+
+    /**
+     * N-01: after `writes.trySend` succeeded the work is ADMITTED even if the
+     * CONFLATED wake cannot be signalled (it is never closed in production).
+     * The caller must get the minted sequence and the high-water must move;
+     * reporting rejected would lie about a queued write.
+     */
+    @Test
+    fun atomicSubmit_wakeClosedAfterAdmission_reportsAdmitted() = runTest {
+        val sink = Sink(initial = false)
+        val state = BbcToggleRuntimeState(initialConfirmed = false)
+        val coordinator = testCoordinator(sink, state)
+        coordinator.afterBbcSequenceAllocatedForTests = { closeLane(coordinator, "wake") }
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+
+        val seq = coordinator.submit(true) { outcomes.add(it) }
+
+        assertTrue("the work was admitted to writes, so a sequence must be returned", seq > 0L)
+        assertEquals(seq, coordinator.admittedHighWater())
+        assertEquals(true, state.latestIntentProjectedValue())
+        assertTrue("no rejection callback for an admitted work", outcomes.isEmpty())
+    }
+
+    /**
+     * F-02(3): a rejected atomic submit (dead writer lane) must not store its
+     * -1 sentinel as the last submitted sequence. If it did, `== 0L` would stop
+     * meaning "this dialog issued no tap" and an inherited Confirmed could
+     * never sync the rebuilt CheckBox again.
+     */
+    @Test
+    fun rejectedAtomicSubmit_keepsInheritedConfirmedSyncEnabled() = runTest {
+        val sink = Sink(initial = false)
+        val coordinator = testCoordinator(sink, BbcToggleRuntimeState(initialConfirmed = false))
+        val log = UiLog()
+        val statuses = StatusLog()
+        val c = uiController(coordinator, initial = false, log = log, statusLog = statuses)
+        testScheduler.runCurrent() // subscribe/replay
+        closeLane(coordinator, "writes")
+
+        c.onToggle(true) // rejected: no sequence is admitted
+        testScheduler.advanceUntilIdle()
+
+        // An inherited Confirmed for the OPPOSITE value now arrives; the
+        // rejected tap must not have disabled the F03 sync.
+        assertTrue(coordinator.state.mark(
+            BbcWriteOutcome.Confirmed(false), coordinator.state.nextSequence(),
+        ))
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("statuses", listOf<BbcEffectStatus>(
+            BbcEffectStatus.Provisional, BbcEffectStatus.Confirmed(false),
+        ), statuses.snapshot())
+        assertEquals("the inherited Confirmed must still sync the CheckBox",
+            listOf(false), log.restored)
+        c.dispose()
     }
 
     // --- Source shape: the controller must not split allocation from enqueue --

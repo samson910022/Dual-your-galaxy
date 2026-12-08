@@ -9,6 +9,7 @@ import com.galaxydual.hook.PolicySource
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.TimeUnit
@@ -1385,6 +1386,60 @@ class BbcActivationConsentStateMachineTest {
     }
 
     /**
+     * N1 on the CONSENT-ENABLE path (not only the resync path): a Confirmed
+     * grant drives the consumer enable through [newerConfirmedOffVetoes]. A
+     * newer session's TRUE read may correct the PRESENTATION to a provisional
+     * ON, but the durable Confirmed OFF mark applied at/after the grant must
+     * still veto: no enable may commit.
+     */
+    @Test
+    fun newerConfirmedOffVetoesConsumerEnableAfterTrueReadCorrectsPresentation() = runTest {
+        val sequence = AtomicLong(0L)
+        val holder = BbcActivationConsentHolder(sequence)
+        val runtime = BbcToggleRuntimeState(initialConfirmed = false, sequence = sequence)
+        holder.onServiceGenerationChanged(1L)
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        val commits = mutableListOf<Boolean>()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = runtime,
+            commit = { value -> commits.add(value); BbcWriteOutcome.Confirmed(value) },
+            io = dispatcher,
+            consentCommitAt = { generation ->
+                BbcConsentWriteResult(BbcWriteOutcome.Confirmed(true), generation, s1)
+            },
+            currentSession = { s1 },
+            consentHolder = holder,
+        )
+
+        val grant = holder.startConsentIntent()
+        holder.notePendingEnable(grant, 1L)
+        // A durable OFF applied at/after the grant is the strongest OFF evidence.
+        val offSequence = runtime.nextSequence()
+        assertTrue(runtime.mark(BbcWriteOutcome.Confirmed(false), offSequence, s1))
+        assertTrue("precondition: the OFF is at/after the grant reason",
+            offSequence >= grant)
+        // A genuinely newer session's TRUE read corrects only the presentation.
+        runtime.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE, s2)
+        assertEquals(BbcEffectStatus.ProvisionalRead(true), runtime.effectStatus.value)
+        assertEquals("the durable mark stays OFF", false, runtime.appliedConfirmedValue())
+
+        coordinator.submitConsentWrite(grant, 1L) {}
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(
+            "a newer Confirmed OFF must veto the consumer enable even when the " +
+                "presentation shows a provisional TRUE read",
+            emptyList<Boolean>(), commits,
+        )
+        assertEquals("no Confirmed may overwrite the OFF mark",
+            BbcEffectStatus.ProvisionalRead(true), runtime.effectStatus.value)
+    }
+
+    /**
      * R6-02/S2-1 + TR-04: an UNAVAILABLE runtime is never evidence that the
      * effect is ON. With a Granted holder and a prior Confirmed(true), no enable
      * may be claimed from a failed read; the NEXT coherent FALSE read converges
@@ -1609,6 +1664,15 @@ class BbcActivationConsentStateMachineTest {
             currentSession = { current },
             effectRead = {
                 calls++
+                // R-03 hard cap: if the generation bound regresses, fail with a
+                // plain assertion (calls == 2) instead of spinning forever. The
+                // throw is folded to UNAVAILABLE by the coordinator, which ends
+                // the retry loop; the calls assertion below is what fails.
+                if (calls > 3) {
+                    throw IllegalStateException(
+                        "effect-read retry exceeded its generation bound: calls=$calls",
+                    )
+                }
                 BbcEffectReadResult(BbcRuntimePrefValue.FALSE, dead)
             },
             consentHolder = holder,
@@ -2731,10 +2795,13 @@ class BbcActivationConsentStateMachineTest {
         val unknownSeq = holder.nextIntentSequence()
         holder.markConsentWriteOutcome(BbcWriteOutcome.Unknown, unknownSeq, 1L)
         val commits = Collections.synchronizedList(mutableListOf<Boolean>())
-        // Models the APP-ONLY durable enable-pending marker: only a runtime
-        // commit changes it (the grant commit writes optin+marker, a runtime
-        // commit clears the marker in the same edit). It is not a proxy for
-        // "the OFF callback ran"; [h.toggleOutcomes] asserts that separately.
+        // TEST PROXY for the APP-ONLY durable enable-pending marker: the
+        // framework-free harness has no real prefs store, so this local models
+        // the marker's transitions (the grant commit writes optin+marker,
+        // every runtime commit clears it in the same edit). It is NOT evidence
+        // that the OFF callback ran; [h.toggleOutcomes] asserts that
+        // separately. A real prefs-backed assertion lives in the durability
+        // tests, not here.
         var durableEnablePendingMarker = true
         val grantOutcomes = Collections.synchronizedList(mutableListOf<BbcWriteOutcome>())
         val commitEntered = CompletableDeferred<Unit>()
@@ -2801,7 +2868,8 @@ class BbcActivationConsentStateMachineTest {
         val unknownSeq = holder.nextIntentSequence()
         holder.markConsentWriteOutcome(BbcWriteOutcome.Unknown, unknownSeq, 1L)
         val commits = Collections.synchronizedList(mutableListOf<Boolean>())
-        // APP-ONLY durable marker model; see the cancel test above.
+        // TEST PROXY for the APP-ONLY durable marker (no real prefs in the JVM
+        // harness); see the cancel test above.
         var durableEnablePendingMarker = true
         val grantOutcomes = Collections.synchronizedList(mutableListOf<BbcWriteOutcome>())
         val commitEntered = CompletableDeferred<Unit>()
@@ -2866,7 +2934,8 @@ class BbcActivationConsentStateMachineTest {
         val unknownSeq = holder.nextIntentSequence()
         holder.markConsentWriteOutcome(BbcWriteOutcome.Unknown, unknownSeq, 1L)
         val commits = Collections.synchronizedList(mutableListOf<Boolean>())
-        // APP-ONLY durable marker model; see the cancel tests above.
+        // TEST PROXY for the APP-ONLY durable marker (no real prefs in the JVM
+        // harness); see the cancel tests above.
         var durableEnablePendingMarker = true
         val dispatcher = StandardTestDispatcher(testScheduler)
         val appScope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -2985,7 +3054,6 @@ class BbcActivationConsentStateMachineTest {
         holder.resolve(read(2L, optIn = BbcOptInValue.TRUE, enablePending = true))
 
         val commits = Collections.synchronizedList(mutableListOf<Boolean>())
-        val offOutcomes = Collections.synchronizedList(mutableListOf<BbcWriteOutcome>())
         val parked = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
         val dispatcher = StandardTestDispatcher(testScheduler)
@@ -3010,20 +3078,91 @@ class BbcActivationConsentStateMachineTest {
         assertTrue("the resync enable must be parked before its mint", parked.isCompleted)
         assertEquals(grant, holder.latestEnableDrivenSequence())
 
-        holder.supersedeActiveIntent()
-        runtime.noteLatestUserIntent(false)
-        val offSequence = coordinator.submit(false) { offOutcomes.add(it) }
+        // Production OFF path (harness): app-scoped supersession + recorded
+        // intent + the controller's atomic submit, instead of hand-building
+        // the intent with test-only calls.
+        val h = harness(holder, coordinator)
+        h.userToggle(false)
+        val offSequence = coordinator.admittedHighWater()
+        assertTrue("the OFF really entered the writer lane", offSequence > 0L)
 
         resume.complete(Unit)
         testScheduler.advanceUntilIdle()
 
         assertEquals("the OFF must be the only runtime commit", listOf(false), commits)
-        assertEquals(listOf<BbcWriteOutcome>(BbcWriteOutcome.Confirmed(false)), offOutcomes)
+        assertEquals("the OFF callback must not vanish",
+            listOf<BbcWriteOutcome>(BbcWriteOutcome.Confirmed(false)), h.toggleOutcomes)
         assertEquals("no claim may advance without an admitted enable",
             grant, holder.latestEnableDrivenSequence())
         assertEquals(offSequence, coordinator.admittedHighWater())
         assertEquals("the resumed resync must not mint an effect sequence",
             offSequence, runtime.latestSequence())
+        h.dispose()
+    }
+
+    /**
+     * F-02(1): when the consumer-owned enable displaces an older pending
+     * toggle (ReplacedOlder), the displaced `onReplaced` must fire EXACTLY ONCE
+     * and OUTSIDE the admission lock. The probe thread can only finish its own
+     * submit while the callback is still running if the lock is not held.
+     */
+    @Test
+    fun consumerEnableReplacingOlderPendingToggle_firesOnReplacedOnceOutsideLock() = runTest {
+        val sequence = AtomicLong(0L)
+        val holder = BbcActivationConsentHolder(sequence)
+        holder.onServiceGenerationChanged(1L)
+        holder.resolve(read(1L, optIn = false)) // ON asks consent
+        val runtime = BbcToggleRuntimeState(initialConfirmed = false, sequence = sequence)
+        val commits = Collections.synchronizedList(mutableListOf<Boolean>())
+        val replaced = AtomicInteger(0)
+        val probeCompleted = AtomicBoolean(false)
+        val commitEntered = CompletableDeferred<Unit>()
+        val releaseCommit = CompletableDeferred<Unit>()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = runtime,
+            commit = { value -> commits.add(value); BbcWriteOutcome.Confirmed(value) },
+            io = dispatcher,
+            consentCommitAt = { generation ->
+                commitEntered.complete(Unit)
+                releaseCommit.await()
+                BbcConsentWriteResult(BbcWriteOutcome.Confirmed(true), generation)
+            },
+            consentHolder = holder,
+        )
+        val h = harness(holder, coordinator)
+        testScheduler.advanceUntilIdle()
+
+        h.userToggle(true) // dialog
+        h.accept() // grant write submitted; it parks inside consentCommitAt
+        testScheduler.advanceUntilIdle()
+        assertTrue(commitEntered.isCompleted)
+
+        // An older ON is pending in the same-axis slot while the grant is in
+        // flight; the consumer enable will be newer and displace it.
+        val olderSeq = runtime.nextSequence()
+        assertEquals(BbcWorkEnqueue.Accepted, coordinator.submit(olderSeq, true, onReplaced = {
+            replaced.incrementAndGet()
+            // Probe needing writerLock: if the callback ran INSIDE the lock,
+            // this thread cannot finish before the callback returns.
+            val done = CountDownLatch(1)
+            Thread {
+                coordinator.submitEffectRead()
+                done.countDown()
+            }.start()
+            probeCompleted.set(done.await(2, TimeUnit.SECONDS))
+        }) { })
+
+        releaseCommit.complete(Unit)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("the displaced callback must fire exactly once", 1, replaced.get())
+        assertTrue("onReplaced must run outside writerLock", probeCompleted.get())
+        assertEquals("only the enable commits; the displaced ON must not",
+            listOf(true), commits)
+        h.dispose()
     }
 
     /**
@@ -3085,6 +3224,13 @@ class BbcActivationConsentStateMachineTest {
     /**
      * S1-7: cancel must not mask a queued OFF with an invented ON. A later
      * Confirmed(false) for that OFF has to clear the projection.
+     *
+     * F-04: the queued OFF is created through the PRODUCTION path (harness OFF
+     * tap -> atomic coordinator submit), not by hand-writing an intent plus a
+     * test-only explicit-sequence submit. F-05: after the Confirmed the
+     * meaningful assertion is that the pending intent is CLEARED (the rendered
+     * value alone could stay false for the wrong reason); the live-projection
+     * flip back to ON proves it.
      */
     @Test
     fun cancelThenOppositeConfirmed_clearsPendingProjection() = runTest {
@@ -3096,32 +3242,33 @@ class BbcActivationConsentStateMachineTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val appScope = CoroutineScope(SupervisorJob() + dispatcher)
         coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val offCommit = CompletableDeferred<BbcWriteOutcome>()
         val coordinator = BbcToggleCoordinator(
             scope = appScope, state = runtime,
-            commit = { BbcWriteOutcome.Confirmed(it) }, io = dispatcher,
+            commit = { offCommit.await() }, io = dispatcher,
             consentCommit = { BbcWriteOutcome.Unknown }, consentHolder = holder,
         )
         val h = harness(holder, coordinator)
         testScheduler.advanceUntilIdle()
         assertEquals(true, h.lastSettledChecked)
 
-        // A dead UI left an OFF intent; the current UI still shows ON.
-        runtime.noteToggleIntent(runtime.nextSequence(), false)
+        // Production OFF tap: the app-scoped intent is recorded and atomically
+        // submitted; its commit stays queued until released below.
+        h.userToggle(false)
+        assertEquals("the queued OFF projects immediately", false, h.lastSettledChecked)
         h.userToggle(true) // dialog
         h.cancel()
         // The queued OFF (not an invented ON) is what cancel must restore.
         assertEquals(false, h.lastSettledChecked)
 
-        val offOutcomes = Collections.synchronizedList(mutableListOf<BbcWriteOutcome>())
-        val offWrite = runtime.nextSequence()
-        coordinator.submit(offWrite, false) { offOutcomes.add(it) }
+        offCommit.complete(BbcWriteOutcome.Confirmed(false))
         testScheduler.advanceUntilIdle()
         assertEquals("the OFF callback must fire exactly once",
-            listOf<BbcWriteOutcome>(BbcWriteOutcome.Confirmed(false)), offOutcomes)
+            listOf<BbcWriteOutcome>(BbcWriteOutcome.Confirmed(false)), h.toggleOutcomes)
         assertNull("the opposite Confirmed must acknowledge the pending intent",
             runtime.latestIntentProjectedValue())
-        assertEquals("Confirmed(false) must clear the pending projection",
-            false, h.lastSettledChecked)
+        assertNull("Confirmed(false) must clear the per-View pending projection",
+            h.currentPendingIntentChecked())
         assertEquals(0, h.toggleCalls.count { it })
 
         // Prove the projection is live again: with the pending intent cleared,
@@ -3144,7 +3291,8 @@ class BbcActivationConsentStateMachineTest {
         val runtime = BbcToggleRuntimeState(initialConfirmed = true, sequence = sequence)
         holder.onServiceGenerationChanged(1L)
         val commits = Collections.synchronizedList(mutableListOf<Boolean>())
-        // APP-ONLY durable marker model; changed only by runtime commits.
+        // TEST PROXY for the APP-ONLY durable marker (no real prefs in the JVM
+        // harness); changed only by runtime commits.
         var durableEnablePendingMarker = true
         val dispatcher = StandardTestDispatcher(testScheduler)
         val appScope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -3197,14 +3345,18 @@ class BbcActivationConsentStateMachineTest {
         val holder = BbcActivationConsentHolder(AtomicLong(0L))
         val state = BbcToggleRuntimeState(sequence = AtomicLong(0L))
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        assertThrows(IllegalArgumentException::class.java) {
-            BbcToggleCoordinator(
-                scope = scope,
-                state = state,
-                commit = { BbcWriteOutcome.Confirmed(it) },
-                io = Dispatchers.Unconfined,
-                consentHolder = holder,
-            )
+        try {
+            assertThrows(IllegalArgumentException::class.java) {
+                BbcToggleCoordinator(
+                    scope = scope,
+                    state = state,
+                    commit = { BbcWriteOutcome.Confirmed(it) },
+                    io = Dispatchers.Unconfined,
+                    consentHolder = holder,
+                )
+            }
+        } finally {
+            scope.cancel()
         }
     }
 }

@@ -86,6 +86,13 @@ internal class BbcConsentTestHarness(
     @Volatile
     private var recordedEnableSequence: Long = -1L
 
+    /**
+     * Test/telemetry seam (F-05): the per-View pending intent, or null once a
+     * matching Confirmed acknowledged it. Asserting this is meaningful, unlike
+     * asserting the rendered value alone (which a stale projection can satisfy).
+     */
+    internal fun currentPendingIntentChecked(): Boolean? = pendingIntentChecked
+
     /** The ONE checkbox write path, mirroring MainActivity's setToggleChecked. */
     private fun setToggleChecked(value: Boolean) {
         lastSettledChecked = value

@@ -117,6 +117,23 @@ internal class BbcToggleRuntimeState(
         get() = state.get().value
 
     /**
+     * NF-1: ONE atomic snapshot of the last APPLIED mark: its sequence and, when
+     * it is a Confirmed write acknowledgement, its value (`null` for Unknown /
+     * no mark). Callers that must compare both (the OFF vetoes) read this once
+     * instead of two independent `state.get()` calls that a concurrent [mark]
+     * could tear apart.
+     */
+    internal data class AppliedMark(
+        val sequence: Long,
+        val confirmedValue: Boolean?,
+    )
+
+    /** NF-1: single-snapshot accessor for the last applied mark. */
+    internal fun appliedMark(): AppliedMark = state.get().let {
+        AppliedMark(it.sequence, if (it.confirmed) it.value else null)
+    }
+
+    /**
      * R5-04: the sequence of the last APPLIED [mark] outcome (`0` before any
      * sequence-aware mark). Read-only: it does not change [mark]/[applyOutcome]
      * semantics or advance the fence. The coordinator compares it with the
@@ -124,7 +141,7 @@ internal class BbcToggleRuntimeState(
      * setting cannot veto a NEWER grant whose enable is still owed after a
      * rebind. A Confirmed(false) APPLIED after that grant still wins.
      */
-    fun appliedSequence(): Long = state.get().sequence
+    fun appliedSequence(): Long = appliedMark().sequence
 
     /**
      * N1: the value of the last APPLIED mark when it was a Confirmed write
@@ -133,8 +150,7 @@ internal class BbcToggleRuntimeState(
      * newer session's TRUE read may correct the row presentation, but the
      * durable Confirmed(false) stays the OFF evidence the resync veto reads.
      */
-    fun appliedConfirmedValue(): Boolean? =
-        state.get().let { if (it.confirmed) it.value else null }
+    fun appliedConfirmedValue(): Boolean? = appliedMark().confirmedValue
 
     /**
      * R6-02/S2-2: the I/O session attributed to the last APPLIED [mark], or

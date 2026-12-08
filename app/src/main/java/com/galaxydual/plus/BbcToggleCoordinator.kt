@@ -517,8 +517,14 @@ internal class BbcToggleCoordinator(
             if (result.session != null && currentGeneration != null &&
                 currentGeneration > effectReadRetriedGeneration
             ) {
-                effectReadRetriedGeneration = currentGeneration
-                submitEffectRead()
+                // NF-2: claim the generation only when the retry was really
+                // admitted. Recording it before the enqueue would consume the
+                // one retry even if the lane rejected it (dead consumer),
+                // permanently suppressing a retry this generation still needs.
+                val retry = submitEffectRead()
+                if (retry != BbcWorkEnqueue.Rejected) {
+                    effectReadRetriedGeneration = currentGeneration
+                }
             }
         }
         try {
@@ -686,21 +692,28 @@ internal class BbcToggleCoordinator(
                 val minted = state.nextSequence()
                 afterBbcSequenceAllocatedForTests?.invoke(minted)
                 val sent = writes.trySend(Work.Toggle(minted, value, onResult, {}))
-                // F-04: record the intent only once the work is really admitted.
-                // The wake channel is CONFLATED and pre-checked open, so after a
-                // successful send the signal cannot block. A failed send must
-                // not leave a phantom "latest intent" behind.
-                if (sent.isSuccess && wake.trySend(Unit).isSuccess) {
-                    state.noteToggleIntent(minted, value)
-                    admittedHighWater.accumulateAndGet(minted, ::maxOf)
-                    minted
-                } else {
-                    // Unreachable after the precheck (consumer active, both
-                    // channels open); fail closed if a future change closes one
-                    // concurrently. Without a wake the work cannot be promised
-                    // to run, so it is reported as Skipped.
+                if (!sent.isSuccess) {
+                    // F-04: a failed send admits nothing, so no intent may be
+                    // recorded: a phantom "latest intent" would outlive a write
+                    // that never entered the lane. (The precheck makes this
+                    // reachable only if a lane closes concurrently.)
                     rejected = true
                     REJECTED_SEQUENCE
+                } else {
+                    // F-04/N-02: record the intent only once the work is really
+                    // in the lane, and BEFORE the wake. Under an inline
+                    // (Unconfined) consumer, wake.trySend runs the work before
+                    // it returns; a note after it would miss that very intent.
+                    state.noteToggleIntent(minted, value)
+                    admittedHighWater.accumulateAndGet(minted, ::maxOf)
+                    // N-01: the wake channel is CONFLATED (a send never
+                    // suspends and replaces a pending signal) and is never
+                    // closed while the app scope is alive, so after the
+                    // precheck this send cannot fail in production. The work is
+                    // already admitted to writes, so it is reported as admitted
+                    // instead of rejecting a write that is queued to run.
+                    wake.trySend(Unit)
+                    minted
                 }
             }
         }
@@ -805,8 +818,12 @@ internal class BbcToggleCoordinator(
      * correct the row to a provisional ON, but the durable Confirmed OFF keeps
      * vetoing the owed enable.
      */
-    private fun newerConfirmedOffVetoes(reason: Long): Boolean =
-        state.appliedConfirmedValue() == false && state.appliedSequence() >= reason
+    private fun newerConfirmedOffVetoes(reason: Long): Boolean {
+        // NF-1: ONE snapshot, so the value and sequence always describe the
+        // same applied mark even if a concurrent mark lands between reads.
+        val applied = state.appliedMark()
+        return applied.confirmedValue == false && applied.sequence >= reason
+    }
 
     /**
      * Cold-start convergence: enqueue the still-owed runtime enable exactly
@@ -906,8 +923,10 @@ internal class BbcToggleCoordinator(
      */
     private fun resyncEnableStillWanted(reason: Long, runtime: BbcRuntimePrefValue): Boolean {
         if (runtime == BbcRuntimePrefValue.UNAVAILABLE) return false
-        when (state.appliedConfirmedValue()) {
-            false -> if (state.appliedSequence() >= reason) return false
+        // NF-1: ONE snapshot for the value+sequence pair.
+        val applied = state.appliedMark()
+        when (applied.confirmedValue) {
+            false -> if (applied.sequence >= reason) return false
             true -> if (runtime == BbcRuntimePrefValue.TRUE) return false
             null -> Unit
         }
