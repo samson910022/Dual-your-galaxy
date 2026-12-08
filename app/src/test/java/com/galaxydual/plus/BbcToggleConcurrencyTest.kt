@@ -943,17 +943,55 @@ class BbcToggleConcurrencyTest {
                 assertEquals(expected, state.effectStatus.value)
             }
         }
-        // An older stamped read cannot overwrite the newer session's mark.
+        // An OLDER stamped read cannot overwrite the newer session's Confirmed
+        // ON. The mark is Confirmed(true) on purpose: a Confirmed OFF would be
+        // protected by the OFF guard and hide a missing generation order.
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(BbcWriteOutcome.Confirmed(true), 2L, s2))
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s1)
+            assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+        }
+        // A Confirmed OFF is the newer durable OFF (R5-04): never downgraded by
+        // a later FALSE read, even from a newer session.
         BbcToggleRuntimeState().also { state ->
             assertTrue(state.mark(BbcWriteOutcome.Confirmed(false), 2L, s2))
-            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE, s1)
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s3)
             assertEquals(BbcEffectStatus.Confirmed(false), state.effectStatus.value)
         }
-        // A Confirmed OFF is the newer durable OFF (R5-04): never downgraded.
+        // R6-02/F4 (R-01): a repeated bind of the SAME prefs map is not fresh
+        // evidence, even at a higher generation: the Confirmed ON is kept.
+        val sharedPrefs = Any()
         BbcToggleRuntimeState().also { state ->
-            assertTrue(state.mark(BbcWriteOutcome.Confirmed(false), 2L, s2))
-            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE, s3)
-            assertEquals(BbcEffectStatus.Confirmed(false), state.effectStatus.value)
+            assertTrue(state.mark(
+                BbcWriteOutcome.Confirmed(true), 1L,
+                BbcConsentSessionIdentity(1L, Any(), sharedPrefs),
+            ))
+            state.seedEffectFromPersistedRead(
+                BbcRuntimePrefValue.FALSE,
+                BbcConsentSessionIdentity(2L, Any(), sharedPrefs),
+            )
+            assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+        }
+        // Contrast: a genuinely different prefs instance at the higher
+        // generation DOES disprove the stale ON (otherwise the guard above is
+        // indistinguishable from "any stamped read is ignored").
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(BbcWriteOutcome.Confirmed(true), 1L, s1))
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s2)
+            assertEquals(BbcEffectStatus.ProvisionalRead(false), state.effectStatus.value)
+        }
+        // N4: generation is unique per session in production. An EQUAL
+        // generation with a different prefs identity is not newer evidence.
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(
+                BbcWriteOutcome.Confirmed(true), 1L,
+                BbcConsentSessionIdentity(1L, Any(), Any()),
+            ))
+            state.seedEffectFromPersistedRead(
+                BbcRuntimePrefValue.FALSE,
+                BbcConsentSessionIdentity(1L, Any(), Any()),
+            )
+            assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
         }
     }
 

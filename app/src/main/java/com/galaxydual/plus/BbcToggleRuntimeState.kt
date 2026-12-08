@@ -127,6 +127,16 @@ internal class BbcToggleRuntimeState(
     fun appliedSequence(): Long = state.get().sequence
 
     /**
+     * N1: the value of the last APPLIED mark when it was a Confirmed write
+     * acknowledgement, or `null` for Unknown / no mark. Unlike [effectStatus],
+     * this projection is NEVER displaced by a provisional persisted read: a
+     * newer session's TRUE read may correct the row presentation, but the
+     * durable Confirmed(false) stays the OFF evidence the resync veto reads.
+     */
+    fun appliedConfirmedValue(): Boolean? =
+        state.get().let { if (it.confirmed) it.value else null }
+
+    /**
      * R6-02/S2-2: the I/O session attributed to the last APPLIED [mark], or
      * `null` for a legacy/unstamped mark. The runtime effect projection is
      * judged per session: a Confirmed from an old session is not evidence
@@ -146,7 +156,9 @@ internal class BbcToggleRuntimeState(
      * without claiming the daemon acknowledged a write. A Confirmed mark is
      * kept for the SAME session (or when either side is legacy/unstamped); only
      * a genuinely newer session's read may replace a Confirmed ON (see the
-     * session-aware overload). A `Confirmed(false)` is never downgraded.
+     * session-aware overload). A Confirmed mark is never erased, but a newer
+     * session's TRUE read may correct a Confirmed OFF's PRESENTATION (N1): the
+     * mark stays OFF for the resync veto via [appliedConfirmedValue].
      *
      * `null` (absent / unreadable key) supplies no value — the row stays neutral
      * rather than fabricating the legacy default-true seed.
@@ -174,10 +186,14 @@ internal class BbcToggleRuntimeState(
      *    ON and keeps it, while FALSE/ABSENT/UNAVAILABLE REPLACES a Confirmed
      *    TRUE with a provisional status. An old session's Confirmed(true) must
      *    not permanently mask the new instance's coherent evidence.
-     *  * a Confirmed FALSE is never downgraded: it is the durable OFF evidence
-     *    that R5-04's `appliedSequence() >= reason` veto reads. A read is weaker
-     *    than a write acknowledgement, so it cannot erase a real OFF.
+     *  * a Confirmed FALSE keeps its MARK (the durable OFF evidence that
+     *    R5-04's `appliedSequence() >= reason` veto reads via
+     *    [appliedConfirmedValue]), but it no longer freezes the presentation:
+     *    a genuinely newer session's TRUE read may show a provisional ON (N1).
+     *    FALSE/ABSENT/UNAVAILABLE do not replace it.
      *  * an OLDER session's late read never overwrites a newer session's mark.
+     *  * an EQUAL generation with a different prefs identity is not newer
+     *    evidence: production bumps the generation on every bind (N4).
      */
     @Synchronized
     internal fun seedEffectFromPersistedRead(
@@ -195,12 +211,20 @@ internal class BbcToggleRuntimeState(
             // generation on every bind, so generation ORDER identifies a
             // genuinely newer session; prefs identity catches the same-map case.
             if (session isSamePrefs marked) return
-            if (session.generation < marked.generation) return
-            // R6-02/TR-03: never erase a Confirmed OFF (R5-04 veto evidence).
-            if (!current.value) return
+            // N4: generation is unique per session in production (every bind
+            // bumps it), so an EQUAL generation with a different prefs identity
+            // is not newer evidence. Only a strictly greater generation may
+            // displace the mark.
+            if (session.generation <= marked.generation) return
+            // R6-02/TR-03 + N1: the Confirmed OFF MARK is durable OFF evidence
+            // and is never erased (the R5-04 veto reads it via
+            // [appliedConfirmedValue]). Its PRESENTATION may still be corrected
+            // by a genuinely newer session that reads TRUE; every other read
+            // keeps the Confirmed OFF projection.
+            if (!current.value && runtime != BbcRuntimePrefValue.TRUE) return
             // A newer session that still reads TRUE agrees with the old ON:
             // keep it so the resync veto cannot enqueue a redundant enable.
-            if (runtime == BbcRuntimePrefValue.TRUE) return
+            if (current.value && runtime == BbcRuntimePrefValue.TRUE) return
         }
         val definite = when (runtime) {
             BbcRuntimePrefValue.TRUE -> true

@@ -1270,12 +1270,14 @@ class BbcActivationConsentStateMachineTest {
     }
 
     /**
-     * R6-02/S2-1: the same convergence when the authoritative read is stamped
-     * with the fresh session identity. The veto must depend on the coherent
-     * runtime, not on whether the read happens to be stamped.
+     * R6-02/S2-3: coordinator session-currency test, NOT a seed test. A read
+     * stamped with the CURRENT session identity is usable, so its coherent
+     * runtime/marker reach the resync and the owed enable is driven exactly
+     * once. The final Confirmed(true) is the enable commit's own mark; the
+     * provisional seed is superseded by it.
      */
     @Test
-    fun priorConfirmedTrue_runtimeFalsePending_stampedSessionConvergesOnce() = runTest {
+    fun currentStampedSessionRead_drivesOwedEnableExactlyOnce() = runTest {
         val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
         val setup = priorConfirmedTrueSetup(session = s2) { gen ->
             runtimeRead(gen, BbcRuntimePrefValue.FALSE, enablePending = true, session = s2)
@@ -1317,6 +1319,69 @@ class BbcActivationConsentStateMachineTest {
         assertEquals(BbcEffectStatus.Confirmed(false), setup.runtime.effectStatus.value)
         assertTrue("the OFF evidence keeps its own session",
             s1 isSameSession setup.runtime.appliedSession())
+    }
+
+    /**
+     * R6-02/F5 (R-04): an INCOHERENT snapshot is all-or-nothing evidence. Even
+     * when a caller filled in runtime=FALSE, it must neither seed the effect
+     * axis nor claim the owed enable. The holder is deliberately Granted on the
+     * new generation first, so a missing coherent guard WOULD converge here.
+     */
+    @Test
+    fun incoherentConsentRead_runtimeNotFolded_andResyncClaimsNothing() = runTest {
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        val setup = priorConfirmedTrueSetup(session = s2) { gen ->
+            runtimeRead(gen, BbcRuntimePrefValue.FALSE, enablePending = true, session = s2)
+                .copy(coherent = false)
+        }
+        setup.holder.onServiceGenerationChanged(2L)
+        // Granted on the new generation from a coherent read that touches no
+        // grant-attempt bookkeeping: only the incoherent read below can decide
+        // whether an enable is claimed.
+        setup.holder.resolve(
+            runtimeRead(2L, BbcRuntimePrefValue.TRUE, enablePending = false, session = s2),
+        )
+        assertTrue(setup.holder.currentState() is BbcActivationConsentState.Granted)
+
+        setup.coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("the incoherent read really ran", 1, setup.reads.get())
+        assertEquals("an incoherent snapshot must not seed the effect axis",
+            BbcEffectStatus.Confirmed(true), setup.runtime.effectStatus.value)
+        assertEquals("an incoherent snapshot must never claim the owed enable",
+            emptyList<Boolean>(), setup.commits)
+    }
+
+    /**
+     * N1: a Confirmed OFF keeps its MARK for the resync veto even when a newer
+     * session's TRUE read corrects the UI presentation. The presentation must
+     * be allowed to move (the mark alone is not a UI value), but the OFF
+     * applied at/after the grant still vetoes the owed enable.
+     */
+    @Test
+    fun newerSessionTrueReadCorrectsOffPresentation_butOffStillVetoesResync() = runTest {
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        val setup = priorConfirmedTrueSetup(session = s2) { gen ->
+            runtimeRead(gen, BbcRuntimePrefValue.TRUE, enablePending = true, session = s2)
+        }
+        setup.holder.onServiceGenerationChanged(2L)
+        val offSequence = setup.runtime.nextSequence()
+        assertTrue(setup.runtime.mark(BbcWriteOutcome.Confirmed(false), offSequence, s1))
+        assertTrue(
+            "precondition: the durable OFF is at/after the grant reason",
+            offSequence >= setup.holder.effectiveGrantSequence(),
+        )
+
+        setup.coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("the newer session's TRUE read may correct the presentation",
+            BbcEffectStatus.ProvisionalRead(true), setup.runtime.effectStatus.value)
+        assertEquals("the MARK stays OFF", false, setup.runtime.appliedConfirmedValue())
+        assertEquals("the OFF veto still blocks the owed enable",
+            emptyList<Boolean>(), setup.commits)
     }
 
     /**
@@ -1520,9 +1585,53 @@ class BbcActivationConsentStateMachineTest {
     }
 
     /**
+     * R6-02/F3 (R-03): the automatic re-read is bounded to ONE retry per
+     * generation. A seam that keeps returning a dead identity must not spin the
+     * consumer: exactly two calls (the original read plus one retry), then quiet.
+     * Removing the generation bound makes this test non-terminating, which is
+     * exactly the spin the bound prevents.
+     */
+    @Test
+    fun effectReadRetry_isBoundedWhenSeamKeepsReturningDeadSession() = runTest {
+        val sequence = AtomicLong(0L)
+        val holder = BbcActivationConsentHolder(sequence)
+        val runtime = BbcToggleRuntimeState(sequence = sequence)
+        val dead = BbcConsentSessionIdentity(1L, Any(), Any())
+        val current = BbcConsentSessionIdentity(2L, Any(), Any())
+        var calls = 0
+        val reported = mutableListOf<BbcRuntimePrefValue>()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = runtime,
+            commit = { BbcWriteOutcome.Confirmed(it) }, io = dispatcher,
+            currentSession = { current },
+            effectRead = {
+                calls++
+                BbcEffectReadResult(BbcRuntimePrefValue.FALSE, dead)
+            },
+            consentHolder = holder,
+        )
+
+        coordinator.submitEffectRead(onResult = { reported.add(it) })
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("one original read plus exactly one retry, then quiet", 2, calls)
+        assertEquals("only the caller's read reports; the internal retry is silent",
+            listOf<BbcRuntimePrefValue>(BbcRuntimePrefValue.UNAVAILABLE), reported)
+        assertEquals("a dead read never seeds the effect axis",
+            BbcEffectStatus.Provisional, runtime.effectStatus.value)
+    }
+
+    /**
      * R6-02/S2-3 (TR-05): a CONSENT read that finishes after a rebind must
      * neither fold its runtime into the effect axis nor drive the owed enable
      * from its marker. The new session's own read does both.
+     *
+     * R-05: the caller callback is sanitized too — a dead instance's raw
+     * snapshot is never handed out; it receives a fail-closed result that
+     * preserves only the read's generation.
      */
     @Test
     fun consentReadFromDeadSession_isNotFoldedAndDrivesNoEnable() = runTest {
@@ -1538,6 +1647,7 @@ class BbcActivationConsentStateMachineTest {
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val commits = mutableListOf<Boolean>()
+        val reported = mutableListOf<BbcConsentAuthoritativeRead>()
         val dispatcher = StandardTestDispatcher(testScheduler)
         val appScope = CoroutineScope(SupervisorJob() + dispatcher)
         coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
@@ -1557,7 +1667,7 @@ class BbcActivationConsentStateMachineTest {
             consentHolder = holder,
         )
 
-        coordinator.submitConsentRead {}
+        coordinator.submitConsentRead(onResult = { reported.add(it) })
         testScheduler.runCurrent()
         assertTrue(entered.isCompleted)
 
@@ -1569,6 +1679,13 @@ class BbcActivationConsentStateMachineTest {
         assertEquals("a dead session's runtime must not seed the effect axis",
             BbcEffectStatus.Provisional, runtime.effectStatus.value)
         assertTrue("a dead session's marker must not drive an enable", commits.isEmpty())
+        val dead = reported.single()
+        assertEquals("the sanitized callback keeps the read's generation",
+            1L, dead.serviceGeneration)
+        assertFalse("a dead snapshot is reported fail-closed", dead.coherent)
+        assertEquals(BbcOptInValue.UNAVAILABLE, dead.optIn)
+        assertEquals(BbcRuntimePrefValue.UNAVAILABLE, dead.runtime)
+        assertNull("a dead session is not handed to the caller", dead.session)
 
         // The new session's own read folds (and the cleared marker enables none).
         readSession = s2
@@ -1577,6 +1694,42 @@ class BbcActivationConsentStateMachineTest {
         testScheduler.advanceUntilIdle()
         assertEquals(BbcEffectStatus.ProvisionalRead(false), runtime.effectStatus.value)
         assertTrue(commits.isEmpty())
+    }
+
+    /**
+     * O1: while a new bind's prefs are unresolved the full session identity is
+     * still null, but its generation is already published. The F3 retry must
+     * use that generation-only view, otherwise a dropped dead-session read is
+     * never retried in this window.
+     */
+    @Test
+    fun effectReadRetry_usesGenerationWhenSessionIdentityIsUnresolved() = runTest {
+        val sequence = AtomicLong(0L)
+        val holder = BbcActivationConsentHolder(sequence)
+        val runtime = BbcToggleRuntimeState(sequence = sequence)
+        val dead = BbcConsentSessionIdentity(1L, Any(), Any())
+        var calls = 0
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = runtime,
+            commit = { BbcWriteOutcome.Confirmed(it) }, io = dispatcher,
+            // The bind is published (generation known) but its prefs are not
+            // resolved yet, so the full identity is still null.
+            currentSession = { null },
+            currentSessionGeneration = { 2L },
+            effectRead = {
+                calls++
+                BbcEffectReadResult(BbcRuntimePrefValue.FALSE, dead)
+            },
+            consentHolder = holder,
+        )
+
+        coordinator.submitEffectRead()
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("the generation-only view still bounds one retry", 2, calls)
     }
 
     /**

@@ -170,6 +170,10 @@ class GalaxyApp : Application(), XposedServiceHelper.OnServiceListener {
         // fold cannot seed the rebuilt UI with a dead instance's value.
         effectRead = { performBbcEffectRead() },
         currentSession = { currentBbcSessionIdentity() },
+        // O1: the generation is published at bind entry, before prefs resolve.
+        // The F3 retry bound must see it even while [currentBbcSessionIdentity]
+        // is still null, or a dead read in that window would never be retried.
+        currentSessionGeneration = { bbcIoSession.get()?.generation },
         consentHolder = bbcActivationConsentHolder,
     )
 

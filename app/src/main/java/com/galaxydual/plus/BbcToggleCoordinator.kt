@@ -236,6 +236,15 @@ internal class BbcToggleCoordinator(
      * invalidated by a rebind/death. Defaults to null (legacy tests: no gating).
      */
     private val currentSession: () -> BbcConsentSessionIdentity? = { null },
+    /**
+     * O1: generation-only view of the CURRENT session, used by the F3 retry
+     * bound. [currentSession] is null while a new bind's prefs are still
+     * unresolved, but its generation is already published; without this a
+     * dropped dead-session read would not be retried at all in that window.
+     * Defaults to deriving from [currentSession], so callers that publish no
+     * separate generation keep the previous behavior.
+     */
+    private val currentSessionGeneration: () -> Long? = { currentSession()?.generation },
 ) {
     init {
         // R6-01/S1-5: the holder and the runtime state are two views of ONE
@@ -454,7 +463,19 @@ internal class BbcToggleCoordinator(
             generation, result.enablePending == true, readSession, coherentRuntime,
         )
         try {
-            read.onResult(result)
+            // R6-02/S2-3 (R-05): never hand a dead instance's raw snapshot to
+            // the caller. The consent callback gets a fail-closed result that
+            // keeps only the read's generation, mirroring the effect lane's
+            // honest UNAVAILABLE. The holder above already resolved the raw
+            // read under its own session/fence rules.
+            read.onResult(
+                if (sessionIsCurrent) {
+                    result
+                } else {
+                    BbcConsentDurableSnapshot.failClosed()
+                        .forGeneration(result.serviceGeneration)
+                },
+            )
         } catch (_: Throwable) {
             // A UI callback must never kill the process-wide consumer.
         }
@@ -489,12 +510,14 @@ internal class BbcToggleCoordinator(
             // all. Queue exactly ONE fresh read per rebound generation; the
             // production seam samples the CURRENT session when it executes, so
             // this converges. The generation guard keeps a permanently stale
-            // seam from spinning the consumer.
-            val current = currentSession()
-            if (result.session != null && current != null &&
-                current.generation > effectReadRetriedGeneration
+            // seam from spinning the consumer. O1: the generation-only view
+            // covers the window where the session exists but its prefs are not
+            // resolved yet ([currentSession] would be null and skip the retry).
+            val currentGeneration = currentSessionGeneration()
+            if (result.session != null && currentGeneration != null &&
+                currentGeneration > effectReadRetriedGeneration
             ) {
-                effectReadRetriedGeneration = current.generation
+                effectReadRetriedGeneration = currentGeneration
                 submitEffectRead()
             }
         }
@@ -776,12 +799,14 @@ internal class BbcToggleCoordinator(
      * A Confirmed effect is the strongest evidence this process has. An OFF
      * applied at/after [reason] is newer than the grant, while one applied
      * before it is only the prior setting (R5-04) and must not veto forever.
+     *
+     * N1: this reads the MARK ([BbcToggleRuntimeState.appliedConfirmedValue]),
+     * never the [BbcEffectStatus] presentation. A newer session's TRUE read may
+     * correct the row to a provisional ON, but the durable Confirmed OFF keeps
+     * vetoing the owed enable.
      */
-    private fun newerConfirmedOffVetoes(reason: Long): Boolean {
-        val effect = state.effectStatus.value
-        return effect is BbcEffectStatus.Confirmed && !effect.value &&
-            state.appliedSequence() >= reason
-    }
+    private fun newerConfirmedOffVetoes(reason: Long): Boolean =
+        state.appliedConfirmedValue() == false && state.appliedSequence() >= reason
 
     /**
      * Cold-start convergence: enqueue the still-owed runtime enable exactly
@@ -873,16 +898,18 @@ internal class BbcToggleCoordinator(
      *  * Confirmed(false) APPLIED after the grant is a real newer OFF and must
      *    veto. Applied BEFORE the grant it is only the prior setting and must
      *    NOT permanently veto the still-owed enable (R5-04).
+     *
+     * N1: the Confirmed branch reads the MARK
+     * ([BbcToggleRuntimeState.appliedConfirmedValue]), not the [BbcEffectStatus]
+     * presentation, so a newer session's TRUE read can correct the UI without
+     * unlocking the OFF veto.
      */
     private fun resyncEnableStillWanted(reason: Long, runtime: BbcRuntimePrefValue): Boolean {
         if (runtime == BbcRuntimePrefValue.UNAVAILABLE) return false
-        val effect = state.effectStatus.value
-        if (effect is BbcEffectStatus.Confirmed) {
-            if (!effect.value) {
-                if (state.appliedSequence() >= reason) return false
-            } else if (runtime == BbcRuntimePrefValue.TRUE) {
-                return false
-            }
+        when (state.appliedConfirmedValue()) {
+            false -> if (state.appliedSequence() >= reason) return false
+            true -> if (runtime == BbcRuntimePrefValue.TRUE) return false
+            null -> Unit
         }
         if (state.latestIntentProjectedValue() == false) return false
         if (consentHolder.latestAbandonSequence() > reason) return false
