@@ -79,10 +79,9 @@ BBC 注入效應現在是四層 AND：
 - **已知殘餘風險（P3-1／P3-STAMP-1／P3-CB-1，未修）**：若使用者 OFF 的 runtime
   commit 失敗（Unknown）且 `bbc_enable_pending` 仍在，行程死亡後的 cold-start
   resync 可能補寫一次 ON，反轉該未持久化 OFF；durable OFF epoch 未實作，以免破壞
-  R5-04／R6-02 的 OFF-wins 語意。另有兩項已知限制：無 session 的 Unknown 會把較新
-  session stamp 覆寫為 null；callback 可能收到原始 outcome，UI 顯示仍由 holder
-  state 決定（授權以 holder 為準）。這些都不是即時跨行程保證，也不是
-  #75 防護。
+  R5-04／R6-02 的 OFF-wins 語意。另有一項已知限制：callback 可能收到原始 outcome，
+  UI 顯示仍由 holder state 決定（授權以 holder 為準）。這些都不是即時跨行程保證，
+  也不是 #75 防護。
 - `POLICY_KEY_EXTRA_VERSION`（`extra_whitelist_version`）損毀／讀取失敗時，Hook 的
   單一 coherent snapshot 整份 fail-closed，BBC 注入維持 OFF，直到該鍵被修復且
   後續讀取成功為止（C3）；非空草稿不能繞過這個 fail-closed。此 fail-closed 不是

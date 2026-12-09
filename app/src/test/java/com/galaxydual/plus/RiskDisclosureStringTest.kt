@@ -77,9 +77,9 @@ class RiskDisclosureStringTest {
     // persisted and the pending-enable marker remains, reopening the App
     // may auto-complete the prior ON (pinned residual).
     private val honestOffUnknownEffectSentence = mapOf(
-        "values" to "生效狀態未知——若你剛才要求停用，OFF 尚未確認，也不代表一定沒有寫入：請先按「停用」並確認寫入結果，再重啟 Hook 行程（或開機）核對；若 OFF 未落盤且待啟用標記仍在，App 重新開啟可能自動完成先前的 ON。此開關不是 Samsung 冷啟動刪除防護。",
-        "values-b+zh+Hant" to "生效狀態未知——若你剛才要求停用，OFF 尚未確認，也不代表一定沒有寫入：請先按「停用」並確認寫入結果，再重啟 Hook 行程（或開機）核對；若 OFF 未落盤且待啟用標記仍在，App 重新開啟可能自動完成先前的 ON。此開關不是 Samsung 冷啟動刪除防護。",
-        "values-en" to "Effect unknown — if you just requested Disable, OFF is not yet confirmed and is not guaranteed to be unwritten: tap Disable again and confirm the write result before restarting the hook process (or rebooting) to verify. If OFF was not persisted and the pending-enable marker remains, reopening the App may auto-complete the prior ON. This switch is NOT a Samsung cold-start deletion guard.",
+        "values" to "生效狀態未知——若你剛才要求停用，OFF 尚未確認，也不代表一定沒有寫入：請先按「停用」並確認寫入結果，再重啟 Hook 行程（或開機）核對；若 OFF 未落盤且待啟用標記仍在，App 重新開啟可能自動完成先前的 ON。若你剛才要求的是啟用，或尚未要求任何寫入，請重新核對寫入結果，不要假設已生效或已回滾，再重啟 Hook 行程（或開機）核對。此開關不是 Samsung 冷啟動刪除防護。",
+        "values-b+zh+Hant" to "生效狀態未知——若你剛才要求停用，OFF 尚未確認，也不代表一定沒有寫入：請先按「停用」並確認寫入結果，再重啟 Hook 行程（或開機）核對；若 OFF 未落盤且待啟用標記仍在，App 重新開啟可能自動完成先前的 ON。若你剛才要求的是啟用，或尚未要求任何寫入，請重新核對寫入結果，不要假設已生效或已回滾，再重啟 Hook 行程（或開機）核對。此開關不是 Samsung 冷啟動刪除防護。",
+        "values-en" to "Effect unknown — if you just requested Disable, OFF is not yet confirmed and is not guaranteed to be unwritten: tap Disable again and confirm the write result before restarting the hook process (or rebooting) to verify. If OFF was not persisted and the pending-enable marker remains, reopening the App may auto-complete the prior ON. If you just requested Enable, or have not requested any write yet, re-verify the write result instead of assuming it took effect or was rolled back, then restart the hook process (or reboot) to verify. This switch is NOT a Samsung cold-start deletion guard.",
     )
     private val honestOffUnknownRiskSentence = mapOf(
         "values" to "特別是：若 OFF 的寫入結果未知，OFF 只是尚未確認，不代表一定沒有寫入。在重啟 Hook 行程（或開機）驗證之前，請先按「停用」並確認該次寫入已落盤；若 OFF 未落盤且待啟用標記仍在，App 重新開啟後可能自動完成先前的 ON，反轉尚未落盤的 OFF。",
@@ -360,6 +360,7 @@ class RiskDisclosureStringTest {
                     "tap Disable again and confirm the write result before restarting",
                     "pending-enable marker remains",
                     "reopening the App may auto-complete the prior ON",
+                    "If you just requested Enable",
                     "NOT a Samsung cold-start deletion guard",
                 )) {
                     assertTrue("values-en effect_unknown missing '$token'", copy.contains(token))
@@ -378,6 +379,7 @@ class RiskDisclosureStringTest {
                     "不代表一定沒有寫入",
                     "先按「停用」並確認寫入結果，再重啟",
                     "App 重新開啟可能自動完成先前的 ON",
+                    "若你剛才要求的是啟用",
                 )) {
                     assertTrue("$locale effect_unknown missing '$token'", copy.contains(token))
                 }

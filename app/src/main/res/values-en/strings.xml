@@ -398,7 +398,7 @@
     <!-- R5-02: consent-free, always-reachable direct OFF (no true write first). -->
     <string name="settings_bbc_injection_disable">Disable</string>
     <!-- PR #74 R3 D04: honest UNKNOWN state after a failed commit (no placeholders). -->
-    <string name="settings_bbc_injection_effect_unknown">Effect unknown — if you just requested Disable, OFF is not yet confirmed and is not guaranteed to be unwritten: tap Disable again and confirm the write result before restarting the hook process (or rebooting) to verify. If OFF was not persisted and the pending-enable marker remains, reopening the App may auto-complete the prior ON. This switch is NOT a Samsung cold-start deletion guard.</string>
+    <string name="settings_bbc_injection_effect_unknown">Effect unknown — if you just requested Disable, OFF is not yet confirmed and is not guaranteed to be unwritten: tap Disable again and confirm the write result before restarting the hook process (or rebooting) to verify. If OFF was not persisted and the pending-enable marker remains, reopening the App may auto-complete the prior ON. If you just requested Enable, or have not requested any write yet, re-verify the write result instead of assuming it took effect or was rolled back, then restart the hook process (or reboot) to verify. This switch is NOT a Samsung cold-start deletion guard.</string>
     <!-- PR #74 R7b-3: version-tagged experimental / not-device-verified label for the BBC main effect. -->
     <string name="settings_bbc_injection_experimental_notice">Experimental: the BBC main effect is not device-verified on this version (%1$s). No general effectiveness or data-safety guarantee.</string>
     <!-- PR5 Phase B2 (#80): one-time GRANT on first enable, persisted after

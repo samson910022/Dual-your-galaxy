@@ -402,7 +402,7 @@
     <!-- R5-02: consent-free, always-reachable direct OFF (no true write first). -->
     <string name="settings_bbc_injection_disable">停用</string>
     <!-- PR #74 R3 D04: honest UNKNOWN state after a failed commit (no placeholders). -->
-    <string name="settings_bbc_injection_effect_unknown">生效狀態未知——若你剛才要求停用，OFF 尚未確認，也不代表一定沒有寫入：請先按「停用」並確認寫入結果，再重啟 Hook 行程（或開機）核對；若 OFF 未落盤且待啟用標記仍在，App 重新開啟可能自動完成先前的 ON。此開關不是 Samsung 冷啟動刪除防護。</string>
+    <string name="settings_bbc_injection_effect_unknown">生效狀態未知——若你剛才要求停用，OFF 尚未確認，也不代表一定沒有寫入：請先按「停用」並確認寫入結果，再重啟 Hook 行程（或開機）核對；若 OFF 未落盤且待啟用標記仍在，App 重新開啟可能自動完成先前的 ON。若你剛才要求的是啟用，或尚未要求任何寫入，請重新核對寫入結果，不要假設已生效或已回滾，再重啟 Hook 行程（或開機）核對。此開關不是 Samsung 冷啟動刪除防護。</string>
     <!-- PR #74 R7b-3: version-tagged experimental / not-device-verified label for the BBC main effect. -->
     <string name="settings_bbc_injection_experimental_notice">實驗性：BBC 主要效果尚未於此版本（%1$s）實機確認；不保證普遍生效，也不保證資料安全。</string>
     <!-- PR5 Phase B2 (#80): 首次 BBC 注入 pre-activation opt-in（接受後同意會持久化；但若持久化結果未知或服務重新綁定，可能再次要求確認，並非「從此不再問」）。 -->
