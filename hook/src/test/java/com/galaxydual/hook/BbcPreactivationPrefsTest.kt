@@ -4,6 +4,7 @@ package com.galaxydual.hook
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 
@@ -365,6 +366,78 @@ class BbcPreactivationPrefsTest {
         }
         assertEquals(failClosed, readBbcPreactivationPrefs(view))
         assertFalse(BbcPreactivationHookReader.effectOpen(true, readBbcPreactivationPrefs(view)))
+    }
+
+    @Test
+    fun presentNullRuntimeKeyFailsWholeSnapshotAbsentRuntimeStaysCoherent() {
+        // P3: a PRESENT null runtime value is corrupt, not absent. Pre-fix the
+        // map-backed getBoolean folded present-null into defValue=true, so a
+        // fully consented snapshot stayed coherent with runtimeEnabled=true,
+        // contradicting the all-or-nothing comment.
+        val presentNull = MapBackedBbcPreactivationPrefsView(
+            mapOf<String, Any?>(
+                PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN to true,
+                PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION to
+                    PolicySource.INSTALL_CLASSIFICATION_EXPLICITLY_GRANTED,
+                PolicySource.POLICY_KEY_EXTRA_PACKAGES to setOf("com.example.pkg"),
+                PolicySource.POLICY_KEY_EXTRA_VERSION to 1L,
+                PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED to null,
+            ),
+        )
+        assertThrowsClassCast {
+            presentNull.getBoolean(PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED, true)
+        }
+        val failedSnapshot = readBbcCoherentPrefs(presentNull)
+        assertFalse(failedSnapshot.coherent)
+        assertNull(failedSnapshot.runtimeEnabled)
+        assertEquals(failClosed, readBbcPreactivationPrefs(presentNull))
+
+        // Absent runtime key is unchanged: legacy defValue=true, coherent.
+        val absent = MapBackedBbcPreactivationPrefsView(
+            mapOf<String, Any?>(
+                PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN to true,
+                PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION to
+                    PolicySource.INSTALL_CLASSIFICATION_EXPLICITLY_GRANTED,
+                PolicySource.POLICY_KEY_EXTRA_PACKAGES to setOf("com.example.pkg"),
+                PolicySource.POLICY_KEY_EXTRA_VERSION to 1L,
+            ),
+        )
+        val absentSnapshot = readBbcCoherentPrefs(absent)
+        assertTrue(absentSnapshot.coherent)
+        assertEquals(true, absentSnapshot.runtimeEnabled)
+        assertEquals(true, absentSnapshot.optIn)
+    }
+
+    @Test
+    fun presentNullOptInAndVersionFailWholeSnapshot() {
+        // Same containsKey-strict contract on the other two typed getters:
+        // present-null optIn (getBoolean) and present-null version (getLong)
+        // are corrupt values, never the absent-key default.
+        val nullOptIn = MapBackedBbcPreactivationPrefsView(
+            mapOf<String, Any?>(
+                PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN to null,
+                PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION to
+                    PolicySource.INSTALL_CLASSIFICATION_EXPLICITLY_GRANTED,
+                PolicySource.POLICY_KEY_EXTRA_PACKAGES to setOf("com.example.pkg"),
+                PolicySource.POLICY_KEY_EXTRA_VERSION to 1L,
+            ),
+        )
+        assertThrowsClassCast {
+            nullOptIn.getBoolean(PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN, false)
+        }
+        assertFalse(readBbcCoherentPrefs(nullOptIn).coherent)
+        assertEquals(failClosed, readBbcPreactivationPrefs(nullOptIn))
+
+        val nullVersion = MapBackedBbcPreactivationPrefsView(
+            mapOf<String, Any?>(
+                PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN to true,
+                PolicySource.POLICY_KEY_EXTRA_VERSION to null,
+            ),
+        )
+        assertThrowsClassCast {
+            nullVersion.getLong(PolicySource.POLICY_KEY_EXTRA_VERSION, -1L)
+        }
+        assertFalse(readBbcCoherentPrefs(nullVersion).coherent)
     }
 
     @Test

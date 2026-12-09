@@ -626,6 +626,98 @@ class BbcStickyPolicyTest {
     }
 
     @Test
+    fun gateOpenParkedBeforeClaim_closedDiscardWins_oldOpenCannotRepopulateSticky() {
+        // R7-04: thread A observes the gate OPEN and parks inside the provider
+        // BEFORE claiming. Thread B then observes CLOSED and discards. A must
+        // lose at claim time: no reader run, no Good publish, no sticky {B}.
+        val clock = MutableClock(1_000L)
+        val cache = bbcCacheWithClock(clock)
+        assertTrue(cache.getBbc(emptySet(), reader = { Pair(setOf("A"), 1L) }) is EffectivePolicyCache.BbcPolicy.Good)
+        cache.invalidate() // force the next call to really read
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var resultA: EffectivePolicyCache.BbcPolicy? = null
+        val readerCallsA = AtomicInteger(0)
+        val threadA = Thread {
+            resultA = cache.getBbc(
+                emptySet(),
+                bbcGateOpen = {
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    true
+                },
+                followerGraceMs = 0L,
+                reader = { readerCallsA.incrementAndGet(); Pair(setOf("B"), 2L) },
+            )
+        }
+        threadA.start()
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val closed = cache.getBbc(
+                emptySet(),
+                bbcGateOpen = { false },
+                reader = { error("a closed gate must not read") },
+            )
+            assertEquals(EffectivePolicyCache.BbcPolicy.Cleared(-1L), closed)
+        } finally {
+            release.countDown()
+            threadA.join(5_000)
+            assertFalse(threadA.isAlive)
+        }
+        assertEquals(EffectivePolicyCache.BbcPolicy.Cleared(-1L), resultA)
+        assertFalse(resultA is EffectivePolicyCache.BbcPolicy.Good)
+        assertEquals(0, readerCallsA.get())
+        assertFalse(cache.isCached())
+        val after = cache.getBbc(emptySet(), reader = { Pair(null, null) })
+        assertTrue(after is EffectivePolicyCache.BbcPolicy.Unknown)
+        assertEquals(emptySet<String>(), (after as EffectivePolicyCache.BbcPolicy.Unknown).lastGood)
+        assertEquals(1L, seenVersion(cache))
+        assertEquals(setOf("A"), acceptedCanonical(cache))
+        assertEquals(1L, acceptedCanonicalVersion(cache))
+    }
+
+    @Test
+    fun plainInvalidateDuringGateWaitDoesNotFenceAdmissionBbc() {
+        // Positive pin for the closure epoch: plain invalidate() is
+        // freshness-only and must NOT fence a pre-claim OPEN observation.
+        // Only a closed-gate discard bumps the closure epoch, so A proceeds,
+        // reads fresh {B} and publishes Good.
+        val clock = MutableClock(1_000L)
+        val cache = bbcCacheWithClock(clock)
+        assertTrue(cache.getBbc(emptySet(), reader = { Pair(setOf("A"), 1L) }) is EffectivePolicyCache.BbcPolicy.Good)
+        cache.invalidate() // force the next call to really read
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var resultA: EffectivePolicyCache.BbcPolicy? = null
+        val readerCallsA = AtomicInteger(0)
+        val threadA = Thread {
+            resultA = cache.getBbc(
+                emptySet(),
+                bbcGateOpen = {
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    true
+                },
+                followerGraceMs = 0L,
+                reader = { readerCallsA.incrementAndGet(); Pair(setOf("B"), 2L) },
+            )
+        }
+        threadA.start()
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            cache.invalidate()
+        } finally {
+            release.countDown()
+            threadA.join(5_000)
+            assertFalse(threadA.isAlive)
+        }
+        assertTrue(resultA is EffectivePolicyCache.BbcPolicy.Good)
+        assertEquals(setOf("B"), (resultA as EffectivePolicyCache.BbcPolicy.Good).packages)
+        assertEquals(1, readerCallsA.get())
+        assertTrue(cache.isCached())
+    }
+
+    @Test
     fun clockFailureCountsExactAndLogsOnce() {
         val clock = MutableClock(1_000L)
         val logs = mutableListOf<String>()

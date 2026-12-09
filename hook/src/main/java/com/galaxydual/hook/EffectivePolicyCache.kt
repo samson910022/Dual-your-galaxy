@@ -112,6 +112,20 @@ class EffectivePolicyCache(
     // though [generation] did not change.
     private var clockEpoch = 0L
 
+    // Gate-closure fence (R7-04). Bumped ONLY by discardForClosedGateLocked()
+    // — never by plain invalidate() or clock distrust. The healthy getBbc()
+    // arm captures this epoch BEFORE calling bbcGateOpen() outside [lock]
+    // and re-checks it under [lock] before probe/claim, so a thread that
+    // observed OPEN and then paused pre-claim loses to a concurrent
+    // closed-gate discard instead of claiming under the post-discard
+    // generation and repopulating sticky. Plain invalidate() stays
+    // freshness-only (no bump): a pre-claim thread then re-reads fresh.
+    // Clock distrust does not bump it: the clock arms make no claim and
+    // publish nothing, and a pre-claim thread re-probes with a fresh
+    // trusted sample under [lock] before any read it starts; claimed
+    // readers are already fenced by [clockEpoch]/[generation].
+    private var gateClosureEpoch = 0L
+
     // Follower grace (Phase3 herd fix, Phase7 budget-aware): a follower that
     // arrives while a leader read is in flight waits briefly on [lock], then
     // re-checks for a committed value before falling back to seed-only.
@@ -355,6 +369,8 @@ class EffectivePolicyCache(
     // in-memory only: it is not a device guarantee and carries no remote-clear
     // SLA. [generation] is untouched here (it is bumped by invalidateLocked(),
     // i.e. an explicit invalidate() or the SEC-F3 closed-gate discard).
+    // [gateClosureEpoch] is likewise untouched: this route makes no claim
+    // and publishes nothing, so there is no pre-claim OPEN to fence.
     // Exactly-once accounting: one sticky expiry (iff a sticky existed), one
     // sticky fallback, one Unknown, one once-per-process clock-free log. No
     // reader or version gate runs; a single call returns immediately so no arm
@@ -1170,7 +1186,11 @@ class EffectivePolicyCache(
     // by clock distrust: the clock is not sampled on this arm and no
     // clock-untrusted counters/log are emitted. N06(b): the gate is a LAZY
     // provider evaluated after now0 so a slow read is charged to the same
-    // bounded 50ms deadline budget.
+    // bounded 50ms deadline budget. R7-04: the healthy arm captures
+    // [gateClosureEpoch] before that provider call (outside [lock]) and
+    // re-checks it under [lock] before probe/claim, so a concurrent closure
+    // during a slow/paused provider fences this call to Cleared(-1) with no
+    // reader/publish; plain invalidate() does not bump the epoch.
     fun getBbc(
         seed: Set<String>,
         bbcGateOpen: () -> Boolean = { PolicySource.BBC_AVAILABLE_APPS_INJECTION },
@@ -1188,7 +1208,10 @@ class EffectivePolicyCache(
             // throws) and still short-circuit to Cleared(-1) with zero reader
             // calls. The gate decision precedes any clock-distrust accounting,
             // so a closed gate is never reported as a clock fault. A broken
-            // provider cannot mask the existing clock fallback.
+            // provider cannot mask the existing clock fallback. No closure
+            // epoch is captured here: this arm never claims or publishes
+            // (closed -> discard, open/throw -> clock fail-closed), so a
+            // concurrent closure cannot be laundered into a read by it.
             val gateClosed = try {
                 !bbcGateOpen()
             } catch (_: Throwable) {
@@ -1202,12 +1225,23 @@ class EffectivePolicyCache(
         // budget (visible to the follower elapsed clamp below). Gate-closed
         // still returns the exact Cleared(-1) sentinel with ZERO reader calls
         // and discards pre-opt-out sticky state (SEC-F3).
+        // R7-04: capture the closure epoch immediately BEFORE the provider
+        // (brief monitor op only; the provider/binder read stays outside
+        // [lock]). A discard during the provider call bumps the epoch, and
+        // the under-lock re-check below then fences this pre-claim OPEN.
+        val gateEpoch0 = synchronized(lock) { gateClosureEpoch }
         if (!bbcGateOpen()) return discardForClosedGate()
         val gen0: Long
         val epoch0: Long
         val token0: Long
         var isFollower = false
         synchronized(lock) {
+            // R7-04 pre-claim fence: a closed-gate discard landed while this
+            // call was in (or paused before) the provider. Return the discard
+            // result without probing, claiming, reading or publishing; the
+            // locked helper re-discards (epoch+generation bump, sticky drop)
+            // with the usual Cleared(-1) accounting (no counters/logs).
+            if (gateClosureEpoch != gateEpoch0) return discardForClosedGateLocked()
             // R4: the MAIN cached-return site. A FRESH trusted sample re-checks
             // TTL and validity before any cached Good/Cleared is served; now0
             // is only an elapsed/deadline origin, never TTL/cap evidence.
@@ -1579,7 +1613,8 @@ class EffectivePolicyCache(
         // Stage C: release any in-flight single-flight claim so the next miss
         // elects a fresh leader under the new generation (the stale leader
         // discards via the gen0 != generation loser-drop above). invalidate()
-        // does NOT bump clockEpoch — that fence is clock distrust only.
+        // does NOT bump clockEpoch — that fence is clock distrust only — and
+        // does NOT bump gateClosureEpoch (R7-04, discard path only).
         // Wake all waiting followers immediately via notifyAll().
         inFlightToken = null
         generation++
@@ -1596,12 +1631,19 @@ class EffectivePolicyCache(
     // sampled here and no clock-distrust counter/log is emitted: this is a
     // gate signal, not a clock fault. Version/canonical evidence is retained
     // exactly like invalidate() (replays stay rejected by the monotonic gate).
-    private fun discardForClosedGate(): BbcPolicy {
-        synchronized(lock) {
-            invalidateLocked()
-            lastGoodSticky = null
-            lastGoodStickyAtMs = 0L
-        }
+    // R7-04: also bump [gateClosureEpoch] so a thread that observed OPEN and
+    // paused pre-claim (outside [lock], before capturing gen0) loses at its
+    // under-lock re-check instead of claiming under the new generation.
+    private fun discardForClosedGate(): BbcPolicy = synchronized(lock) {
+        discardForClosedGateLocked()
+    }
+
+    // MUST be called while holding [lock].
+    private fun discardForClosedGateLocked(): BbcPolicy {
+        gateClosureEpoch++
+        invalidateLocked()
+        lastGoodSticky = null
+        lastGoodStickyAtMs = 0L
         return BbcPolicy.Cleared(-1L)
     }
 

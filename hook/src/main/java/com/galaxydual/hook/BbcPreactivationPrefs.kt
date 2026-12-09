@@ -84,14 +84,16 @@ internal interface BbcPreactivationPrefsView {
 // the production adapter's coherent view: every getter reads the same map, so
 // no value can change between contains/get, between packages and version, or
 // mid-version-probe. Type checks MATCH real SharedPreferences: a present key
-// with a wrong type throws ClassCastException (as Android's typed getters do)
-// instead of silently returning the default. The reader maps that to the whole
+// with a wrong type (including a present null) throws ClassCastException (as
+// Android's typed getters do) instead of silently returning the default; only
+// an ABSENT key returns the default. The reader maps that to the whole
 // fail-closed snapshot.
 internal class MapBackedBbcPreactivationPrefsView(
     private val values: Map<String, Any?>,
 ) : BbcPreactivationPrefsView {
     override fun getBoolean(key: String, defValue: Boolean): Boolean {
-        val value = values[key] ?: return defValue
+        if (!values.containsKey(key)) return defValue
+        val value = values[key]
         if (value !is Boolean) {
             throw ClassCastException("$value is not a Boolean (key=$key)")
         }
@@ -118,7 +120,8 @@ internal class MapBackedBbcPreactivationPrefsView(
     override fun contains(key: String): Boolean = values.containsKey(key)
 
     override fun getLong(key: String, defValue: Long): Long {
-        val value = values[key] ?: return defValue
+        if (!values.containsKey(key)) return defValue
+        val value = values[key]
         if (value !is Long) {
             throw ClassCastException("$value is not a Long (key=$key)")
         }
