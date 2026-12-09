@@ -19,6 +19,7 @@
 // DEVICE-UNVERIFIED: real View styling in MainActivity.renderEffect is not exercised.
 package com.galaxydual.plus
 
+import com.galaxydual.hook.PolicySource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -47,6 +48,7 @@ import kotlin.coroutines.coroutineContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -2230,6 +2232,85 @@ class BbcToggleConcurrencyTest {
         assertEquals(false, sink.persisted)
         assertFalse("the stale grant must never have been certified on S2",
             holder.currentState() is BbcActivationConsentState.Granted)
+    }
+
+    /**
+     * R7-02: an ordinary user ON (atomic 2-arg submit) captures the holder's
+     * authorizing session inside writerLock. Switching the current session
+     * and bumping the holder generation before dequeue must gate the ON to
+     * Unknown WITHOUT calling commitWithSession(true, ...) — the commit seam
+     * must never see a true write for the dead authorization.
+     */
+    @Test
+    fun ordinaryOnQueuedBeforeRebind_neverCommitsTrue() = runTest {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        var current: BbcConsentSessionIdentity = s1
+        // A stamped authoritative read authorizes gen1 and stamps s1.
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L,
+                optIn = BbcOptInValue.TRUE,
+                classification = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+                migrated = null,
+                legacyRuntimeEnabled = false,
+                session = s1,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+        assertSame(s1, holder.captureOnAuthorization())
+
+        val commits = Collections.synchronizedList(
+            mutableListOf<Pair<Boolean, BbcConsentSessionIdentity?>>(),
+        )
+        val sink = Sink(initial = false)
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val state = BbcToggleRuntimeState(initialConfirmed = false, sequence = holder.sequence)
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope,
+            state = state,
+            commit = { sink.commit(it) }, io = dispatcher,
+            commitWithSession = { value, session ->
+                commits.add(value to session)
+                BbcRuntimeWriteResult(sink.commit(value), current)
+            },
+            currentSession = { current },
+            consentHolder = holder,
+            ordinaryOnAuthorizer = { holder.captureOnAuthorization() },
+        )
+
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+        val seq = coordinator.submit(true) { outcomes.add(it) }
+        assertTrue(seq > 0L)
+        // Scheduler NOT advanced: the ON is still parked in the lane.
+
+        // Rebind before dequeue: new current session + holder generation bump.
+        current = s2
+        holder.onServiceGenerationChanged(2L)
+        assertNull(holder.captureOnAuthorization())
+
+        testScheduler.advanceUntilIdle()
+
+        assertTrue(
+            "commitWithSession must never be called with true for the dead authorization",
+            commits.none { it.first },
+        )
+        assertEquals(
+            "the blocked ordinary ON is delivered exactly once as Unknown",
+            listOf<BbcWriteOutcome>(BbcWriteOutcome.Unknown), outcomes,
+        )
+        assertFalse(state.effectStatus.value is BbcEffectStatus.Confirmed &&
+            (state.effectStatus.value as BbcEffectStatus.Confirmed).value)
+        assertFalse(state.appliedConfirmedValue() == true)
+        assertFalse(sink.persisted)
+        // R7-02 round 2: the gated Unknown is stamped with the CURRENT (gen2)
+        // session, not rolled back to the dead gen1 authorizer.
+        assertEquals(2L, state.appliedSession()?.generation)
+        assertTrue(s2 isSameSession state.appliedSession())
     }
 
     // --- R6-01: admission fence and atomic-submit liveness -------------------

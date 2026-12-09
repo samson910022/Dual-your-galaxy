@@ -429,6 +429,13 @@ private val LEGACY_CLASSIFICATIONS = setOf(
  *    needs the durable migration marker too; no classification opens alone.
  *  - A generation change drops Granted/Legacy to [Initializing] (must resync)
  *    but PRESERVES [Unknown] (the fence outlives binder death/reconnect).
+ *  - R7-02: Granted/Legacy reached from a stamped read or a granting
+ *    session-stamped consent write records that session as the authorizing
+ *    session ([captureOnAuthorization]); it is cleared on generation change,
+ *    on fence installation, and whenever the state leaves Granted/Legacy.
+ *    An ordinary ON captures it at submit time and the coordinator
+ *    revalidates it at execution time, so a rebind between the two can never
+ *    write ON to a new, unverified session under the old authorization.
  *  - [abandonIntent] advances the outcome fence (cancel / OFF / show failure)
  *    and invalidates the pending enable for that intent: zero writes, zero
  *    state claims, and a late commit result can no longer land.
@@ -502,6 +509,19 @@ internal class BbcActivationConsentHolder(
          * optimistic to fence).
          */
         val fenceSession: BbcConsentSessionIdentity? = null,
+        /**
+         * R7-02: identity of the session that AUTHORIZED the current
+         * [Granted]/[Legacy] state — stamped only when that state is reached
+         * from a stamped authoritative read ([resolve]) or a granting,
+         * session-stamped consent write ([markConsentWriteOutcome]). It is
+         * cleared on every generation change, on fence installation, and
+         * whenever the state leaves Granted/Legacy. An ordinary user ON
+         * captures it at submit time ([captureOnAuthorization]) so a rebind
+         * before dequeue can never pair the old authorization with the new
+         * session; unstamped (legacy/framework-free) authorization leaves it
+         * null and therefore fails closed at that gate.
+         */
+        val authorizedSession: BbcConsentSessionIdentity? = null,
     )
 
     private val fenced = AtomicReference(
@@ -751,6 +771,49 @@ internal class BbcActivationConsentHolder(
     internal fun currentFenceSession(): BbcConsentSessionIdentity? = fenced.get().fenceSession
 
     /**
+     * R7-02: capture the authorizing session for an ordinary user ON at
+     * submit time. Returns the stamped session iff the holder is currently
+     * [Granted]/[Legacy] AND a stamp is present; unstamped authorization
+     * (legacy/framework-free callers) captures null and fails closed at the
+     * coordinator's execution gate. The coordinator samples this INSIDE its
+     * writer lock, AFTER minting the intent sequence, so the authorization
+     * and the queued intent are paired atomically — never in the Activity
+     * (where `noteLatestUserIntent` mints unadmitted sequences and a rebind
+     * can interleave) and never from the bare current session (which could
+     * pair a gen1 authorization with a gen2 session).
+     */
+    @Synchronized
+    fun captureOnAuthorization(): BbcConsentSessionIdentity? {
+        val cur = fenced.get()
+        return if (cur.state is BbcActivationConsentState.Granted ||
+            cur.state is BbcActivationConsentState.Legacy
+        ) {
+            cur.authorizedSession
+        } else {
+            null
+        }
+    }
+
+    /**
+     * R7-02: execution-time revalidation of a captured ON authorization.
+     * Session equality alone is NOT sufficient: the holder must still be
+     * Granted/Legacy with the SAME stamp, so a same-session fence to Unknown
+     * (or any other state change) invalidates a previously captured token.
+     */
+    @Synchronized
+    fun isOnAuthorizationStillValid(session: BbcConsentSessionIdentity?): Boolean {
+        if (session == null) return false
+        val cur = fenced.get()
+        if (cur.state !is BbcActivationConsentState.Granted &&
+            cur.state !is BbcActivationConsentState.Legacy
+        ) {
+            return false
+        }
+        val stamp = cur.authorizedSession ?: return false
+        return stamp isSameSession session
+    }
+
+    /**
      * Atomic, once-per-generation claim for a resync-driven enable.
      *
      * COLD-START CONVERGENCE WITHOUT REVERSING A DURABLE OFF: the durable
@@ -875,7 +938,7 @@ internal class BbcActivationConsentHolder(
         fenced.set(
             Fenced(
                 next, generation, cur.appliedIntentSequence, cur.fenceGeneration, -1L,
-                cur.fenceSession,
+                cur.fenceSession, authorizedSession = null,
             ),
         )
         _state.value = next
@@ -967,14 +1030,42 @@ internal class BbcActivationConsentHolder(
                 resyncEnableBlockedSequence = -1L
             }
         }
-        if (next === cur.state) return
+        if (next === cur.state) {
+            // R7-02 round 2 (Major): Granted is a singleton, so a coherent
+            // stamped TRUE read that merely REAFFIRMS an existing Granted —
+            // e.g. one granted unstamped by markConsentWriteOutcome, leaving
+            // authorizedSession null — lands here. grantedFromThisRead already
+            // proves the read is coherent and unfenced, so rewrite the stamp
+            // from THIS read instead of returning with a permanently
+            // un-stampable Granted for the rest of the generation. An
+            // unstamped reaffirmation simply preserves any existing stamp.
+            if (grantedFromThisRead && read.session != null) {
+                fenced.set(cur.copy(authorizedSession = read.session))
+            }
+            return
+        }
         val becomesUnknown = next is BbcActivationConsentState.Unknown
         val fenceGeneration = if (becomesUnknown) read.serviceGeneration else -1L
         val fenceSession = if (becomesUnknown) read.session else null
+        // R7-02: reaching this point with Granted/Legacy means THIS read's
+        // TRUE / legacy branch produced the new state (every keep-current
+        // branch returned cur.state above). A stamped read stamps its
+        // session as the authorizing session; an unstamped one PRESERVES any
+        // existing same-generation stamp rather than clearing it to null
+        // (round-2 audit). Any other new state clears the stamp.
+        val authorizedSession = if (
+            next is BbcActivationConsentState.Granted ||
+            next is BbcActivationConsentState.Legacy
+        ) {
+            read.session ?: cur.authorizedSession
+        } else {
+            null
+        }
         fenced.set(
             Fenced(
                 next, cur.generation, cur.appliedIntentSequence,
                 fenceGeneration, cur.classificationConfirmedGeneration, fenceSession,
+                authorizedSession = authorizedSession,
             ),
         )
         _state.value = next
@@ -1023,6 +1114,7 @@ internal class BbcActivationConsentHolder(
             Fenced(
                 BbcActivationConsentState.Unknown, cur.generation, cur.appliedIntentSequence,
                 generation, cur.classificationConfirmedGeneration, session,
+                authorizedSession = null,
             ),
         )
         _state.value = BbcActivationConsentState.Unknown
@@ -1120,11 +1212,22 @@ internal class BbcActivationConsentHolder(
             if (evidenceState is BbcActivationConsentState.Unknown ||
                 fence != cur.fenceGeneration
             ) {
+                // R7-02: a preserved Granted/Legacy keeps its authorizing
+                // stamp; an Unknown evidence state clears it.
+                val evidenceAuthorizedSession = if (
+                    evidenceState is BbcActivationConsentState.Granted ||
+                    evidenceState is BbcActivationConsentState.Legacy
+                ) {
+                    cur.authorizedSession
+                } else {
+                    null
+                }
                 fenced.set(
                     Fenced(
                         evidenceState, cur.generation, cur.appliedIntentSequence,
                         fence, cur.classificationConfirmedGeneration,
                         fenceSessionFor(cur, touchedGeneration, session),
+                        authorizedSession = evidenceAuthorizedSession,
                     ),
                 )
                 if (evidenceState !== cur.state) _state.value = evidenceState
@@ -1153,10 +1256,21 @@ internal class BbcActivationConsentHolder(
             if (candidate.outranks(enableOwner)) enableOwner = candidate
             pendingEnable = null
         }
+        // R7-02: a granting outcome stamps its session (only when it belongs
+        // to the current generation, which `grants` already requires of the
+        // touched generation); every non-granting outcome clears the stamp.
+        val authorizedSession = if (grants && session != null &&
+            session.generation == cur.generation
+        ) {
+            session
+        } else {
+            null
+        }
         fenced.set(
             Fenced(
                 next, cur.generation, intentSequence, fenceGeneration,
                 cur.classificationConfirmedGeneration, fenceSession,
+                authorizedSession = authorizedSession,
             ),
         )
         _state.value = next
@@ -1222,6 +1336,7 @@ internal class BbcActivationConsentHolder(
             Fenced(
                 cur.state, cur.generation, intentSequence, cur.fenceGeneration,
                 cur.classificationConfirmedGeneration, cur.fenceSession,
+                authorizedSession = cur.authorizedSession,
             ),
         )
     }

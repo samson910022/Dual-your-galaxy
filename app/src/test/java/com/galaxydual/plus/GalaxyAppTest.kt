@@ -24,6 +24,7 @@ import kotlinx.coroutines.test.TestCoroutineScheduler
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
@@ -1538,7 +1539,11 @@ class GalaxyAppTest {
             runtimeKey to false,
             classKey to PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
         )
-        val prefs1 = MemPrefs(durable)
+        // R7-02: gen1 carries pending=false so draining it to a genuine
+        // Granted does not itself drive a resync enable onto prefs1; the
+        // ON-under-test must be the write that lands on the old instance.
+        // prefs2 keeps the authorized pending marker for the tail below.
+        val prefs1 = MemPrefs(durable + (pendingKey to false))
         val prefs2 = MemPrefs(durable)
         var currentPrefs: SharedPreferences = prefs1
         app.bbcClassificationPrefsProvider = { currentPrefs }
@@ -1549,6 +1554,13 @@ class GalaxyAppTest {
         try {
             app.onServiceBind(service1)
             assertEquals(1L, holder.currentGeneration())
+            // Drain gen1 to a genuine Granted BEFORE the ordinary ON is
+            // submitted, so the R7-02 execution gate passes pre-commit and
+            // this test still exercises the DURING-commit rebind.
+            dispatcher.drainQueued()
+            scheduler.advanceUntilIdle()
+            assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+            assertEquals(false, prefs1.data[runtimeKey])
 
             // The rebind lands INSIDE the ON commit, before MemPrefs applies
             // the edit: the reply belongs to the old session.
@@ -1591,6 +1603,481 @@ class GalaxyAppTest {
             app.bbcClassificationPrefsProvider = { null }
             clearPendingBbcClassification()
             resetRemotePoisonForTests()
+        }
+    }
+
+    // --- R7-02: ordinary user ON queued before a rebind -----------------------
+
+    /**
+     * Production harness for the R7-02 tests: the REAL GalaxyApp coordinator
+     * seams on a virtual dispatcher, with bind-time classification gated on a
+     * [GateDispatcher] the test drains explicitly. The coordinator scheduler
+     * is NEVER advanced between an ordinary ON submit and a rebind unless the
+     * test says so, which is exactly the queued-before-dequeue window.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private inner class ProdRig(
+        val classificationDispatcher: GateDispatcher,
+        val classificationScope: CoroutineScope,
+        val scheduler: TestCoroutineScheduler,
+        val coordinator: BbcToggleCoordinator,
+        val coordinatorScope: CoroutineScope,
+        private val restoreFields: () -> Unit,
+    ) {
+        fun close() {
+            coordinatorScope.cancel()
+            classificationScope.cancel()
+            restoreFields()
+            app.bbcClassificationPrefsProvider = { null }
+            clearPendingBbcClassification()
+            resetRemotePoisonForTests()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun installProdRig(): ProdRig {
+        val dispatcher = GateDispatcher()
+        val classificationScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val scopeField = GalaxyApp::class.java.declaredFields
+            .first { it.name.startsWith("bbcClassificationScope") }
+        scopeField.isAccessible = true
+        val previousScope = scopeField.get(app)
+        scopeField.set(app, lazy { classificationScope })
+
+        val scheduler = TestCoroutineScheduler()
+        val coordinatorDispatcher = StandardTestDispatcher(scheduler)
+        val coordinatorScope = CoroutineScope(SupervisorJob() + coordinatorDispatcher)
+        val coordinator = app.buildBbcToggleCoordinator(coordinatorScope, coordinatorDispatcher)
+        val coordinatorField = GalaxyApp::class.java.declaredFields
+            .first { it.name.startsWith("bbcToggleCoordinator") }
+        coordinatorField.isAccessible = true
+        val previousCoordinator = coordinatorField.get(app)
+        coordinatorField.set(app, lazy { coordinator })
+        clearPendingBbcClassification()
+        resetRemotePoisonForTests()
+        return ProdRig(dispatcher, classificationScope, scheduler, coordinator, coordinatorScope) {
+            scopeField.set(app, previousScope)
+            coordinatorField.set(app, previousCoordinator)
+        }
+    }
+
+    /**
+     * R7-02 test 1 core: gen1 is genuinely Granted/Legacy, an ordinary ON is
+     * submitted but NOT drained, gen2 is an explicit-deny prefs instance, and
+     * only then is the scheduler advanced. The queued ON must be gated to
+     * Unknown and must never write to (or clear the marker on) gen2.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun ordinaryOnQueuedBeforeRebindBlocked(
+        gen1Data: Map<String, Any>,
+        gen1State: BbcActivationConsentState,
+    ) {
+        val rig = installProdRig()
+        val optinKey = PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN
+        val classKey = PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION
+        val runtimeKey = PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED
+        val pendingKey = BBC_ENABLE_PENDING_PREF_KEY
+        val notConsented = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED
+        val prefs1 = MemPrefs(gen1Data)
+        // Explicit FALSE (key present, boolean false) — never the Boolean
+        // helper's ABSENT mapping — with a still-owed enable marker.
+        val prefs2 = MemPrefs(
+            linkedMapOf<String, Any>(
+                optinKey to false,
+                pendingKey to true,
+                runtimeKey to false,
+                classKey to notConsented,
+            ),
+        )
+        var currentPrefs: SharedPreferences? = prefs1
+        app.bbcClassificationPrefsProvider = { currentPrefs }
+        val holder = app.bbcActivationConsentHolder
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+        try {
+            app.onServiceBind(createFakeXposedService()) // gen1
+            rig.classificationDispatcher.drainQueued()
+            rig.scheduler.advanceUntilIdle()
+            assertEquals("gen1 must genuinely authorize an ordinary ON", gen1State, holder.currentState())
+
+            val onSequence = rig.coordinator.submit(true) { outcomes.add(it) }
+            assertTrue("the ordinary ON must be admitted", onSequence > 0L)
+            // Scheduler deliberately NOT advanced: the ON is parked in the lane.
+
+            currentPrefs = prefs2
+            app.onServiceBind(createFakeXposedService()) // gen2 rebind
+            assertEquals(2L, holder.currentGeneration())
+            rig.classificationDispatcher.drainQueued()
+            val commitsAfterGen2Classification = prefs2.commitCount
+
+            rig.scheduler.advanceUntilIdle()
+
+            assertEquals("gen2 runtime must stay OFF", false, prefs2.data[runtimeKey])
+            assertEquals("gen2 enable-pending marker must survive", true, prefs2.data[pendingKey])
+            assertEquals(
+                "the gated ON must not commit to gen2",
+                commitsAfterGen2Classification, prefs2.commitCount,
+            )
+            assertEquals(
+                "the parked ON outcome is delivered exactly once as Unknown",
+                listOf<BbcWriteOutcome>(BbcWriteOutcome.Unknown), outcomes,
+            )
+            assertEquals(BbcActivationConsentState.NotGranted, holder.currentState())
+            assertNotEquals(
+                "the blocked ON must never fold Confirmed(true)",
+                BbcEffectStatus.Confirmed(true), app.bbcToggleRuntimeState.effectStatus.value,
+            )
+            assertFalse(app.bbcToggleRuntimeState.appliedConfirmedValue() == true)
+            // R7-02 round 2: the gated Unknown mark is stamped with the
+            // CURRENT gen2 session, not the dead gen1 authorizer.
+            assertEquals(2L, app.bbcToggleRuntimeState.appliedSession()?.generation)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun ordinaryOnQueuedBeforeRebind_doesNotWriteOnToUnverifiedNewSession() {
+        ordinaryOnQueuedBeforeRebindBlocked(
+            gen1Data = linkedMapOf<String, Any>(
+                PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN to true,
+                PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED to false,
+                BBC_ENABLE_PENDING_PREF_KEY to false,
+                PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION to
+                    PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+            ),
+            gen1State = BbcActivationConsentState.Granted,
+        )
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun ordinaryOnQueuedBeforeRebindLegacy_doesNotWriteOnToUnverifiedNewSession() {
+        ordinaryOnQueuedBeforeRebindBlocked(
+            gen1Data = linkedMapOf<String, Any>(
+                PolicySource.POLICY_KEY_BBC_LEGACY_MIGRATED to true,
+                PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED to false,
+                BBC_ENABLE_PENDING_PREF_KEY to false,
+                PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION to
+                    PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING,
+            ),
+            gen1State = BbcActivationConsentState.Legacy(false),
+        )
+    }
+
+    /**
+     * R7-02 test 2: the gen2 session IS verified-authorized with a still-owed
+     * enable. The original ordinary ON is Unknown, and gen2's own resync —
+     * not the parked ON — drives exactly one enable commit with gen2's session.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun ordinaryOnExpiredByRebind_gen2VerifiedGrantResyncRetriesExactlyOnce() {
+        val rig = installProdRig()
+        val optinKey = PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN
+        val classKey = PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION
+        val runtimeKey = PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED
+        val pendingKey = BBC_ENABLE_PENDING_PREF_KEY
+        val notConsented = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED
+        val prefs1 = MemPrefs(
+            linkedMapOf<String, Any>(
+                optinKey to true,
+                pendingKey to false,
+                runtimeKey to false,
+                classKey to notConsented,
+            ),
+        )
+        val prefs2 = MemPrefs(
+            linkedMapOf<String, Any>(
+                optinKey to true,
+                pendingKey to true,
+                runtimeKey to false,
+                classKey to notConsented,
+            ),
+        )
+        var currentPrefs: SharedPreferences? = prefs1
+        app.bbcClassificationPrefsProvider = { currentPrefs }
+        val holder = app.bbcActivationConsentHolder
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+        try {
+            app.onServiceBind(createFakeXposedService())
+            rig.classificationDispatcher.drainQueued()
+            rig.scheduler.advanceUntilIdle()
+            assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+
+            val onSequence = rig.coordinator.submit(true) { outcomes.add(it) }
+            assertTrue(onSequence > 0L)
+
+            currentPrefs = prefs2
+            app.onServiceBind(createFakeXposedService())
+            rig.classificationDispatcher.drainQueued()
+            val commitsAfterGen2Classification = prefs2.commitCount
+
+            rig.scheduler.advanceUntilIdle()
+
+            assertEquals(
+                "the expired ordinary ON is Unknown, exactly once",
+                listOf<BbcWriteOutcome>(BbcWriteOutcome.Unknown), outcomes,
+            )
+            assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+            assertEquals("resync enables gen2 exactly once", true, prefs2.data[runtimeKey])
+            assertEquals("the resync enable clears the marker", false, prefs2.data[pendingKey])
+            assertEquals(
+                "exactly ONE extra gen2 commit (the resync enable)",
+                commitsAfterGen2Classification + 1, prefs2.commitCount,
+            )
+
+            rig.coordinator.submitConsentRead()
+            rig.scheduler.advanceUntilIdle()
+            assertEquals(
+                "a repeated consent read adds no further commit",
+                commitsAfterGen2Classification + 1, prefs2.commitCount,
+            )
+            assertEquals(true, prefs2.data[runtimeKey])
+        } finally {
+            rig.close()
+        }
+    }
+
+    /**
+     * R7-02 test 3: a newer production OFF (supersede + noteLatestUserIntent +
+     * submit(false)) after the rebind wins; the parked ON never resurrects.
+     * The ON outcome is deliberately not asserted (the CONFLATED lane may
+     * replace it without a callback).
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun ordinaryOnQueued_rebind_newerOffWins() {
+        val rig = installProdRig()
+        val optinKey = PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN
+        val classKey = PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION
+        val runtimeKey = PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED
+        val pendingKey = BBC_ENABLE_PENDING_PREF_KEY
+        val notConsented = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED
+        val prefs1 = MemPrefs(
+            linkedMapOf<String, Any>(
+                optinKey to true,
+                pendingKey to false,
+                runtimeKey to false,
+                classKey to notConsented,
+            ),
+        )
+        val prefs2 = MemPrefs(
+            linkedMapOf<String, Any>(
+                optinKey to true,
+                pendingKey to true,
+                runtimeKey to false,
+                classKey to notConsented,
+            ),
+        )
+        var currentPrefs: SharedPreferences? = prefs1
+        app.bbcClassificationPrefsProvider = { currentPrefs }
+        val holder = app.bbcActivationConsentHolder
+        val offOutcomes = mutableListOf<BbcWriteOutcome>()
+        try {
+            app.onServiceBind(createFakeXposedService())
+            rig.classificationDispatcher.drainQueued()
+            rig.scheduler.advanceUntilIdle()
+            assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+
+            rig.coordinator.submit(true) {}
+
+            currentPrefs = prefs2
+            app.onServiceBind(createFakeXposedService())
+            rig.classificationDispatcher.drainQueued()
+            val commitsAfterGen2Classification = prefs2.commitCount
+
+            // Production OFF order (MainActivity): supersede, note intent, submit.
+            holder.supersedeActiveIntent()
+            app.bbcToggleRuntimeState.noteLatestUserIntent(false)
+            rig.coordinator.submit(false) { offOutcomes.add(it) }
+
+            rig.scheduler.advanceUntilIdle()
+
+            assertEquals("the OFF outcome is delivered", listOf<BbcWriteOutcome>(
+                BbcWriteOutcome.Confirmed(false),
+            ), offOutcomes)
+            assertEquals(false, prefs2.data[runtimeKey])
+            assertEquals("the OFF clears the marker", false, prefs2.data[pendingKey])
+            assertEquals(
+                "exactly one gen2 commit (the OFF)",
+                commitsAfterGen2Classification + 1, prefs2.commitCount,
+            )
+            assertNotEquals(
+                BbcEffectStatus.Confirmed(true), app.bbcToggleRuntimeState.effectStatus.value,
+            )
+
+            rig.coordinator.submitConsentRead()
+            rig.scheduler.advanceUntilIdle()
+            assertEquals(
+                "no resurrection on a further consent read",
+                commitsAfterGen2Classification + 1, prefs2.commitCount,
+            )
+            assertEquals(false, prefs2.data[runtimeKey])
+            assertEquals(false, prefs2.data[pendingKey])
+        } finally {
+            rig.close()
+        }
+    }
+
+    /**
+     * R7-02 test 4: the gen2 bind's prefs are unresolved (provider null) while
+     * the ordinary ON is parked. Flipping the provider to an explicit-deny
+     * gen2 before the scheduler advances must not let the ON commit anywhere.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun ordinaryOnQueued_rebindBeforePrefsResolution() {
+        val rig = installProdRig()
+        val optinKey = PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN
+        val classKey = PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION
+        val runtimeKey = PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED
+        val pendingKey = BBC_ENABLE_PENDING_PREF_KEY
+        val notConsented = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED
+        val prefs1 = MemPrefs(
+            linkedMapOf<String, Any>(
+                optinKey to true,
+                pendingKey to false,
+                runtimeKey to false,
+                classKey to notConsented,
+            ),
+        )
+        val prefs2 = MemPrefs(
+            linkedMapOf<String, Any>(
+                optinKey to false,
+                pendingKey to true,
+                runtimeKey to false,
+                classKey to notConsented,
+            ),
+        )
+        var currentPrefs: SharedPreferences? = prefs1
+        app.bbcClassificationPrefsProvider = { currentPrefs }
+        val holder = app.bbcActivationConsentHolder
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+        try {
+            app.onServiceBind(createFakeXposedService())
+            rig.classificationDispatcher.drainQueued()
+            rig.scheduler.advanceUntilIdle()
+            assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+
+            val onSequence = rig.coordinator.submit(true) { outcomes.add(it) }
+            assertTrue(onSequence > 0L)
+
+            // Gen2 bind while its prefs cannot be resolved at all.
+            currentPrefs = null
+            app.onServiceBind(createFakeXposedService())
+            rig.classificationDispatcher.drainQueued() // no-commit fail-closed
+
+            // Flip to the explicit-deny gen2 prefs BEFORE advancing the
+            // coordinator scheduler: the parked ON still must not write.
+            currentPrefs = prefs2
+            assertEquals("prefs2 untouched before the drain", 0, prefs2.commitCount)
+
+            rig.scheduler.advanceUntilIdle()
+
+            assertEquals(
+                "the parked ON is Unknown, exactly once",
+                listOf<BbcWriteOutcome>(BbcWriteOutcome.Unknown), outcomes,
+            )
+            assertEquals("prefs2 commitCount unchanged", 0, prefs2.commitCount)
+            assertEquals(false, prefs2.data[runtimeKey])
+            assertEquals(true, prefs2.data[pendingKey])
+            assertEquals(false, prefs2.data[optinKey])
+            assertFalse(
+                "gen2 never became authorized by the parked ON",
+                holder.currentState() is BbcActivationConsentState.Granted ||
+                    holder.currentState() is BbcActivationConsentState.Legacy,
+            )
+
+            // A fresh authoritative read of the flipped prefs still denies,
+            // and still commits nothing.
+            rig.coordinator.submitConsentRead()
+            rig.scheduler.advanceUntilIdle()
+            assertEquals(BbcActivationConsentState.NotGranted, holder.currentState())
+            assertEquals(0, prefs2.commitCount)
+            assertEquals(true, prefs2.data[pendingKey])
+        } finally {
+            rig.close()
+        }
+    }
+
+    /**
+     * R7-02 test 5 sibling: same during-commit rebind as
+     * [userOnRebindDuringCommit_doesNotWriteOnToUnauthorizedNewSession], but
+     * gen2 is an explicit deny. The marker must survive forever: no resync
+     * enable may ever fire for a NotGranted session.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun userOnRebindDuringCommit_explicitDenyNewSession_markerSurvivesForever() {
+        val rig = installProdRig()
+        val optinKey = PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN
+        val classKey = PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION
+        val runtimeKey = PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED
+        val pendingKey = BBC_ENABLE_PENDING_PREF_KEY
+        val prefs1 = MemPrefs(
+            linkedMapOf<String, Any>(
+                optinKey to true,
+                pendingKey to false,
+                runtimeKey to false,
+                classKey to PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+            ),
+        )
+        val prefs2 = MemPrefs(
+            linkedMapOf<String, Any>(
+                optinKey to false,
+                pendingKey to true,
+                runtimeKey to false,
+                classKey to PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+            ),
+        )
+        var currentPrefs: SharedPreferences = prefs1
+        app.bbcClassificationPrefsProvider = { currentPrefs }
+        val holder = app.bbcActivationConsentHolder
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+        try {
+            app.onServiceBind(createFakeXposedService()) // gen1
+            rig.classificationDispatcher.drainQueued()
+            rig.scheduler.advanceUntilIdle()
+            assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+            assertEquals(false, prefs1.data[runtimeKey])
+
+            prefs1.beforeCommit = {
+                currentPrefs = prefs2
+                app.onServiceBind(createFakeXposedService()) // gen2 mid-commit
+            }
+            val onSequence = rig.coordinator.submit(true) { outcomes.add(it) }
+            assertTrue(onSequence > 0L)
+            rig.scheduler.advanceUntilIdle()
+
+            assertEquals(2L, holder.currentGeneration())
+            assertEquals("the ON did land on the old instance", true, prefs1.data[runtimeKey])
+            assertEquals("gen2 runtime stays OFF", false, prefs2.data[runtimeKey])
+            assertEquals("gen2 marker survives the stale ON reply", true, prefs2.data[pendingKey])
+            assertEquals(listOf<BbcWriteOutcome>(BbcWriteOutcome.Unknown), outcomes)
+
+            // Gen2 classification + resync: explicit deny resolves NotGranted
+            // and must never drive a resync enable.
+            rig.classificationDispatcher.drainQueued()
+            val commitsAfterGen2Classification = prefs2.commitCount
+            rig.scheduler.advanceUntilIdle()
+            assertEquals(BbcActivationConsentState.NotGranted, holder.currentState())
+            assertEquals(false, prefs2.data[runtimeKey])
+            assertEquals(true, prefs2.data[pendingKey])
+            assertEquals(commitsAfterGen2Classification, prefs2.commitCount)
+            assertNotEquals(
+                BbcEffectStatus.Confirmed(true), app.bbcToggleRuntimeState.effectStatus.value,
+            )
+
+            rig.coordinator.submitConsentRead()
+            rig.scheduler.advanceUntilIdle()
+            assertEquals("the marker survives forever", true, prefs2.data[pendingKey])
+            assertEquals(false, prefs2.data[runtimeKey])
+            assertEquals(commitsAfterGen2Classification, prefs2.commitCount)
+            assertEquals(BbcActivationConsentState.NotGranted, holder.currentState())
+        } finally {
+            prefs1.beforeCommit = null
+            rig.close()
         }
     }
 

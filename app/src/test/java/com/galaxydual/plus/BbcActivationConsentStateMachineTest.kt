@@ -33,6 +33,7 @@ import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -114,6 +115,183 @@ class BbcActivationConsentStateMachineTest {
 
     private fun TestScope.harness(holder: BbcActivationConsentHolder, coordinator: BbcToggleCoordinator) =
         BbcConsentTestHarness(holder, coordinator, StandardTestDispatcher(testScheduler))
+
+    /**
+     * R7-02: the holder stamp authorizing an ordinary ON. Granted/Legacy from
+     * a stamped read (or a granting session-stamped consent write) captures
+     * that session; a same-session Unknown fence, a generation change, or
+     * leaving Granted/Legacy invalidates it; NotGranted/Initializing capture
+     * null and unstamped authorization fails closed.
+     */
+    @Test
+    fun captureOnAuthorization_stampsGrantedAndLegacy_fenceAndGenerationInvalidate() {
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val other = BbcConsentSessionIdentity(1L, Any(), Any())
+
+        // Initializing / NotGranted: nothing to capture.
+        val idle = BbcActivationConsentHolder()
+        idle.onServiceGenerationChanged(1L)
+        assertNull(idle.captureOnAuthorization())
+        assertFalse(idle.isOnAuthorizationStillValid(s1))
+        assertFalse(idle.isOnAuthorizationStillValid(null))
+        idle.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L,
+                optIn = BbcOptInValue.FALSE,
+                classification = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+                migrated = null,
+                legacyRuntimeEnabled = false,
+                session = s1,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.NotGranted, idle.currentState())
+        assertNull(idle.captureOnAuthorization())
+        assertFalse(idle.isOnAuthorizationStillValid(s1))
+
+        // Granted from a stamped read captures exactly that session.
+        val granted = BbcActivationConsentHolder()
+        granted.onServiceGenerationChanged(1L)
+        granted.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L,
+                optIn = BbcOptInValue.TRUE,
+                classification = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+                migrated = null,
+                legacyRuntimeEnabled = false,
+                session = s1,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Granted, granted.currentState())
+        assertSame(s1, granted.captureOnAuthorization())
+        assertTrue(granted.isOnAuthorizationStillValid(s1))
+        assertFalse("a different session is not the authorizer", granted.isOnAuthorizationStillValid(other))
+        assertFalse(granted.isOnAuthorizationStillValid(null))
+
+        // A same-session Unknown fence invalidates the token even though the
+        // session identity itself is unchanged (session equality is not valid).
+        val fenceSeq = granted.nextIntentSequence()
+        assertTrue(
+            granted.markConsentWriteOutcome(
+                BbcWriteOutcome.Unknown, fenceSeq, 1L, session = s1,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Unknown, granted.currentState())
+        assertNull(granted.captureOnAuthorization())
+        assertFalse(
+            "same-session fence must invalidate a captured token",
+            granted.isOnAuthorizationStillValid(s1),
+        )
+
+        // Leaving Granted clears the stamp.
+        val leaving = BbcActivationConsentHolder()
+        leaving.onServiceGenerationChanged(1L)
+        leaving.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.TRUE,
+                classification = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+                migrated = null, legacyRuntimeEnabled = false, session = s1,
+            ),
+        )
+        assertSame(s1, leaving.captureOnAuthorization())
+        leaving.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.FALSE,
+                classification = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+                migrated = null, legacyRuntimeEnabled = false, session = s1,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.NotGranted, leaving.currentState())
+        assertNull(leaving.captureOnAuthorization())
+        assertFalse(leaving.isOnAuthorizationStillValid(s1))
+
+        // A generation change clears the stamp (and drops to Initializing).
+        val rebound = BbcActivationConsentHolder()
+        rebound.onServiceGenerationChanged(1L)
+        rebound.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.TRUE,
+                classification = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+                migrated = null, legacyRuntimeEnabled = false, session = s1,
+            ),
+        )
+        assertSame(s1, rebound.captureOnAuthorization())
+        rebound.onServiceGenerationChanged(2L)
+        assertEquals(BbcActivationConsentState.Initializing, rebound.currentState())
+        assertNull(rebound.captureOnAuthorization())
+        assertFalse(rebound.isOnAuthorizationStillValid(s1))
+
+        // Legacy from a stamped, classification-confirmed read captures it.
+        val legacy = BbcActivationConsentHolder()
+        legacy.onServiceGenerationChanged(1L)
+        legacy.markInstallClassificationConfirmed(1L)
+        legacy.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.ABSENT,
+                classification = PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING,
+                migrated = true, legacyRuntimeEnabled = false, session = s1,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Legacy(false), legacy.currentState())
+        assertSame(s1, legacy.captureOnAuthorization())
+        assertTrue(legacy.isOnAuthorizationStillValid(s1))
+        assertFalse(legacy.isOnAuthorizationStillValid(other))
+
+        // R7-02 round 2 audit: an unstamped legacy resolve that remains in
+        // the same authorized state must PRESERVE the existing stamp, not
+        // rewrite it to null.
+        legacy.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.ABSENT,
+                classification = PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING,
+                migrated = true, legacyRuntimeEnabled = false, session = null,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Legacy(false), legacy.currentState())
+        assertSame(s1, legacy.captureOnAuthorization())
+        assertTrue(legacy.isOnAuthorizationStillValid(s1))
+
+        // Granted from a session-stamped consent write captures that session.
+        val written = BbcActivationConsentHolder()
+        written.onServiceGenerationChanged(1L)
+        val writeSeq = written.nextIntentSequence()
+        assertTrue(
+            written.markConsentWriteOutcome(
+                BbcWriteOutcome.Confirmed(true), writeSeq, 1L, session = s1,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Granted, written.currentState())
+        assertSame(s1, written.captureOnAuthorization())
+        assertTrue(written.isOnAuthorizationStillValid(s1))
+
+        // An unstamped grant fails closed: no token can be captured.
+        val unstamped = BbcActivationConsentHolder()
+        unstamped.onServiceGenerationChanged(1L)
+        val unstampedSeq = unstamped.nextIntentSequence()
+        assertTrue(
+            unstamped.markConsentWriteOutcome(
+                BbcWriteOutcome.Confirmed(true), unstampedSeq, 1L, session = null,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Granted, unstamped.currentState())
+        assertNull(unstamped.captureOnAuthorization())
+        assertFalse(unstamped.isOnAuthorizationStillValid(s1))
+
+        // R7-02 round 2 (Major): a later STAMPED coherent TRUE resolve in the
+        // SAME generation must stamp the previously unstamped-origin Granted.
+        // Granted is a singleton, so next===cur.state would otherwise return
+        // early and leave authorizedSession null for the whole generation,
+        // blocking every ordinary ON as Unknown.
+        unstamped.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.TRUE,
+                classification = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+                migrated = null, legacyRuntimeEnabled = false, session = s1,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Granted, unstamped.currentState())
+        assertSame(s1, unstamped.captureOnAuthorization())
+        assertTrue(unstamped.isOnAuthorizationStillValid(s1))
+    }
 
     @Test
     fun freshInit_isNotGrantedUnchecked_andFirstOnGoesStraightToDialog() = runTest {

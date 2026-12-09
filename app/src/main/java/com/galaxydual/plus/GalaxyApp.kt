@@ -175,6 +175,11 @@ class GalaxyApp : Application(), XposedServiceHelper.OnServiceListener {
         // is still null, or a dead read in that window would never be retried.
         currentSessionGeneration = { bbcIoSession.get()?.generation },
         consentHolder = bbcActivationConsentHolder,
+        // R7-02: ordinary user ONs capture the holder's authorizing session
+        // stamp inside the coordinator's writer lock at submit time, so a
+        // rebind before dequeue gates the queued ON instead of writing it
+        // to the new, unverified session.
+        ordinaryOnAuthorizer = { bbcActivationConsentHolder.captureOnAuthorization() },
     )
 
     /** Current session identity, or null before prefs are resolved / after death. */
@@ -217,6 +222,15 @@ class GalaxyApp : Application(), XposedServiceHelper.OnServiceListener {
      * resync claim only authorizes an explicit `Granted` state. Telemetry/Ux
      * recovery is the user tapping ON again on the new session. Never writing
      * ON without verified authority is the higher-priority invariant.
+     *
+     * R7-02 extension: the same applies when an ordinary `Legacy` (or
+     * `Granted`) ON is still QUEUED — before dequeue — when a rebind lands.
+     * The coordinator's execution gate rejects it as Unknown (its captured
+     * authorizing session is no longer current/valid) and writes nothing to
+     * the new session. A `Granted` install's still-owed enable is recovered
+     * by the new session's resync (durable opt-in + marker re-verified);
+     * a `Legacy` install has no marker resync, so its recovery remains the
+     * user tapping ON again on the new session.
      */
     private fun performBbcRuntimeCommit(
         enabled: Boolean,
@@ -227,6 +241,20 @@ class GalaxyApp : Application(), XposedServiceHelper.OnServiceListener {
         val prefs = session.resolvePrefs()
             ?: return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, session.identity())
         val identity = session.identity()
+        // R7-02 defense in depth: an ENABLE with NO authorizing session is
+        // rejected here, stamped with the current identity, before any commit.
+        // Verified production callers after the R7-02 wiring: ordinary user
+        // ONs arrive via commitWithSession with the holder stamp captured at
+        // submit time (a null stamp is already gated to Unknown in the
+        // coordinator and never reaches this seam); auto-enable and resync
+        // work always carries its authorizing session; and the legacy
+        // `commit` lambda above forwards null only because this build
+        // overrides `commitWithSession`, so its fallback is never invoked
+        // here. A user OFF (enabled=false, authorizer=null) is unaffected
+        // and remains always-writable, including the one-shot retry below.
+        if (enabled && authorizer == null) {
+            return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, identity)
+        }
         if (authorizer != null && !(authorizer isSameSession identity)) {
             return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, identity)
         }

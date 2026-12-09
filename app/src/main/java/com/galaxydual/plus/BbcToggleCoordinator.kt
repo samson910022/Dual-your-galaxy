@@ -217,11 +217,13 @@ internal class BbcToggleCoordinator(
     private val effectRead: suspend () -> BbcEffectReadResult =
         { BbcEffectReadResult(BbcRuntimePrefValue.UNAVAILABLE) },
     /**
-     * R5-03: session-aware runtime commit. [session] is non-null ONLY for
-     * auto-enable work that carries the authorizing session; a rebind between
-     * authorization and the commit must never write ON to a new, unverified
-     * prefs instance. A user OFF passes null and is always written against the
-     * CURRENT session. Defaults to the legacy [commit] seam.
+     * R5-03: session-aware runtime commit. [session] is non-null for work
+     * that carries an authorizing session (auto-enable/resync, and — since
+     * R7-02 — ordinary user ONs whose holder stamp was captured at submit
+     * time); a rebind between authorization and the commit must never write
+     * ON to a new, unverified prefs instance. A user OFF passes null and is
+     * always written against the CURRENT session. Defaults to the legacy
+     * [commit] seam.
      *
      * R6-02/S2-2: the result also reports the session actually touched, so a
      * rebind between the seam's return and the state fold can downgrade a
@@ -245,6 +247,20 @@ internal class BbcToggleCoordinator(
      * separate generation keep the previous behavior.
      */
     private val currentSessionGeneration: () -> Long? = { currentSession()?.generation },
+    /**
+     * R7-02: opt-in ordinary-ON authorizer seam. When non-null (production),
+     * the 2-arg [submit] samples it INSIDE `writerLock`, after minting, for
+     * ON intents only, and [executeToggle] revalidates the captured token
+     * (session still current AND holder authorization still valid) before
+     * any ON commit. When null (framework-free tests), the gate is disabled
+     * entirely and ordinary ONs keep their legacy behavior. Production
+     * supplies `{ holder.captureOnAuthorization() }`; the token is
+     * deliberately NOT captured in the Activity (whose
+     * `noteLatestUserIntent` mints unadmitted sequences that a rebind can
+     * interleave) and NOT sampled from the bare current session (which
+     * could pair a gen1 authorization with a gen2 session).
+     */
+    private val ordinaryOnAuthorizer: (() -> BbcConsentSessionIdentity?)? = null,
 ) {
     init {
         // R6-01/S1-5: the holder and the runtime state are two views of ONE
@@ -281,9 +297,16 @@ internal class BbcToggleCoordinator(
             val onResult: (BbcWriteOutcome) -> Unit,
             val onReplaced: () -> Unit,
             /**
-             * R5-03: the session that AUTHORIZED an automatic enable. Null for
-             * direct user toggles (which always use the current session). At
-             * execution this must still be current or no ON may be written.
+             * R5-03/R7-02: the session that AUTHORIZED this ON. For automatic
+             * enables it is the session whose verified grant drives the
+             * resync/consumer enable; for an ordinary user ON submitted via
+             * the atomic 2-arg [submit] it is the consent holder's stamp
+             * captured inside `writerLock` at submit time. At execution it
+             * must still be current (and, when the R7-02 seam is wired,
+             * still a valid holder authorization) or no ON may be written.
+             * Null means OFF (always written against the current session),
+             * a seam-unwired legacy caller, or an explicit-sequence test
+             * submission — the latter two fail closed when the seam is wired.
              */
             val authorizingSession: BbcConsentSessionIdentity? = null,
         ) : Work
@@ -557,7 +580,35 @@ internal class BbcToggleCoordinator(
             // mid-call by UI disposal: the app scope outlives every UI.
             withContext(io) {
                 val authorizer = work.authorizingSession
-                if (authorizer != null && !(authorizer isSameSession currentSession())) {
+                // R7-02: when the ordinary-ON seam is wired, EVERY ON must
+                // carry a still-valid authorizing session: present, still the
+                // CURRENT session, and still the holder's Granted/Legacy stamp
+                // (session equality alone does not prove the holder did not
+                // fence this same session to Unknown). A blocked ON reports
+                // Unknown WITHOUT calling the commit seam, so it can neither
+                // flip the new session's runtime pref nor clear its
+                // enable-pending marker; the new generation's resync (or, for
+                // Legacy, the user's next tap) converges honestly. OFF is
+                // never gated and stays always-writable to the current
+                // session. The admission fence above stays first, so a
+                // superseded ON is Skipped and only an expired-but-admitted
+                // ON reaches this Unknown gate.
+                val ordinaryOnBlocked = work.value && ordinaryOnAuthorizer != null &&
+                    (authorizer == null ||
+                        !(authorizer isSameSession currentSession()) ||
+                        !consentHolder.isOnAuthorizationStillValid(authorizer))
+                if (ordinaryOnBlocked) {
+                    // R7-02 round 2: stamp with the CURRENT session so the
+                    // gated Unknown is attributed to the instance it protects
+                    // and cannot roll a gen2 provisional presentation / mark
+                    // back to the dead gen1 authorizer in the rare ordering
+                    // where a gen2 seed landed while this ON was queued.
+                    // Fall back to the authorizer only when there is no
+                    // current session at all.
+                    BbcRuntimeWriteResult(
+                        BbcWriteOutcome.Unknown, currentSession() ?: authorizer,
+                    )
+                } else if (authorizer != null && !(authorizer isSameSession currentSession())) {
                     // R5-03: the instance that authorized this enable is gone.
                     // NEVER write ON to a new/unverified prefs instance: the new
                     // generation's own resync re-verifies durable opt-in+marker
@@ -673,6 +724,11 @@ internal class BbcToggleCoordinator(
      * because an inline consumer can deliver the result before we return.
      * Never blocks on the consumer.
      *
+     * R7-02: for an ON intent, the holder's authorizing session is captured
+     * inside the same critical section (see [ordinaryOnAuthorizer]) and
+     * revalidated at execution time; a rebind in between gates the queued
+     * ON to Unknown instead of writing it to the new session.
+     *
      * S1-4: a dead consumer / failed send is NOT accepted. The call returns
      * [REJECTED_SEQUENCE] and reports [BbcWriteOutcome.Skipped] to [onResult]
      * (no durable key was touched), instead of handing out a sequence that will
@@ -700,7 +756,15 @@ internal class BbcToggleCoordinator(
             } else {
                 val minted = state.nextSequence()
                 afterBbcSequenceAllocatedForTests?.invoke(minted)
-                val sent = writes.trySend(Work.Toggle(minted, value, onResult, {}))
+                // R7-02: capture the ordinary-ON authorizing session HERE,
+                // inside writerLock after minting, so allocation, capture
+                // and enqueue are one critical section. A rebind landing
+                // after this submit therefore invalidates the captured
+                // token (generation change clears the holder stamp) instead
+                // of silently re-pairing the old authorization with the new
+                // session. OFF never captures and stays always-writable.
+                val authorizer = if (value) ordinaryOnAuthorizer?.invoke() else null
+                val sent = writes.trySend(Work.Toggle(minted, value, onResult, {}, authorizer))
                 if (!sent.isSuccess) {
                     // F-04: a failed send admits nothing, so no intent may be
                     // recorded: a phantom "latest intent" would outlive a write
@@ -1063,6 +1127,7 @@ internal class BbcToggleCoordinator(
      * View can project it while the commit is still in flight (or after an
      * Unknown outcome) instead of replaying a stale Confirmed effect.
      */
+    @androidx.annotation.VisibleForTesting
     fun submit(
         sequence: Long,
         value: Boolean,
