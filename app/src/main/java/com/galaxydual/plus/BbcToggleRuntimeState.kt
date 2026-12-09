@@ -107,6 +107,41 @@ internal class BbcToggleRuntimeState(
     val effectStatus: StateFlow<BbcEffectStatus> = _effectStatus.asStateFlow()
 
     /**
+     * R7-01 presentation watermark: the newest session evidence that has
+     * governed [_effectStatus]. [MarkedState] above stays the write-history /
+     * resync-veto record and is never rewritten by a seed; this watermark
+     * only fences PRESENTATION folds so a late older-session read (or, once
+     * stamped evidence exists, any stamp-less read) cannot overwrite a newer
+     * session's presentation. Guarded by the same `@Synchronized` sections as
+     * [applyOutcome]/[seedEffectFromPersistedRead]; advanced monotonically
+     * by an accepted stamped seed, a stamped mark, or a generation bump
+     * ([session] is null after a bump until that generation's own stamped
+     * read/mark lands). [stampedEver] records whether any stamped evidence
+     * was ever seen, which is what makes stamp-less reads legacy-only.
+     */
+    private data class PresentationWatermark(
+        val generation: Long,
+        val session: BbcConsentSessionIdentity?,
+        val stampedEver: Boolean,
+    )
+
+    private var presentationWatermark = PresentationWatermark(-1L, null, false)
+
+    /** Monotonic watermark advance; the caller must hold the synchronized section. */
+    private fun advancePresentationWatermark(session: BbcConsentSessionIdentity) {
+        val current = presentationWatermark
+        when {
+            session.generation > current.generation ->
+                presentationWatermark =
+                    PresentationWatermark(session.generation, session, true)
+            session.generation == current.generation && current.session == null ->
+                presentationWatermark =
+                    PresentationWatermark(current.generation, session, true)
+            else -> Unit // never regress; an equal-generation identity is kept
+        }
+    }
+
+    /**
      * `null` means UNKNOWN. The getter reads the value from the latest state
      * successfully committed by [mark]. An IO-lane persisted read does NOT
      * touch this value: it is strictly a write-outcome record, so a read can
@@ -169,12 +204,12 @@ internal class BbcToggleRuntimeState(
      * fence: a read is not a write outcome. It emits
      * [BbcEffectStatus.ProvisionalRead] (unverified presentation) instead of
      * [BbcEffectStatus.Confirmed], so the checkbox shows the persisted value
-     * without claiming the daemon acknowledged a write. A Confirmed mark is
-     * kept for the SAME session (or when either side is legacy/unstamped); only
-     * a genuinely newer session's read may replace a Confirmed ON (see the
-     * session-aware overload). A Confirmed mark is never erased, but a newer
-     * session's TRUE read may correct a Confirmed OFF's PRESENTATION (N1): the
-     * mark stays OFF for the resync veto via [appliedConfirmedValue].
+     * without claiming the daemon acknowledged a write. A Confirmed mark's
+     * PRESENTATION is kept for the SAME session (or when either side is
+     * legacy/unstamped); only a genuinely newer session's stamped read may
+     * replace it (see the session-aware overload), for a Confirmed OFF and
+     * ON alike (R7-01). The mark itself is never erased or advanced by a
+     * seed: it stays the resync-veto history via [appliedConfirmedValue].
      *
      * `null` (absent / unreadable key) supplies no value — the row stays neutral
      * rather than fabricating the legacy default-true seed.
@@ -195,27 +230,41 @@ internal class BbcToggleRuntimeState(
      * Still NEVER calls [mark], NEVER advances the sequence fence and NEVER
      * emits [BbcEffectStatus.Confirmed].
      *
-     * R6-02/S2-1: a Confirmed mark wins only while the read cannot disprove it:
-     *  * same session (or either side unstamped/legacy): Confirmed wins, exactly
-     *    as before;
-     *  * a genuinely NEWER session's read: a definite TRUE agrees with the old
-     *    ON and keeps it, while FALSE/ABSENT/UNAVAILABLE REPLACES a Confirmed
-     *    TRUE with a provisional status. An old session's Confirmed(true) must
-     *    not permanently mask the new instance's coherent evidence.
-     *  * a Confirmed FALSE keeps its MARK (the durable OFF evidence that
-     *    R5-04's `appliedSequence() >= reason` veto reads via
-     *    [appliedConfirmedValue]), but it no longer freezes the presentation:
-     *    a genuinely newer session's TRUE read may show a provisional ON (N1).
-     *    FALSE/ABSENT/UNAVAILABLE do not replace it.
-     *  * an OLDER session's late read never overwrites a newer session's mark.
-     *  * an EQUAL generation with a different prefs identity is not newer
-     *    evidence: production bumps the generation on every bind (N4).
+     * R7-01 (superseding the R6-02 value guards): a genuinely NEWER session's
+     * stamped read ALWAYS replaces the presentation with the provisional
+     * mapping below — for a Confirmed OFF and a Confirmed ON alike, for every
+     * runtime value (TRUE/FALSE/ABSENT/UNAVAILABLE). The MARK is never
+     * touched: it remains the durable history the R5-04 resync veto reads via
+     * [appliedConfirmedValue]/[appliedSequence], so a corrected presentation
+     * can neither unlock nor invent an enable. A Confirmed presentation is
+     * displaced only by a read that passes every freshness guard:
+     *  * same session (or either side unstamped/legacy): Confirmed wins;
+     *  * same prefs map at a higher generation: not fresh evidence (F4);
+     *  * an EQUAL generation with a different prefs identity: not newer (N4);
+     *  * an older session's late read never overwrites a newer presentation.
+     *
+     * The [presentationWatermark] fences every fold (not only Confirmed):
+     * generation `<` the watermark, or `==` it under a different session than
+     * the watermark's, is rejected; a stamp-less read is accepted only while
+     * no stamped evidence was ever recorded (pure legacy). Post-bump (the
+     * watermark session is null) stamped reads accept.
      */
     @Synchronized
     internal fun seedEffectFromPersistedRead(
         runtime: BbcRuntimePrefValue,
         session: BbcConsentSessionIdentity? = null,
     ) {
+        val watermark = presentationWatermark
+        if (session == null) {
+            if (watermark.stampedEver) return
+        } else {
+            if (session.generation < watermark.generation) return
+            if (session.generation == watermark.generation && watermark.session != null &&
+                !(session isSameSession watermark.session)
+            ) {
+                return
+            }
+        }
         val current = _effectStatus.value
         if (current is BbcEffectStatus.Confirmed) {
             val marked = state.get().session
@@ -230,17 +279,11 @@ internal class BbcToggleRuntimeState(
             // N4: generation is unique per session in production (every bind
             // bumps it), so an EQUAL generation with a different prefs identity
             // is not newer evidence. Only a strictly greater generation may
-            // displace the mark.
+            // displace the presentation.
             if (session.generation <= marked.generation) return
-            // R6-02/TR-03 + N1: the Confirmed OFF MARK is durable OFF evidence
-            // and is never erased (the R5-04 veto reads it via
-            // [appliedConfirmedValue]). Its PRESENTATION may still be corrected
-            // by a genuinely newer session that reads TRUE; every other read
-            // keeps the Confirmed OFF projection.
-            if (!current.value && runtime != BbcRuntimePrefValue.TRUE) return
-            // A newer session that still reads TRUE agrees with the old ON:
-            // keep it so the resync veto cannot enqueue a redundant enable.
-            if (current.value && runtime == BbcRuntimePrefValue.TRUE) return
+            // R7-01: every other genuinely-newer stamped read falls through
+            // and replaces the presentation, whatever the Confirmed value or
+            // runtime. The mark stays exactly as recorded for the veto.
         }
         val definite = when (runtime) {
             BbcRuntimePrefValue.TRUE -> true
@@ -252,6 +295,25 @@ internal class BbcToggleRuntimeState(
         } else {
             BbcEffectStatus.ProvisionalRuntimeRead(runtime, null)
         }
+        session?.let { advancePresentationWatermark(it) }
+    }
+
+    /**
+     * R7-01: a service bind/death bump invalidates the PRESENTATION (back to
+     * neutral [BbcEffectStatus.Provisional]) and raises the watermark so a
+     * late read from the dead generation is rejected. The mark history
+     * ([MarkedState]) is deliberately untouched: the resync veto keeps
+     * reading it. Called from `GalaxyApp`'s generation bump, which covers
+     * both bind and death; this holder stays binder-free/lazy-safe (a plain
+     * in-memory fold, no I/O).
+     */
+    @Synchronized
+    internal fun onServiceGenerationChanged(generation: Long) {
+        val watermark = presentationWatermark
+        if (generation <= watermark.generation) return
+        _effectStatus.value = BbcEffectStatus.Provisional
+        presentationWatermark =
+            PresentationWatermark(generation, null, watermark.stampedEver)
     }
 
     /** Globally monotonic intent sequence for this app process (never resets on UI rebuild). */
@@ -360,9 +422,10 @@ internal class BbcToggleRuntimeState(
      * Compatibility overload for legacy callers with no intent sequence. It
      * applies unconditionally and does NOT advance the sequence fence (so
      * [nextSequence] stays meaningful for the global writer), while still
-     * folding the value in via the same atomic CAS. It carries NO session, so
-     * the applied mark's session becomes `null` even after a stamped mark: a
-     * legacy caller cannot attribute its outcome to an I/O instance.
+     * folding the value in via the same atomic CAS. It carries NO session of
+     * its own, so it PRESERVES the recorded session stamp (R7-01): clearing
+     * it would erase the evidence that lets a genuinely newer session's
+     * stamped read displace this presentation.
      *
      * @return always true.
      */
@@ -385,7 +448,9 @@ internal class BbcToggleRuntimeState(
      *   for the legacy overload, which leaves the fence untouched.
      * @param session the I/O session the outcome belongs to (R6-02/S2-2). An
      *   outcome from an older session than the recorded one is rejected: it
-     *   can never confirm a newer instance.
+     *   can never confirm a newer instance. An applied stamped outcome also
+     *   advances the presentation watermark (R7-01); a stamp-less one
+     *   preserves the recorded stamp.
      */
     @Synchronized // keep the CAS state and the UI projection in one critical section
     private fun applyOutcome(
@@ -412,14 +477,18 @@ internal class BbcToggleRuntimeState(
                 return false
             }
             val confirmed = outcome is BbcWriteOutcome.Confirmed
+            // R7-01: a stamp-less outcome updates value/fence/status but must
+            // never erase the recorded session stamp.
+            val nextSession = session ?: cur.session
             val next = if (targetSequence == null) {
-                MarkedState(cur.sequence, value, confirmed, session)
+                MarkedState(cur.sequence, value, confirmed, nextSession)
             } else {
                 if (targetSequence <= cur.sequence) return false
-                MarkedState(targetSequence, value, confirmed, session)
+                MarkedState(targetSequence, value, confirmed, nextSession)
             }
             if (state.compareAndSet(cur, next)) {
                 _effectStatus.value = status
+                session?.let { advancePresentationWatermark(it) }
                 return true
             }
         }

@@ -320,11 +320,14 @@ class GalaxyApp : Application(), XposedServiceHelper.OnServiceListener {
     // PR #90 Phase C: monotonic service-instance generation for consent trust.
     // A rebound binder exposes a different remote-prefs instance, so cached
     // Granted/Legacy must be re-resolved; the durable Unknown fence survives.
+    // R7-01: the same bump also invalidates the runtime PRESENTATION (bind
+    // and death both route through here); the runtime mark history is kept.
     private val bbcConsentServiceGeneration = AtomicLong(0L)
 
     private fun bumpBbcConsentServiceGeneration(): Long {
         val generation = bbcConsentServiceGeneration.incrementAndGet()
         bbcActivationConsentHolder.onServiceGenerationChanged(generation)
+        bbcToggleRuntimeState.onServiceGenerationChanged(generation)
         return generation
     }
 

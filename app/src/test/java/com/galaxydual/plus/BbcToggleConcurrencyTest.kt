@@ -920,12 +920,14 @@ class BbcToggleConcurrencyTest {
     }
 
     /**
-     * R6-02/S2-2 (TR-01): the legacy no-sequence overload carries no session,
-     * so it deliberately CLEARS the session stamp (documented on [mark]). It
-     * still folds its value and leaves the sequence fence alone.
+     * R7-01: the legacy no-sequence overload carries no session of its own, so
+     * it must PRESERVE the recorded stamp instead of clearing it: clearing it
+     * permanently blocked a genuinely newer session's stamped read from
+     * displacing the presentation. It still folds its value and leaves the
+     * sequence fence alone.
      */
     @Test
-    fun legacyUnstampedMarkAfterStampedMarkClearsSessionStamp() {
+    fun legacyUnstampedMarkAfterStampedMarkRetainsSessionStamp() {
         val state = BbcToggleRuntimeState()
         val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
         assertTrue(state.mark(BbcWriteOutcome.Confirmed(true), 5L, s2))
@@ -933,65 +935,82 @@ class BbcToggleConcurrencyTest {
         assertTrue("the legacy overload applies unconditionally",
             state.mark(BbcWriteOutcome.Confirmed(false)))
         assertEquals(BbcEffectStatus.Confirmed(false), state.effectStatus.value)
-        assertNull("a legacy mark cannot attribute its outcome to an I/O session",
-            state.appliedSession())
+        assertTrue("a stamp-less mark must never erase the recorded session stamp",
+            s2 isSameSession state.appliedSession())
         assertEquals("the legacy overload does not advance the fence",
             5L, state.appliedSequence())
     }
 
     /**
-     * R6-02/S2-1 (TR-02): the session-aware seed rule observed directly on the
-     * holder. Same session and a newer agreeing TRUE keep a Confirmed ON; a
-     * newer FALSE/ABSENT/UNAVAILABLE replaces it with a provisional status; an
-     * older stamped read never overwrites a newer mark; a Confirmed OFF is
-     * R5-04 evidence and is never downgraded.
+     * R7-01 (superseding R6-02/S2-1 TR-02): the session-aware seed rule observed
+     * directly on the holder. A genuinely newer session's stamped read ALWAYS
+     * replaces the presentation with its provisional mapping — for a Confirmed
+     * OFF and a Confirmed ON alike, for every runtime value — while the MARK
+     * (value/sequence/session) stays untouched as the R5-04 resync-veto
+     * history. Same-session, same-prefs, older-session and equal-generation
+     * reads still never displace a Confirmed mark.
      */
     @Test
     fun seedFromPersistedRead_isSessionAware() {
         val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
         val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
-        val s3 = BbcConsentSessionIdentity(3L, Any(), Any())
 
         fun confirmedOn(): BbcToggleRuntimeState = BbcToggleRuntimeState().also {
             assertTrue(it.mark(BbcWriteOutcome.Confirmed(true), 1L, s1))
         }
 
-        // Same session: a Confirmed write is never downgraded by a read.
-        confirmedOn().also { state ->
-            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s1)
-            assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
-        }
-        // A newer session that still reads TRUE agrees with the ON: keep it.
-        confirmedOn().also { state ->
-            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE, s2)
-            assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
-        }
-        // A newer session with FALSE/ABSENT/UNAVAILABLE disproves the stale ON.
-        listOf(
+        val provisionalByRuntime = listOf(
+            BbcRuntimePrefValue.TRUE to BbcEffectStatus.ProvisionalRead(true),
             BbcRuntimePrefValue.FALSE to BbcEffectStatus.ProvisionalRead(false),
             BbcRuntimePrefValue.ABSENT to
                 BbcEffectStatus.ProvisionalRuntimeRead(BbcRuntimePrefValue.ABSENT, null),
             BbcRuntimePrefValue.UNAVAILABLE to
                 BbcEffectStatus.ProvisionalRuntimeRead(BbcRuntimePrefValue.UNAVAILABLE, null),
-        ).forEach { (read, expected) ->
-            confirmedOn().also { state ->
-                state.seedEffectFromPersistedRead(read, s2)
-                assertEquals(expected, state.effectStatus.value)
+        )
+
+        // Same session: a Confirmed write is never downgraded by a read.
+        confirmedOn().also { state ->
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s1)
+            assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+            assertFalse(bbcEffectPresentationFor(state.effectStatus.value).dimmed)
+        }
+        // Matrix: gen1 Confirmed OFF/ON x gen2 (new prefs) TRUE/FALSE/ABSENT/
+        // UNAVAILABLE. The presentation always becomes the provisional mapping
+        // (dimmed/italic, unverified); the mark history never moves.
+        listOf(true, false).forEach { confirmedValue ->
+            provisionalByRuntime.forEach { (read, expected) ->
+                BbcToggleRuntimeState().also { state ->
+                    assertTrue(state.mark(
+                        BbcWriteOutcome.Confirmed(confirmedValue), 7L, s1,
+                    ))
+                    state.seedEffectFromPersistedRead(read, s2)
+                    assertEquals(
+                        "gen1 Confirmed($confirmedValue) + gen2 $read",
+                        expected, state.effectStatus.value,
+                    )
+                    val presentation = bbcEffectPresentationFor(state.effectStatus.value)
+                    assertTrue("a provisional presentation is dimmed", presentation.dimmed)
+                    assertTrue("a provisional presentation is italic", presentation.italic)
+                    assertEquals("the mark value is resync history, never seeded",
+                        confirmedValue, state.appliedConfirmedValue())
+                    assertEquals("a seed never advances the fence",
+                        7L, state.appliedSequence())
+                    assertTrue("a seed never rewrites the mark session",
+                        s1 isSameSession state.appliedSession())
+                }
             }
         }
         // An OLDER stamped read cannot overwrite the newer session's Confirmed
-        // ON. The mark is Confirmed(true) on purpose: a Confirmed OFF would be
-        // protected by the OFF guard and hide a missing generation order.
+        // ON.
         BbcToggleRuntimeState().also { state ->
             assertTrue(state.mark(BbcWriteOutcome.Confirmed(true), 2L, s2))
             state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s1)
             assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
         }
-        // A Confirmed OFF is the newer durable OFF (R5-04): never downgraded by
-        // a later FALSE read, even from a newer session.
+        // A same-session read cannot downgrade a Confirmed OFF either.
         BbcToggleRuntimeState().also { state ->
             assertTrue(state.mark(BbcWriteOutcome.Confirmed(false), 2L, s2))
-            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s3)
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE, s2)
             assertEquals(BbcEffectStatus.Confirmed(false), state.effectStatus.value)
         }
         // R6-02/F4 (R-01): a repeated bind of the SAME prefs map is not fresh
@@ -1016,6 +1035,18 @@ class BbcToggleConcurrencyTest {
             state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s2)
             assertEquals(BbcEffectStatus.ProvisionalRead(false), state.effectStatus.value)
         }
+        // The same-prefs guard also protects a Confirmed OFF.
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(
+                BbcWriteOutcome.Confirmed(false), 1L,
+                BbcConsentSessionIdentity(1L, Any(), sharedPrefs),
+            ))
+            state.seedEffectFromPersistedRead(
+                BbcRuntimePrefValue.TRUE,
+                BbcConsentSessionIdentity(2L, Any(), sharedPrefs),
+            )
+            assertEquals(BbcEffectStatus.Confirmed(false), state.effectStatus.value)
+        }
         // N4: generation is unique per session in production. An EQUAL
         // generation with a different prefs identity is not newer evidence.
         BbcToggleRuntimeState().also { state ->
@@ -1028,6 +1059,82 @@ class BbcToggleConcurrencyTest {
                 BbcConsentSessionIdentity(1L, Any(), Any()),
             )
             assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+        }
+        // ... and an equal generation cannot displace a Confirmed OFF either.
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(
+                BbcWriteOutcome.Confirmed(false), 1L,
+                BbcConsentSessionIdentity(1L, Any(), Any()),
+            ))
+            state.seedEffectFromPersistedRead(
+                BbcRuntimePrefValue.TRUE,
+                BbcConsentSessionIdentity(1L, Any(), Any()),
+            )
+            assertEquals(BbcEffectStatus.Confirmed(false), state.effectStatus.value)
+        }
+    }
+
+    /**
+     * R7-01: the presentation watermark. Once a stamped seed/mark (or a
+     * generation bump) has recorded evidence, a late older-generation stamped
+     * read and any stamp-less read are rejected instead of overwriting the
+     * current presentation; a stamp-less mark never erases the stamp that
+     * lets a later stamped seed displace it. Pure-legacy holders (no stamped
+     * evidence ever) still accept stamp-less reads.
+     */
+    @Test
+    fun presentationWatermark_rejectsLateOlderAndStampLessReads() {
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        val s3 = BbcConsentSessionIdentity(3L, Any(), Any())
+
+        // Gen2 provisional, then a late gen1 stamped read is rejected.
+        BbcToggleRuntimeState().also { state ->
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE, s2)
+            assertEquals(BbcEffectStatus.ProvisionalRead(true), state.effectStatus.value)
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s1)
+            assertEquals("a late older-session read must not overwrite gen2",
+                BbcEffectStatus.ProvisionalRead(true), state.effectStatus.value)
+            // An equal-generation read from a DIFFERENT session is rejected too.
+            state.seedEffectFromPersistedRead(
+                BbcRuntimePrefValue.FALSE,
+                BbcConsentSessionIdentity(2L, Any(), Any()),
+            )
+            assertEquals(BbcEffectStatus.ProvisionalRead(true), state.effectStatus.value)
+            // A stamp-less read after stamped evidence is rejected.
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE)
+            assertEquals("a stamp-less read must not overwrite stamped evidence",
+                BbcEffectStatus.ProvisionalRead(true), state.effectStatus.value)
+            // The watermark session itself may still refresh the presentation.
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s2)
+            assertEquals(BbcEffectStatus.ProvisionalRead(false), state.effectStatus.value)
+        }
+
+        // Pure legacy: a fresh holder accepts stamp-less reads until the
+        // FIRST stamped evidence lands; after that, stamp-less is rejected.
+        BbcToggleRuntimeState().also { state ->
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE)
+            assertEquals(BbcEffectStatus.ProvisionalRead(false), state.effectStatus.value)
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE, s2)
+            assertEquals(BbcEffectStatus.ProvisionalRead(true), state.effectStatus.value)
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE)
+            assertEquals(BbcEffectStatus.ProvisionalRead(true), state.effectStatus.value)
+        }
+
+        // Stamped mark -> stamp-less legacy mark retains the stamp -> a gen3
+        // stamped seed still displaces the presentation (mark history kept).
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(BbcWriteOutcome.Confirmed(true), 4L, s1))
+            assertTrue(state.mark(BbcWriteOutcome.Confirmed(false)))
+            assertTrue(s1 isSameSession state.appliedSession())
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.ABSENT, s3)
+            assertEquals(
+                BbcEffectStatus.ProvisionalRuntimeRead(BbcRuntimePrefValue.ABSENT, null),
+                state.effectStatus.value,
+            )
+            assertEquals(false, state.appliedConfirmedValue())
+            assertEquals(4L, state.appliedSequence())
+            assertTrue(s1 isSameSession state.appliedSession())
         }
     }
 

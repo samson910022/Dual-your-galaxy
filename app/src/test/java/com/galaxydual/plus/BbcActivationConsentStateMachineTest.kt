@@ -1385,10 +1385,10 @@ class BbcActivationConsentStateMachineTest {
     }
 
     /**
-     * R6-02/S2-1 + R5-04/TR-03: a Confirmed(false) APPLIED after the grant is a
-     * real newer OFF. A fresh STAMPED session reading runtime=FALSE must not
-     * downgrade it: the seed keeps a Confirmed OFF, so the sequence veto stays
-     * effective and no enable may be claimed.
+     * R6-02/S2-1 + R5-04/TR-03, R7-01: a Confirmed(false) APPLIED after the
+     * grant is a real newer OFF. A fresh STAMPED session reading
+     * runtime=FALSE replaces the PRESENTATION with a provisional read, but
+     * the MARK stays the sequence-veto evidence: no enable may be claimed.
      */
     @Test
     fun newerConfirmedFalseStillVetoesResyncAfterGrant() = runTest {
@@ -1408,9 +1408,136 @@ class BbcActivationConsentStateMachineTest {
         assertEquals("the resync read really ran", 1, setup.reads.get())
         assertEquals("a newer durable OFF must never be overridden",
             emptyList<Boolean>(), setup.commits)
-        assertEquals(BbcEffectStatus.Confirmed(false), setup.runtime.effectStatus.value)
+        assertEquals(
+            "gen2's stamped FALSE replaces only the presentation (R7-01)",
+            BbcEffectStatus.ProvisionalRead(false), setup.runtime.effectStatus.value,
+        )
+        assertEquals("the OFF mark itself is retained for the veto",
+            false, setup.runtime.appliedConfirmedValue())
         assertTrue("the OFF evidence keeps its own session",
             s1 isSameSession setup.runtime.appliedSession())
+    }
+
+    /**
+     * R7-01/E1: a gen1 Confirmed(false) must not freeze the row forever. A
+     * gen2 Granted snapshot with an ABSENT runtime key (and no enable owed)
+     * presents checked=true/neutral (unverified) while the OFF mark remains
+     * history and no enable commits.
+     */
+    @Test
+    fun gen1ConfirmedOff_gen2GrantedAbsentNoPending_provisionalAbsentCheckedNeutralNoEnable() = runTest {
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        val setup = priorConfirmedTrueSetup(session = s2) { gen ->
+            runtimeRead(gen, BbcRuntimePrefValue.ABSENT, enablePending = false, session = s2)
+        }
+
+        setup.holder.onServiceGenerationChanged(2L)
+        assertTrue(setup.runtime.mark(
+            BbcWriteOutcome.Confirmed(false), setup.runtime.nextSequence(), s1,
+        ))
+        setup.coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("the resync read really ran", 1, setup.reads.get())
+        assertEquals(BbcActivationConsentState.Granted, setup.holder.currentState())
+        assertEquals(
+            BbcEffectStatus.ProvisionalRuntimeRead(BbcRuntimePrefValue.ABSENT, null),
+            setup.runtime.effectStatus.value,
+        )
+        val projection = bbcToggleUiProjection(
+            setup.holder.currentState(), setup.runtime.effectStatus.value, null,
+        )
+        assertEquals("authorized + ABSENT seeds checked", true, projection.checked)
+        assertTrue("an ABSENT read is unverified", projection.neutral)
+        assertEquals("no enable is owed (pending absent)", emptyList<Boolean>(), setup.commits)
+        assertEquals("the gen1 OFF mark is retained as history",
+            false, setup.runtime.appliedConfirmedValue())
+    }
+
+    /**
+     * R7-01/E3: the veto survives the presentation correction. A Confirmed
+     * OFF applied at/after the grant still blocks the owed resync enable
+     * even though gen2's ABSENT read now owns the presentation.
+     */
+    @Test
+    fun gen1NewerOff_gen2AbsentPending_presentationAbsentButVetoBlocksEnable() = runTest {
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        val setup = priorConfirmedTrueSetup(session = s2) { gen ->
+            runtimeRead(gen, BbcRuntimePrefValue.ABSENT, enablePending = true, session = s2)
+        }
+
+        setup.holder.onServiceGenerationChanged(2L)
+        val offSequence = setup.runtime.nextSequence()
+        assertTrue(setup.runtime.mark(BbcWriteOutcome.Confirmed(false), offSequence, s1))
+        assertTrue(
+            "precondition: the OFF is at/after the grant reason",
+            offSequence >= setup.holder.effectiveGrantSequence(),
+        )
+        setup.coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("the resync read really ran", 1, setup.reads.get())
+        assertEquals(
+            BbcEffectStatus.ProvisionalRuntimeRead(BbcRuntimePrefValue.ABSENT, null),
+            setup.runtime.effectStatus.value,
+        )
+        assertEquals("the newer OFF veto still blocks the owed enable",
+            emptyList<Boolean>(), setup.commits)
+        assertEquals(false, setup.runtime.appliedConfirmedValue())
+        assertEquals(offSequence, setup.runtime.appliedSequence())
+    }
+
+    /**
+     * R7-01/E4: an OFF applied BEFORE the grant is only the prior setting.
+     * Gen2's ABSENT + pending snapshot still converges the owed enable
+     * exactly once.
+     */
+    @Test
+    fun olderOffBeforeGrant_gen2AbsentPending_enablesExactlyOnce() = runTest {
+        val sequence = AtomicLong(0L)
+        val holder = BbcActivationConsentHolder(sequence)
+        val runtime = BbcToggleRuntimeState(sequence = sequence)
+        holder.onServiceGenerationChanged(1L)
+        holder.resolve(read(1L, optIn = false))
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+
+        val offSequence = runtime.nextSequence()
+        assertTrue(runtime.mark(BbcWriteOutcome.Confirmed(false), offSequence, s1))
+        val grant = holder.startConsentIntent()
+        assertTrue(holder.markConsentWriteOutcome(
+            BbcWriteOutcome.Confirmed(true), grant, 1L, consumerOwnsEnable = true,
+        ))
+        assertTrue(
+            "precondition: the OFF predates the grant reason",
+            offSequence < holder.effectiveGrantSequence(),
+        )
+
+        val commits = mutableListOf<Boolean>()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = runtime,
+            commit = { value -> commits.add(value); BbcWriteOutcome.Confirmed(value) },
+            io = dispatcher,
+            consentRead = { gen ->
+                runtimeRead(gen, BbcRuntimePrefValue.ABSENT, enablePending = true, session = s2)
+            },
+            currentSession = { s2 },
+            consentHolder = holder,
+        )
+
+        holder.onServiceGenerationChanged(2L)
+        coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+        assertEquals("the older OFF must not veto the owed enable", listOf(true), commits)
+
+        coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+        assertEquals("the owed enable converges at most once", listOf(true), commits)
     }
 
     /**

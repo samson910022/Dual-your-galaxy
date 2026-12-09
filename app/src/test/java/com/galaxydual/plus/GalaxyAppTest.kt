@@ -913,6 +913,54 @@ class GalaxyAppTest {
     }
 
     /**
+     * R7-01/E5: a generation bump (rebind and death both route through
+     * [GalaxyApp]'s bump) invalidates the runtime PRESENTATION to neutral
+     * Provisional without touching the mark history. A late gen1 stamped
+     * read is then rejected by the presentation watermark, while the new
+     * generation's own stamped read is accepted.
+     */
+    @Test
+    fun serviceGenerationBump_invalidatesRuntimePresentationButRetainsMark() {
+        val service1 = createFakeXposedService()
+        val service2 = createFakeXposedService()
+        app.onServiceBind(service1) // gen1
+
+        val runtime = app.bbcToggleRuntimeState
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val offSequence = runtime.nextSequence()
+        assertTrue(runtime.mark(BbcWriteOutcome.Confirmed(false), offSequence, s1))
+        assertEquals(BbcEffectStatus.Confirmed(false), runtime.effectStatus.value)
+
+        app.onServiceBind(service2) // gen2 bump on the bind thread
+        assertEquals("a rebind must not keep presenting the dead session's Confirmed",
+            BbcEffectStatus.Provisional, runtime.effectStatus.value)
+        assertEquals("the mark history survives the bump",
+            false, runtime.appliedConfirmedValue())
+        assertEquals(offSequence, runtime.appliedSequence())
+        assertTrue(s1 isSameSession runtime.appliedSession())
+
+        runtime.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s1)
+        assertEquals("a late gen1 stamped read is rejected after the bump",
+            BbcEffectStatus.Provisional, runtime.effectStatus.value)
+
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        runtime.seedEffectFromPersistedRead(BbcRuntimePrefValue.ABSENT, s2)
+        assertEquals(
+            BbcEffectStatus.ProvisionalRuntimeRead(BbcRuntimePrefValue.ABSENT, null),
+            runtime.effectStatus.value,
+        )
+        assertEquals(false, runtime.appliedConfirmedValue())
+
+        app.onServiceDied(service2) // gen3 bump on the death thread
+        assertEquals("death must invalidate the presentation too",
+            BbcEffectStatus.Provisional, runtime.effectStatus.value)
+        assertEquals(false, runtime.appliedConfirmedValue())
+        runtime.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE, s2)
+        assertEquals("a late gen2 stamped read is rejected after the death bump",
+            BbcEffectStatus.Provisional, runtime.effectStatus.value)
+    }
+
+    /**
      * Final test review Medium: identity wiring, not just the AtomicLong
      * `require`. A DIFFERENT holder sharing the same AtomicLong would pass the
      * constructor's sequence check, so pin the exact instances.
