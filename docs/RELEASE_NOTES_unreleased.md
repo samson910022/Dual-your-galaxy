@@ -53,7 +53,7 @@ BBC 注入效應現在是四層 AND：
    可寫入的 **`XposedService.getRemotePreferences`** remote preferences 通道
    （`dual_policy` group）；Hook 端以 `XposedInterface.getRemotePreferences` 取得的
    remote preferences 在 hooked app 中**唯讀**，是另一項獨立限制，不用來完成任何寫入。
-   若寫入結果 Unknown，效應不因此被證明為 OFF 或 ON，請重試／重新核對；
+   若寫入結果 Unknown，效應不因此被證明為 OFF 或 ON，請重試／重新核對；若這次 Unknown 是停用（OFF）寫入：OFF 只是尚未確認，不代表一定沒有寫入。請先明確按「停用」並確認該次寫入已落盤，再重啟 Hook 行程／開機核對效應；若 OFF 未落盤且 `bbc_enable_pending` 仍在，App 重新開啟的 bind/resync 可能補寫一次 ON 完成先前已接受的啟用（殘餘風險見下「已知殘餘風險」）。
    之後若 fresh bind/resync 的權威 coherent 讀取確認 optin 與 `bbc_enable_pending` 確實已落盤，
    App 可能只補寫一次 effect enable 來完成先前已接受的 ON；若要維持關閉請明確按 OFF
    （OFF 在同一 commit 清除 pending 標記）。

@@ -91,7 +91,7 @@ fail-closed，並把 legacy 判定從「目前的草稿 bytes」改為 App 持�
 - **owner App 每次 bind 都重新確認分類。** 分類＋一次性遷移標記在同一個 forced durable
   commit 寫入，只有 `Confirmed` 算數；bind commit 失敗會對該 generation 安裝 Unknown
   fence，下一次 bind 重試。若 App 從未開啟或 commit 一直失敗，則在沒有新的明確 opt-in 時，既有安裝維持 OFF。
-- **app-only `bbc_enable_pending` 讓 cold-start／rebind 收斂，但不反轉 OFF。** grant 時
+- **app-only `bbc_enable_pending` 讓 cold-start／rebind 收斂，但不反轉已持久化的 OFF（未持久化的 OFF 仍可能被反轉，見下「已知殘餘風險」）。** grant 時
   App 在同一個 atomic forced commit 寫入 `bbc_preactivation_optin=true` 與
   `bbc_enable_pending=true`；其後每一次 runtime 偏好寫入（consumer 的 enable 與使用者的
   OFF 都算）都在同一個 commit 把此標記清除。bind/resync 的 coherent 讀取必須同時看到
@@ -104,9 +104,8 @@ fail-closed，並把 legacy 判定從「目前的草稿 bytes」改為 App 持�
 - **進程死亡殘餘（如實揭露）。** 若 grant 已 `Confirmed`（或其回覆 Unknown／在 rebind 中
   遺失但 optin＋marker 已落盤）、runtime enable 尚未寫入時進程死亡，marker 仍在，
   App 下次 bind/resync 的權威 coherent 讀取會補上該 enable（一次）；但若 coherent 讀取
-  讀不到 optin／marker，或該 commit 回報 Unknown，resync 不補寫、效應維持 OFF
-  （fail-closed）。hook 行程的 RemotePreferences 快取也可能仍落後，需重啟 hook 行程／開機
-  才觀察到新值。
+  讀不到 optin／marker，或該次 resync 的 enable commit 回報 Unknown，該 generation 不再補寫、效應在該 generation 維持 OFF；下一次 bind 若權威讀取仍見 optin+marker，仍可能再補寫一次。hook 行程的 RemotePreferences 快取也可能仍落後，需重啟 hook 行程／開機
+  才觀察到新值。若是使用者 OFF 的 runtime commit 回 Unknown 且標記仍在，使用者應先按「停用」並確認寫入落盤，再重啟 Hook 行程驗證；Hook 行程重啟本身不會清除標記（Hook 永不讀該鍵），App 重新開啟後的 resync 仍可能補寫一次 ON。
   這不是即時跨行程保證，也不是 #75 防護或資料安全保證。
 - `POLICY_KEY_EXTRA_VERSION`（`extra_whitelist_version`）損毀／讀取失敗會讓整份 coherent
   snapshot fail-closed，效應 OFF 直到修復（C3）；草稿曾非空不能繞過它，也不是 consent 證據。

@@ -70,6 +70,23 @@ class RiskDisclosureStringTest {
         "values-en" to "no further write was performed right now",
     )
 
+    // PR90 Phase 3: effect_unknown must not lead with restart-first. An
+    // OFF-Unknown write is merely not-yet-confirmed (not guaranteed
+    // unwritten); the user must re-press Disable and confirm persistence
+    // BEFORE restarting the hook process to verify. If OFF was not
+    // persisted and the pending-enable marker remains, reopening the App
+    // may auto-complete the prior ON (pinned residual).
+    private val honestOffUnknownEffectSentence = mapOf(
+        "values" to "生效狀態未知——若你剛才要求停用，OFF 尚未確認，也不代表一定沒有寫入：請先按「停用」並確認寫入結果，再重啟 Hook 行程（或開機）核對；若 OFF 未落盤且待啟用標記仍在，App 重新開啟可能自動完成先前的 ON。此開關不是 Samsung 冷啟動刪除防護。",
+        "values-b+zh+Hant" to "生效狀態未知——若你剛才要求停用，OFF 尚未確認，也不代表一定沒有寫入：請先按「停用」並確認寫入結果，再重啟 Hook 行程（或開機）核對；若 OFF 未落盤且待啟用標記仍在，App 重新開啟可能自動完成先前的 ON。此開關不是 Samsung 冷啟動刪除防護。",
+        "values-en" to "Effect unknown — if you just requested Disable, OFF is not yet confirmed and is not guaranteed to be unwritten: tap Disable again and confirm the write result before restarting the hook process (or rebooting) to verify. If OFF was not persisted and the pending-enable marker remains, reopening the App may auto-complete the prior ON. This switch is NOT a Samsung cold-start deletion guard.",
+    )
+    private val honestOffUnknownRiskSentence = mapOf(
+        "values" to "特別是：若 OFF 的寫入結果未知，OFF 只是尚未確認，不代表一定沒有寫入。在重啟 Hook 行程（或開機）驗證之前，請先按「停用」並確認該次寫入已落盤；若 OFF 未落盤且待啟用標記仍在，App 重新開啟後可能自動完成先前的 ON，反轉尚未落盤的 OFF。",
+        "values-b+zh+Hant" to "特別是：若 OFF 的寫入結果未知，OFF 只是尚未確認，不代表一定沒有寫入。在重啟 Hook 行程（或開機）驗證之前，請先按「停用」並確認該次寫入已落盤；若 OFF 未落盤且待啟用標記仍在，App 重新開啟後可能自動完成先前的 ON，反轉尚未落盤的 OFF。",
+        "values-en" to "In particular: if the outcome of an OFF write is UNKNOWN, OFF is merely not yet confirmed — it does not mean the write definitely did not happen. Before restarting the hook process (or rebooting) to verify, tap Disable first and confirm that this write persisted; if OFF was not persisted and the pending-enable marker remains, reopening the App may auto-complete the prior ON and reverse the unpersisted OFF.",
+    )
+
     // R5-05: owner first-bind prerequisite for an existing install — the BBC
     // effect stays OFF until the owner App has been opened at least once and
     // its bind-time classification/migration commit is Confirmed.
@@ -325,6 +342,98 @@ class RiskDisclosureStringTest {
         assertEquals("Hant and default disable labels must match",
             maps.getValue("values").getValue("settings_bbc_injection_disable"),
             maps.getValue("values-b+zh+Hant").getValue("settings_bbc_injection_disable"),
+        )
+    }
+
+    @Test
+    fun effectUnknownCopy_allLocalesPinOffUnknownOrdering() {
+        for (locale in locales) {
+            val copy = maps.getValue(locale).getValue("settings_bbc_injection_effect_unknown")
+            assertEquals(
+                "$locale effect_unknown must pin the conditional OFF-Unknown ordering copy",
+                honestOffUnknownEffectSentence.getValue(locale),
+                copy,
+            )
+            if (locale == "values-en") {
+                for (token in listOf(
+                    "not yet confirmed",
+                    "tap Disable again and confirm the write result before restarting",
+                    "pending-enable marker remains",
+                    "reopening the App may auto-complete the prior ON",
+                    "NOT a Samsung cold-start deletion guard",
+                )) {
+                    assertTrue("values-en effect_unknown missing '$token'", copy.contains(token))
+                }
+                assertFalse(
+                    "values-en effect_unknown must not keep the old restart-first lead",
+                    copy.contains("Effect unknown — restart the hook process (or reboot) and verify"),
+                )
+                assertFalse(
+                    "values-en effect_unknown must not start with the old restart-first lead",
+                    copy.startsWith("Effect unknown — restart the hook process (or reboot) and verify"),
+                )
+            } else {
+                for (token in listOf(
+                    "OFF 尚未確認",
+                    "不代表一定沒有寫入",
+                    "先按「停用」並確認寫入結果，再重啟",
+                    "App 重新開啟可能自動完成先前的 ON",
+                )) {
+                    assertTrue("$locale effect_unknown missing '$token'", copy.contains(token))
+                }
+                assertFalse(
+                    "$locale effect_unknown must not lead with the old restart-first instruction",
+                    copy.contains("生效狀態未知——請重啟 Hook 行程（或開機）後再核對"),
+                )
+            }
+        }
+        assertEquals(
+            "Hant and default effect_unknown must match",
+            maps.getValue("values").getValue("settings_bbc_injection_effect_unknown"),
+            maps.getValue("values-b+zh+Hant").getValue("settings_bbc_injection_effect_unknown"),
+        )
+    }
+
+    @Test
+    fun riskDetailsFull_allLocalesPinOffUnknownSentenceAfterOffEscape() {
+        for (locale in locales) {
+            val text = maps.getValue(locale).getValue("risk_details_full")
+            val escape = honestOffEscapeSentence.getValue(locale)
+            val escapeIdx = text.indexOf(escape)
+            val newIdx = text.indexOf(honestOffUnknownRiskSentence.getValue(locale))
+            assertTrue("$locale risk_details_full must keep the honest OFF-escape sentence", escapeIdx >= 0)
+            assertTrue(
+                "$locale risk_details_full must pin the OFF-Unknown sentence",
+                newIdx >= 0,
+            )
+            assertTrue(
+                "$locale OFF-Unknown sentence must be inserted immediately after honestOffEscape",
+                newIdx >= escapeIdx + escape.length &&
+                    text.substring(escapeIdx + escape.length, newIdx).isBlank(),
+            )
+        }
+    }
+
+    @Test
+    fun stringPlaceholders_matchAcrossLocales() {
+        val placeholder = Regex("%(?:\\d+\\$)?[a-zA-Z%]")
+        val allKeys = maps.values.flatMap { it.keys }.toSet()
+        for (k in allKeys) {
+            val perLocale = locales.map { locale ->
+                placeholder.findAll(maps.getValue(locale)[k] ?: "").map { it.value }.sorted().toList()
+            }
+            assertEquals("placeholder mismatch for $k (en vs default)", perLocale[0], perLocale[1])
+            assertEquals("placeholder mismatch for $k (hant vs default)", perLocale[0], perLocale[2])
+        }
+        assertEquals(
+            "string key sets must match across locales",
+            maps.getValue("values").keys,
+            maps.getValue("values-en").keys,
+        )
+        assertEquals(
+            "string key sets must match across locales",
+            maps.getValue("values").keys,
+            maps.getValue("values-b+zh+Hant").keys,
         )
     }
 }

@@ -2794,7 +2794,7 @@ class MainActivity : ComponentActivity() {
                 Toast.makeText(
                     this@MainActivity,
                     R.string.settings_bbc_injection_effect_unknown,
-                    Toast.LENGTH_SHORT,
+                    Toast.LENGTH_LONG,
                 ).show()
             }
         }
