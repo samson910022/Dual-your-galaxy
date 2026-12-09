@@ -19,6 +19,8 @@
 // DEVICE-UNVERIFIED: real View styling in MainActivity.renderEffect is not exercised.
 package com.galaxydual.plus
 
+import com.galaxydual.hook.PolicySource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +48,7 @@ import kotlin.coroutines.coroutineContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -77,6 +80,18 @@ class BbcToggleConcurrencyTest {
             if (ok) persisted = value
             return if (ok) BbcWriteOutcome.Confirmed(value) else BbcWriteOutcome.Unknown
         }
+    }
+
+    /**
+     * Test-only fault injection: close one private lane of the coordinator
+     * (a dead writer or wake) without adding a production seam. Closing is
+     * idempotent and leaves the other lane untouched.
+     */
+    private fun closeLane(coordinator: BbcToggleCoordinator, name: String) {
+        val field = BbcToggleCoordinator::class.java.getDeclaredField(name)
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (field.get(coordinator) as kotlinx.coroutines.channels.Channel<Any?>).close()
     }
 
     // Shared app-scoped coordinator + controller under one TestScheduler.
@@ -215,7 +230,7 @@ class BbcToggleConcurrencyTest {
         testScheduler.advanceUntilIdle()
         assertEquals(0, sink.restored.size)
         assertEquals(1, sink.unknown)
-        assertEquals(1, sink.failures)
+        assertEquals("DOC-F09: onUnknown owns the message; onFailed is not doubled", 0, sink.failures)
         assertEquals(true, c.currentLastGood())
         assertNull("failed commit must clear confirmation", coordinator.state.confirmedOrUnknown)
         c.dispose()
@@ -263,7 +278,7 @@ class BbcToggleConcurrencyTest {
         // onUnknown marks the effect unverified, and lastGood stays confirmed.
         assertEquals(0, sink.restored.size) // no rollback
         assertEquals(1, sink.unknown) // explicit UNKNOWN UI
-        assertEquals(1, sink.failures) // legacy toast path taken
+        assertEquals("DOC-F09: onUnknown replaces the legacy onFailed toast", 0, sink.failures)
         assertEquals(true, c.currentLastGood())
         assertEquals(null, coordinator.state.confirmedOrUnknown) // Unknown clears confirmation
         c.dispose()
@@ -294,6 +309,30 @@ class BbcToggleConcurrencyTest {
         assertEquals(1, throwSink.unknown)
         assertNull(throwCoordinator.state.confirmedOrUnknown)
         throwController.dispose()
+    }
+
+    @Test
+    fun unknownOutcome_withoutOnUnknown_fallsBackToOnFailed() = runTest {
+        // DOC-F09 fallback contract: onFailed still fires for legacy callers
+        // that never supplied the richer onUnknown handler.
+        val sink = Sink(initial = true)
+        sink.resultAt = { false }
+        val coordinator = testCoordinator(sink, BbcToggleRuntimeState(initialConfirmed = true))
+        var failures = 0
+        val c = BbcInjectionToggleController(
+            coordinator = coordinator,
+            initialValue = true,
+            main = StandardTestDispatcher(testScheduler),
+            onRestored = {},
+            onFailed = { failures++ },
+            // onUnknown deliberately absent.
+        )
+
+        c.onToggle(false)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("legacy onFailed must still report an Unknown outcome", 1, failures)
+        c.dispose()
     }
 
     @Test
@@ -371,7 +410,7 @@ class BbcToggleConcurrencyTest {
         // local mMap. The unknown callback fires instead.
         assertEquals("no rollback may claim the real persisted value", 0, sink.restored.size)
         assertEquals(1, sink.unknown)
-        assertEquals(1, sink.failures)
+        assertEquals("DOC-F09: one Unknown handler only", 0, sink.failures)
         assertEquals(false, c.currentLastGood())
         assertEquals(true, sink.persisted) // real disk truth, NEVER used as rollback
         assertNull(coordinator.state.confirmedOrUnknown)
@@ -492,7 +531,7 @@ class BbcToggleConcurrencyTest {
         )
         assertEquals(0, sink.restored.size) // D04: no rollback
         assertEquals(1, sink.unknown) // per-intent Unknown path still fires
-        assertEquals(1, sink.failures) // legacy toast path still fires once
+        assertEquals("DOC-F09: exactly one Unknown handler", 0, sink.failures)
         assertNull(coordinator.state.confirmedOrUnknown)
 
         c.onToggle(true) // seq 2 -> Confirmed(true), styling must clear
@@ -508,7 +547,7 @@ class BbcToggleConcurrencyTest {
         // Per-intent toast counters stay at one: Confirmed only arrives on the
         // app-level status flow, not as a second "effect unknown" toast.
         assertEquals(1, sink.unknown)
-        assertEquals(1, sink.failures)
+        assertEquals(0, sink.failures)
         assertEquals(0, sink.restored.size)
         assertEquals(true, c.currentLastGood())
         assertEquals(true, coordinator.state.confirmedOrUnknown)
@@ -826,6 +865,734 @@ class BbcToggleConcurrencyTest {
         }
     }
 
+    /**
+     * R5-04: expose the APPLIED mark sequence for the coordinator's sequence-
+     * aware Confirmed veto. Reading it is side-effect free: mark()/applyOutcome
+     * keep their fence semantics (stale outcomes ignored, legacy overload does
+     * not advance the fence, a persisted read is never Confirmed).
+     */
+    @Test
+    fun appliedSequenceTracksOnlyAppliedMarks_notReadsOrStaleOutcomes() {
+        val state = BbcToggleRuntimeState(initialConfirmed = false)
+        assertEquals(0L, state.appliedSequence())
+
+        assertTrue(state.mark(BbcWriteOutcome.Unknown, 5L))
+        assertEquals(5L, state.appliedSequence())
+        assertNull(state.confirmedOrUnknown)
+
+        assertFalse("a stale success may not advance the applied fence",
+            state.mark(BbcWriteOutcome.Confirmed(false), 3L))
+        assertEquals(5L, state.appliedSequence())
+
+        assertTrue(state.mark(BbcWriteOutcome.Confirmed(true), 6L))
+        assertEquals(6L, state.appliedSequence())
+
+        assertTrue("the legacy overload must still apply",
+            state.mark(BbcWriteOutcome.Confirmed(false)))
+        assertEquals("but must not advance the sequence fence",
+            6L, state.appliedSequence())
+        assertEquals(false, state.confirmedOrUnknown)
+
+        state.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE)
+        assertEquals("a persisted read is never a Confirmed mark",
+            BbcEffectStatus.Confirmed(false), state.effectStatus.value)
+        assertEquals(6L, state.appliedSequence())
+    }
+
+    /**
+     * R6-02/S2-2 (TR-01): a late outcome from an OLDER session is rejected by
+     * the state fold even when its sequence is higher. The applied mark, its
+     * session and the published effect projection stay exactly as the newer
+     * session left them.
+     */
+    @Test
+    fun olderSessionMarkIsRejected_andDoesNotTouchAppliedState() {
+        val state = BbcToggleRuntimeState()
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        assertTrue(state.mark(BbcWriteOutcome.Confirmed(true), 5L, s2))
+        assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+        assertTrue(s2 isSameSession state.appliedSession())
+
+        assertFalse("an older session's late reply may not overwrite",
+            state.mark(BbcWriteOutcome.Confirmed(false), 6L, s1))
+        assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+        assertTrue(s2 isSameSession state.appliedSession())
+        assertEquals(5L, state.appliedSequence())
+    }
+
+    /**
+     * R7-01: the legacy no-sequence overload carries no session of its own, so
+     * it must PRESERVE the recorded stamp instead of clearing it: clearing it
+     * permanently blocked a genuinely newer session's stamped read from
+     * displacing the presentation. It still folds its value and leaves the
+     * sequence fence alone.
+     */
+    @Test
+    fun legacyUnstampedMarkAfterStampedMarkRetainsSessionStamp() {
+        val state = BbcToggleRuntimeState()
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        assertTrue(state.mark(BbcWriteOutcome.Confirmed(true), 5L, s2))
+
+        assertTrue("the legacy overload applies unconditionally",
+            state.mark(BbcWriteOutcome.Confirmed(false)))
+        assertEquals(BbcEffectStatus.Confirmed(false), state.effectStatus.value)
+        assertTrue("a stamp-less mark must never erase the recorded session stamp",
+            s2 isSameSession state.appliedSession())
+        assertEquals("the legacy overload does not advance the fence",
+            5L, state.appliedSequence())
+    }
+
+    /**
+     * R7-01 (superseding R6-02/S2-1 TR-02): the session-aware seed rule observed
+     * directly on the holder. A genuinely newer session's stamped read ALWAYS
+     * replaces the presentation with its provisional mapping — for a Confirmed
+     * OFF and a Confirmed ON alike, for every runtime value — while the MARK
+     * (value/sequence/session) stays untouched as the R5-04 resync-veto
+     * history. Same-session, same-prefs, older-session and equal-generation
+     * reads still never displace a Confirmed mark.
+     */
+    @Test
+    fun seedFromPersistedRead_isSessionAware() {
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+
+        fun confirmedOn(): BbcToggleRuntimeState = BbcToggleRuntimeState().also {
+            assertTrue(it.mark(BbcWriteOutcome.Confirmed(true), 1L, s1))
+        }
+
+        val provisionalByRuntime = listOf(
+            BbcRuntimePrefValue.TRUE to BbcEffectStatus.ProvisionalRead(true),
+            BbcRuntimePrefValue.FALSE to BbcEffectStatus.ProvisionalRead(false),
+            BbcRuntimePrefValue.ABSENT to
+                BbcEffectStatus.ProvisionalRuntimeRead(BbcRuntimePrefValue.ABSENT, null),
+            BbcRuntimePrefValue.UNAVAILABLE to
+                BbcEffectStatus.ProvisionalRuntimeRead(BbcRuntimePrefValue.UNAVAILABLE, null),
+        )
+
+        // Same session: a Confirmed write is never downgraded by a read.
+        confirmedOn().also { state ->
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s1)
+            assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+            assertFalse(bbcEffectPresentationFor(state.effectStatus.value).dimmed)
+        }
+        // Matrix: gen1 Confirmed OFF/ON x gen2 (new prefs) TRUE/FALSE/ABSENT/
+        // UNAVAILABLE. The presentation always becomes the provisional mapping
+        // (dimmed/italic, unverified); the mark history never moves.
+        listOf(true, false).forEach { confirmedValue ->
+            provisionalByRuntime.forEach { (read, expected) ->
+                BbcToggleRuntimeState().also { state ->
+                    assertTrue(state.mark(
+                        BbcWriteOutcome.Confirmed(confirmedValue), 7L, s1,
+                    ))
+                    state.seedEffectFromPersistedRead(read, s2)
+                    assertEquals(
+                        "gen1 Confirmed($confirmedValue) + gen2 $read",
+                        expected, state.effectStatus.value,
+                    )
+                    val presentation = bbcEffectPresentationFor(state.effectStatus.value)
+                    assertTrue("a provisional presentation is dimmed", presentation.dimmed)
+                    assertTrue("a provisional presentation is italic", presentation.italic)
+                    assertEquals("the mark value is resync history, never seeded",
+                        confirmedValue, state.appliedConfirmedValue())
+                    assertEquals("a seed never advances the fence",
+                        7L, state.appliedSequence())
+                    assertTrue("a seed never rewrites the mark session",
+                        s1 isSameSession state.appliedSession())
+                }
+            }
+        }
+        // An OLDER stamped read cannot overwrite the newer session's Confirmed
+        // ON.
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(BbcWriteOutcome.Confirmed(true), 2L, s2))
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s1)
+            assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+        }
+        // A same-session read cannot downgrade a Confirmed OFF either.
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(BbcWriteOutcome.Confirmed(false), 2L, s2))
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE, s2)
+            assertEquals(BbcEffectStatus.Confirmed(false), state.effectStatus.value)
+        }
+        // R6-02/F4 (R-01): a repeated bind of the SAME prefs map is not fresh
+        // evidence, even at a higher generation: the Confirmed ON is kept.
+        val sharedPrefs = Any()
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(
+                BbcWriteOutcome.Confirmed(true), 1L,
+                BbcConsentSessionIdentity(1L, Any(), sharedPrefs),
+            ))
+            state.seedEffectFromPersistedRead(
+                BbcRuntimePrefValue.FALSE,
+                BbcConsentSessionIdentity(2L, Any(), sharedPrefs),
+            )
+            assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+        }
+        // Contrast: a genuinely different prefs instance at the higher
+        // generation DOES disprove the stale ON (otherwise the guard above is
+        // indistinguishable from "any stamped read is ignored").
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(BbcWriteOutcome.Confirmed(true), 1L, s1))
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s2)
+            assertEquals(BbcEffectStatus.ProvisionalRead(false), state.effectStatus.value)
+        }
+        // The same-prefs guard also protects a Confirmed OFF.
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(
+                BbcWriteOutcome.Confirmed(false), 1L,
+                BbcConsentSessionIdentity(1L, Any(), sharedPrefs),
+            ))
+            state.seedEffectFromPersistedRead(
+                BbcRuntimePrefValue.TRUE,
+                BbcConsentSessionIdentity(2L, Any(), sharedPrefs),
+            )
+            assertEquals(BbcEffectStatus.Confirmed(false), state.effectStatus.value)
+        }
+        // N4: generation is unique per session in production. An EQUAL
+        // generation with a different prefs identity is not newer evidence.
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(
+                BbcWriteOutcome.Confirmed(true), 1L,
+                BbcConsentSessionIdentity(1L, Any(), Any()),
+            ))
+            state.seedEffectFromPersistedRead(
+                BbcRuntimePrefValue.FALSE,
+                BbcConsentSessionIdentity(1L, Any(), Any()),
+            )
+            assertEquals(BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+        }
+        // ... and an equal generation cannot displace a Confirmed OFF either.
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(
+                BbcWriteOutcome.Confirmed(false), 1L,
+                BbcConsentSessionIdentity(1L, Any(), Any()),
+            ))
+            state.seedEffectFromPersistedRead(
+                BbcRuntimePrefValue.TRUE,
+                BbcConsentSessionIdentity(1L, Any(), Any()),
+            )
+            assertEquals(BbcEffectStatus.Confirmed(false), state.effectStatus.value)
+        }
+    }
+
+    /**
+     * R7-01: the presentation watermark. Once a stamped seed/mark (or a
+     * generation bump) has recorded evidence, a late older-generation stamped
+     * read and any stamp-less read are rejected instead of overwriting the
+     * current presentation; a stamp-less mark never erases the stamp that
+     * lets a later stamped seed displace it. Pure-legacy holders (no stamped
+     * evidence ever) still accept stamp-less reads.
+     */
+    @Test
+    fun presentationWatermark_rejectsLateOlderAndStampLessReads() {
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        val s3 = BbcConsentSessionIdentity(3L, Any(), Any())
+
+        // Gen2 provisional, then a late gen1 stamped read is rejected.
+        BbcToggleRuntimeState().also { state ->
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE, s2)
+            assertEquals(BbcEffectStatus.ProvisionalRead(true), state.effectStatus.value)
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s1)
+            assertEquals("a late older-session read must not overwrite gen2",
+                BbcEffectStatus.ProvisionalRead(true), state.effectStatus.value)
+            // An equal-generation read from a DIFFERENT session is rejected too.
+            state.seedEffectFromPersistedRead(
+                BbcRuntimePrefValue.FALSE,
+                BbcConsentSessionIdentity(2L, Any(), Any()),
+            )
+            assertEquals(BbcEffectStatus.ProvisionalRead(true), state.effectStatus.value)
+            // A stamp-less read after stamped evidence is rejected.
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE)
+            assertEquals("a stamp-less read must not overwrite stamped evidence",
+                BbcEffectStatus.ProvisionalRead(true), state.effectStatus.value)
+            // The watermark session itself may still refresh the presentation.
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE, s2)
+            assertEquals(BbcEffectStatus.ProvisionalRead(false), state.effectStatus.value)
+        }
+
+        // Pure legacy: a fresh holder accepts stamp-less reads until the
+        // FIRST stamped evidence lands; after that, stamp-less is rejected.
+        BbcToggleRuntimeState().also { state ->
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE)
+            assertEquals(BbcEffectStatus.ProvisionalRead(false), state.effectStatus.value)
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.TRUE, s2)
+            assertEquals(BbcEffectStatus.ProvisionalRead(true), state.effectStatus.value)
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.FALSE)
+            assertEquals(BbcEffectStatus.ProvisionalRead(true), state.effectStatus.value)
+        }
+
+        // Stamped mark -> stamp-less legacy mark retains the stamp -> a gen3
+        // stamped seed still displaces the presentation (mark history kept).
+        BbcToggleRuntimeState().also { state ->
+            assertTrue(state.mark(BbcWriteOutcome.Confirmed(true), 4L, s1))
+            assertTrue(state.mark(BbcWriteOutcome.Confirmed(false)))
+            assertTrue(s1 isSameSession state.appliedSession())
+            state.seedEffectFromPersistedRead(BbcRuntimePrefValue.ABSENT, s3)
+            assertEquals(
+                BbcEffectStatus.ProvisionalRuntimeRead(BbcRuntimePrefValue.ABSENT, null),
+                state.effectStatus.value,
+            )
+            assertEquals(false, state.appliedConfirmedValue())
+            assertEquals(4L, state.appliedSequence())
+            assertTrue(s1 isSameSession state.appliedSession())
+        }
+    }
+
+    // --- PR #90 Phase 2: split lanes, explicit same-axis supersession --------
+
+    private fun TestScope.splitLaneCoordinator(
+        sink: Sink,
+        holder: BbcActivationConsentHolder,
+        consentCommit: suspend () -> BbcWriteOutcome = { BbcWriteOutcome.Unknown },
+        consentRead: suspend (Long) -> BbcConsentAuthoritativeRead = { generation ->
+            BbcConsentDurableSnapshot.failClosed().forGeneration(generation)
+        },
+        state: BbcToggleRuntimeState = BbcToggleRuntimeState(
+            initialConfirmed = false, sequence = holder.sequence,
+        ),
+        effectRead: suspend () -> BbcEffectReadResult = {
+            BbcEffectReadResult(BbcRuntimePrefValue.UNAVAILABLE)
+        },
+    ): BbcToggleCoordinator {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        return BbcToggleCoordinator(
+            scope = appScope, state = state, commit = { sink.commit(it) }, io = dispatcher,
+            consentCommit = consentCommit, consentRead = consentRead, consentHolder = holder,
+            effectRead = effectRead,
+        )
+    }
+
+    @Test
+    fun queuedConsentReadNeverReplacesQueuedOff() = runTest {
+        val sink = Sink(initial = false)
+        val gate0 = CompletableDeferred<Unit>()
+        sink.gates[0] = gate0
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        val reads = mutableListOf<Long>()
+        val coordinator = splitLaneCoordinator(
+            sink, holder,
+            consentRead = { generation -> reads.add(generation); BbcConsentDurableSnapshot.failClosed().forGeneration(generation) },
+        )
+
+        assertEquals(
+            BbcWorkEnqueue.Accepted,
+            coordinator.submit(1L, true, onResult = {}),
+        )
+        testScheduler.runCurrent()
+        assertEquals(listOf(true), sink.commits) // seq 1 holds the one writer
+
+        var offReplaced = false
+        var offOutcome: BbcWriteOutcome? = null
+        assertEquals(
+            "OFF must be accepted while another commit is in flight",
+            BbcWorkEnqueue.Accepted,
+            coordinator.submit(
+                2L, false,
+                onReplaced = { offReplaced = true },
+                onResult = { offOutcome = it },
+            ),
+        )
+        assertEquals("a read must not displace the queued OFF",
+            BbcWorkEnqueue.Accepted, coordinator.submitConsentRead {})
+
+        gate0.complete(Unit)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("the read must NOT replace the OFF", listOf(true, false), sink.commits)
+        assertEquals(false, sink.persisted)
+        assertEquals(BbcWriteOutcome.Confirmed(false), offOutcome)
+        assertFalse("the OFF must not be reported as replaced", offReplaced)
+        assertEquals(1, reads.size)
+    }
+
+    @Test
+    fun queuedConsentReadNeverReplacesGrantWrite() = runTest {
+        val sink = Sink(initial = false)
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        val gate = CompletableDeferred<Unit>()
+        var consentWrites = 0
+        var outcomes = 0
+        val reads = mutableListOf<Long>()
+        val coordinator = splitLaneCoordinator(
+            sink, holder,
+            consentCommit = {
+                consentWrites++
+                gate.await()
+                BbcWriteOutcome.Confirmed(true)
+            },
+            consentRead = { generation -> reads.add(generation); BbcConsentDurableSnapshot.failClosed().forGeneration(generation) },
+        )
+
+        assertEquals(BbcWorkEnqueue.Accepted, coordinator.submitConsentWrite(1L, 1L) { outcomes++ })
+        testScheduler.runCurrent()
+        assertEquals(1, consentWrites)
+        assertEquals("the read must not take the consent writer's slot",
+            BbcWorkEnqueue.Accepted, coordinator.submitConsentRead {})
+
+        gate.complete(Unit)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("the grant write must still run", 1, consentWrites)
+        assertEquals(1, outcomes)
+        assertEquals(1, reads.size)
+        assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+        // The same app consumer converges phase 2: exactly one runtime enable.
+        assertEquals(listOf(true), sink.commits)
+    }
+
+    @Test
+    fun sameAxisSupersessionIsExplicitAndReported() = runTest {
+        val sink = Sink(initial = false)
+        val gateToggle = CompletableDeferred<Unit>()
+        sink.gates[0] = gateToggle
+        val gateConsent = CompletableDeferred<Unit>()
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        var consentCalls = 0
+        val coordinator = splitLaneCoordinator(
+            sink, holder,
+            consentCommit = { consentCalls++; gateConsent.await(); BbcWriteOutcome.Unknown },
+        )
+
+        var olderToggleReplaced = false
+        var olderToggleResult: BbcWriteOutcome? = null
+        // The callback belongs to the DISPLACED caller: register it on the
+        // older intent, not on the newer one that does the replacing.
+        assertEquals(BbcWorkEnqueue.Accepted, coordinator.submit(
+            1L, false,
+            onReplaced = { olderToggleReplaced = true },
+            onResult = { olderToggleResult = it },
+        ))
+        // Both submits happen before the consumer is driven: the second one
+        // must explicitly replace the pending first one (not silently drop it).
+        var newerToggleOutcome: BbcWriteOutcome? = null
+        assertEquals("a newer Toggle supersedes an older Toggle only",
+            BbcWorkEnqueue.ReplacedOlder,
+            coordinator.submit(2L, true) { newerToggleOutcome = it },
+        )
+        assertEquals("an older Toggle cannot displace the newer pending Toggle",
+            BbcWorkEnqueue.SupersededByNewer,
+            coordinator.submit(1L, false) {},
+        )
+
+        var olderConsentReplaced = false
+        var olderConsentResult: BbcWriteOutcome? = null
+        assertEquals(BbcWorkEnqueue.Accepted, coordinator.submitConsentWrite(
+            1L, 1L,
+            onReplaced = { olderConsentReplaced = true },
+            onResult = { olderConsentResult = it },
+        ))
+        var newerConsentResult: BbcWriteOutcome? = null
+        assertEquals(BbcWorkEnqueue.ReplacedOlder,
+            coordinator.submitConsentWrite(2L, 1L) { newerConsentResult = it })
+
+        gateToggle.complete(Unit)
+        gateConsent.complete(Unit)
+        testScheduler.advanceUntilIdle()
+
+        assertTrue("the displaced Toggle must be told it was replaced", olderToggleReplaced)
+        assertTrue("the displaced consent write must be told it was replaced", olderConsentReplaced)
+        assertNull("a replaced intent must get no outcome", olderToggleResult)
+        assertNull("a replaced consent write must get no outcome", olderConsentResult)
+        assertEquals(BbcWriteOutcome.Confirmed(true), newerToggleOutcome)
+        assertEquals(BbcWriteOutcome.Unknown, newerConsentResult)
+        assertEquals(listOf(true), sink.commits)
+        assertEquals(1, consentCalls)
+    }
+
+    @Test
+    fun readsCoalesceWithReadsOnlyAndReportDisplacement() = runTest {
+        val sink = Sink(initial = false)
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        val gate = CompletableDeferred<Unit>()
+        val reads = mutableListOf<Long>()
+        val coordinator = splitLaneCoordinator(
+            sink, holder,
+            consentCommit = { gate.await(); BbcWriteOutcome.Unknown },
+            consentRead = { generation -> reads.add(generation); BbcConsentDurableSnapshot.failClosed().forGeneration(generation) },
+        )
+        var firstReadCoalesced = false
+        var firstReadResult: BbcConsentAuthoritativeRead? = null
+        var secondReadResult: BbcConsentAuthoritativeRead? = null
+
+        assertEquals(BbcWorkEnqueue.Accepted, coordinator.submitConsentWrite(1L, 1L) {})
+        testScheduler.runCurrent() // consent write holds the writer
+        assertEquals(BbcWorkEnqueue.Accepted,
+            coordinator.submitConsentRead(onCoalesced = { firstReadCoalesced = true }) {
+                firstReadResult = it
+            })
+        assertEquals("the second read replaces only the first read",
+            BbcWorkEnqueue.ReplacedOlder, coordinator.submitConsentRead(onResult = {
+                secondReadResult = it
+            }))
+        assertEquals("a read never displaces user work",
+            BbcWorkEnqueue.Accepted, coordinator.submit(2L, false) {})
+
+        gate.complete(Unit)
+        testScheduler.advanceUntilIdle()
+
+        assertTrue(firstReadCoalesced)
+        assertNull(firstReadResult)
+        assertTrue("the surviving read must run", secondReadResult != null)
+        assertEquals(listOf(1L), reads)
+        assertEquals("OFF still ran behind the coalesced reads", listOf(false), sink.commits)
+    }
+
+    /**
+     * Re-review P1-A: a consent grant already superseded before the consumer
+     * drains its slot must be SKIPPED before the store seam is entered. No
+     * optin/marker write, and the enqueuing caller gets an honest non-granting
+     * outcome instead of a fabricated Confirmed/Unknown.
+     */
+    @Test
+    fun supersededConsentWrite_isSkippedBeforeAnyStoreWrite() = runTest {
+        val sink = Sink(initial = false)
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        var consentCalls = 0
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+        val coordinator = splitLaneCoordinator(
+            sink, holder,
+            consentCommit = { consentCalls++; BbcWriteOutcome.Confirmed(true) },
+        )
+
+        val grantSeq = holder.startConsentIntent()
+        holder.supersedeActiveIntent() // OFF/cancel arrives before the drain
+        assertEquals(BbcWorkEnqueue.Accepted,
+            coordinator.submitConsentWrite(grantSeq, 1L, onResult = { outcomes.add(it) }))
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("no superseded grant may enter the consent store", 0, consentCalls)
+        assertEquals(listOf<BbcWriteOutcome>(BbcWriteOutcome.Skipped), outcomes)
+        assertEquals(0, sink.commits.size)
+        assertFalse(holder.currentState() is BbcActivationConsentState.Granted)
+    }
+
+    /**
+     * PR #90 Phase 3 (R3-06a/E2): the authoritative effect read is a dedicated
+     * lane on the app IO consumer. It seeds the row provisionally, never
+     * Confirmed, never advances the write fence, and never enqueues a commit.
+     * Reads coalesce with reads only.
+     */
+    @Test
+    fun effectRead_runsOnIoLaneSeedsProvisionalNeverConfirms() = runTest {
+        val sink = Sink(initial = false)
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        val state = BbcToggleRuntimeState(sequence = holder.sequence) // production-neutral seed
+        var reads = 0
+        val coordinator = splitLaneCoordinator(
+            sink, holder, state = state,
+            effectRead = { reads++; BbcEffectReadResult(BbcRuntimePrefValue.FALSE) },
+        )
+
+        assertEquals(BbcWorkEnqueue.Accepted, coordinator.submitEffectRead())
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(1, reads)
+        assertEquals(BbcEffectStatus.ProvisionalRead(false), state.effectStatus.value)
+        assertNull("a read is not a Confirmed write outcome", state.confirmedOrUnknown)
+        assertTrue("a read must never drive an effect commit", sink.commits.isEmpty())
+        assertEquals(0L, state.latestSequence())
+
+        var firstCoalesced = false
+        assertEquals(BbcWorkEnqueue.Accepted,
+            coordinator.submitEffectRead(onCoalesced = { firstCoalesced = true }))
+        assertEquals("a newer read replaces only the older read",
+            BbcWorkEnqueue.ReplacedOlder, coordinator.submitEffectRead())
+        testScheduler.advanceUntilIdle()
+        assertTrue(firstCoalesced)
+        assertEquals(2, reads) // only the surviving read ran
+        assertEquals(BbcEffectStatus.ProvisionalRead(false), state.effectStatus.value)
+    }
+
+    /**
+     * F-02 (NF-2): a retry enqueue that is REJECTED (wake lane closed) must
+     * not consume the once-per-generation retry claim. The claim is recorded
+     * only after [BbcToggleCoordinator.submitEffectRead] is really admitted;
+     * otherwise a dead lane would permanently suppress the retry this
+     * generation still needs.
+     */
+    @Test
+    fun rejectedEffectReadRetryDoesNotConsumeGenerationClaim() = runTest {
+        val sequence = AtomicLong(0L)
+        val holder = BbcActivationConsentHolder(sequence)
+        val runtime = BbcToggleRuntimeState(sequence = sequence)
+        val dead = BbcConsentSessionIdentity(1L, Any(), Any())
+        val current = BbcConsentSessionIdentity(2L, Any(), Any())
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        var calls = 0
+        lateinit var coordinator: BbcToggleCoordinator
+        coordinator = BbcToggleCoordinator(
+            scope = appScope, state = runtime,
+            commit = { BbcWriteOutcome.Confirmed(it) }, io = dispatcher,
+            currentSession = { current },
+            effectRead = {
+                calls++
+                // The original read is already on the lane; close the wake lane
+                // so the automatic retry's enqueue is Rejected.
+                closeLane(coordinator, "wake")
+                BbcEffectReadResult(BbcRuntimePrefValue.FALSE, dead)
+            },
+            consentHolder = holder,
+        )
+
+        coordinator.submitEffectRead()
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("only the original read ran; the rejected retry must not execute", 1, calls)
+        val field = BbcToggleCoordinator::class.java.getDeclaredField("effectReadRetriedGeneration")
+        field.isAccessible = true
+        assertEquals(
+            "a rejected retry enqueue must NOT claim the generation",
+            -1L,
+            field.getLong(coordinator),
+        )
+    }
+
+    // --- Phase 2 fixer (BLOCKING 4): never promise work to a dead consumer ---
+
+    @Test
+    fun deadConsumer_neverReportsAcceptedAndNeverRunsWork() = runTest {
+        val sink = Sink(initial = false)
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = BbcToggleRuntimeState(initialConfirmed = false),
+            commit = { sink.commit(it) }, io = dispatcher,
+        )
+        testScheduler.runCurrent()
+        assertTrue("consumer must be alive before cancellation", coordinator.isConsumerActive())
+        appScope.cancel()
+        testScheduler.runCurrent()
+        assertFalse("consumer must be dead after app-scope cancellation", coordinator.isConsumerActive())
+
+        var toggleResult: BbcWriteOutcome? = null
+        var toggleReplaced = false
+        var consentResult: BbcWriteOutcome? = null
+        var consentReplaced = false
+        var readResult: BbcConsentAuthoritativeRead? = null
+        var readCoalesced = false
+        assertEquals("a dead consumer cannot accept a toggle", BbcWorkEnqueue.Rejected,
+            coordinator.submit(1L, false, onReplaced = { toggleReplaced = true },
+                onResult = { toggleResult = it }))
+        assertEquals("a dead consumer cannot accept a consent write", BbcWorkEnqueue.Rejected,
+            coordinator.submitConsentWrite(2L, 1L, onReplaced = { consentReplaced = true },
+                onResult = { consentResult = it }))
+        assertEquals("a dead consumer cannot accept a read", BbcWorkEnqueue.Rejected,
+            coordinator.submitConsentRead(onCoalesced = { readCoalesced = true },
+                onResult = { readResult = it }))
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(0, sink.commits.size)
+        assertNull("a rejected toggle must get no outcome", toggleResult)
+        assertNull("a rejected consent write must get no outcome", consentResult)
+        assertNull("a rejected read must get no result", readResult)
+        assertFalse("nothing was displaced, so no replaced callback may fire", toggleReplaced)
+        assertFalse(consentReplaced)
+        assertFalse(readCoalesced)
+    }
+
+    @Test
+    fun commitCancellationWhileAppScopeAlive_mapsToUnknownAndKeepsConsumer() = runTest {
+        var commitCalls = 0
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = BbcToggleRuntimeState(initialConfirmed = false),
+            commit = { commitCalls++; throw CancellationException("seam interrupted") },
+            io = dispatcher,
+        )
+        assertEquals(BbcWorkEnqueue.Accepted, coordinator.submit(1L, false, onResult = { outcomes.add(it) }))
+        testScheduler.advanceUntilIdle()
+        assertEquals("a commit CancellationException is not an app-scope shutdown",
+            listOf(BbcWriteOutcome.Unknown), outcomes)
+        assertTrue("the single app-lifetime consumer must survive", coordinator.isConsumerActive())
+
+        assertEquals(BbcWorkEnqueue.Accepted, coordinator.submit(2L, true, onResult = { outcomes.add(it) }))
+        testScheduler.advanceUntilIdle()
+        assertEquals("a second submit must still run on the same consumer", 2, commitCalls)
+    }
+
+    @Test
+    fun consentCommitCancellationWhileAppScopeAlive_installsFenceNotCrash() = runTest {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope,
+            state = BbcToggleRuntimeState(initialConfirmed = false, sequence = holder.sequence),
+            commit = { BbcWriteOutcome.Confirmed(it) }, io = dispatcher,
+            consentCommit = { throw CancellationException("binder interrupted") },
+            consentHolder = holder,
+        )
+        assertEquals(BbcWorkEnqueue.Accepted,
+            coordinator.submitConsentWrite(1L, 1L, onResult = { outcomes.add(it) }))
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(BbcWriteOutcome.Unknown), outcomes)
+        assertEquals(BbcActivationConsentState.Unknown, holder.currentState())
+        assertTrue(coordinator.isConsumerActive())
+    }
+
+    /**
+     * Regression: a toggle whose commit was skipped before touching any store
+     * must leave the app-scoped effect holder untouched — no fence advance, no
+     * erasure of a prior Confirmed(true), no Unknown status emission — while the
+     * enqueuing caller still receives the honest Skipped outcome.
+     */
+    @Test
+    fun skippedToggleOutcome_leavesHolderUntouchedButStillCallsBack() = runTest {
+        val state = BbcToggleRuntimeState(initialConfirmed = true)
+        assertTrue(state.mark(BbcWriteOutcome.Confirmed(true), 1L))
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        var commitOutcome: BbcWriteOutcome = BbcWriteOutcome.Skipped
+        val commits = mutableListOf<Boolean>()
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = state,
+            commit = { value -> commits.add(value); commitOutcome },
+            io = dispatcher,
+        )
+
+        assertEquals(BbcWorkEnqueue.Accepted,
+            coordinator.submit(2L, false, onResult = { outcomes.add(it) }))
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(listOf(false), commits)
+        assertEquals(listOf<BbcWriteOutcome>(BbcWriteOutcome.Skipped), outcomes)
+        assertEquals("no durable key was touched: prior confirmation survives",
+            true, state.confirmedOrUnknown)
+        assertEquals("Skipped must never emit an Unknown effect status",
+            BbcEffectStatus.Confirmed(true), state.effectStatus.value)
+
+        // Fence probe: Skipped did not advance state to seq2, so a real Confirmed
+        // at that same sequence must still apply.
+        commitOutcome = BbcWriteOutcome.Confirmed(false)
+        assertEquals(BbcWorkEnqueue.Accepted,
+            coordinator.submit(2L, false, onResult = { outcomes.add(it) }))
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(false, false), commits)
+        assertEquals(
+            listOf<BbcWriteOutcome>(BbcWriteOutcome.Skipped, BbcWriteOutcome.Confirmed(false)),
+            outcomes,
+        )
+        assertEquals(false, state.confirmedOrUnknown)
+    }
+
     @Test
     fun unknownNeverSyncsCheckboxAndStaysAtIntent() = runBlocking {
         val io = newIoDispatcher()
@@ -953,7 +1720,7 @@ class BbcToggleConcurrencyTest {
             val freshSeq = state.nextSequence()
             assertEquals(1L, staleSeq)
             assertEquals(2L, freshSeq)
-            val staleCallbackCalls = AtomicInteger(0)
+            val staleOutcome = CompletableDeferred<BbcWriteOutcome>()
             val freshCallbackCalls = AtomicInteger(0)
 
             coordinator.submitWithExplicitSequenceForTests(freshSeq, true) { freshCallbackCalls.incrementAndGet() }
@@ -961,7 +1728,7 @@ class BbcToggleConcurrencyTest {
 
             val submitReturned = CountDownLatch(1)
             submitter.execute {
-                coordinator.submitWithExplicitSequenceForTests(staleSeq, false) { staleCallbackCalls.incrementAndGet() }
+                coordinator.submitWithExplicitSequenceForTests(staleSeq, false) { staleOutcome.complete(it) }
                 submitReturned.countDown()
             }
             check(submitReturned.await(5, TimeUnit.SECONDS))
@@ -978,7 +1745,12 @@ class BbcToggleConcurrencyTest {
             assertEquals("only the newer value may reach the store",
                 listOf("start:true", "end:true"), sink.snapshot())
             assertEquals(1, freshCallbackCalls.get())
-            assertEquals("stale write must never notify its caller", 0, staleCallbackCalls.get())
+            // T-03: await the callback instead of racing the skippedWrites spin.
+            assertEquals(
+                "stale write must be reported as Skipped, never left silent",
+                BbcWriteOutcome.Skipped,
+                withTimeout(5_000L) { staleOutcome.await() },
+            )
             assertEquals(
                 "older sequence must be rejected BEFORE commit()",
                 1, coordinator.skippedWrites(),
@@ -1207,7 +1979,7 @@ class BbcToggleConcurrencyTest {
 
             c.onToggle(true) // seq 3: forced Unknown -> newest Unknown must be reported
             assertEquals("newest Unknown result must not be dropped", 1, log.unknown)
-            assertEquals(1, log.failures)
+            assertEquals("DOC-F09: onUnknown wins over onFailed", 0, log.failures)
             assertEquals("Unknown must never advance lastGood", false, c.currentLastGood())
             assertEquals(3L, coordinator.latestSequence())
             c.dispose()
@@ -1215,6 +1987,118 @@ class BbcToggleConcurrencyTest {
             c.dispose()
             appScope.cancel()
         }
+    }
+
+    /**
+     * N-02: the intent must be recorded BEFORE the wake. Under an inline
+     * (Unconfined) consumer the work runs inside `wake.trySend`, so a commit
+     * that reads the app-scoped intent must already see it; recording after the
+     * wake would make the very intent being committed invisible.
+     */
+    @Test
+    fun inlineConsumer_observesRecordedIntentBeforeCommit() = runTest {
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val state = BbcToggleRuntimeState(initialConfirmed = false)
+        val seen = mutableListOf<Boolean?>()
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope,
+            state = state,
+            commit = { value ->
+                seen.add(state.latestIntentProjectedValue())
+                BbcWriteOutcome.Confirmed(value)
+            },
+            io = Dispatchers.Unconfined,
+        )
+        try {
+            val seq = coordinator.submit(true) {}
+            assertTrue(seq > 0L)
+            assertEquals(
+                "the intent must be visible to the inline consumer that commits it",
+                listOf<Boolean?>(true), seen,
+            )
+        } finally {
+            appScope.cancel()
+        }
+    }
+
+    /**
+     * F-02(2): the intent is recorded only after `writes.trySend` succeeded.
+     * With the writer lane closed right after the sequence mint, the submit is
+     * rejected and must leave NO phantom "latest intent" behind.
+     */
+    @Test
+    fun atomicSubmit_writerClosedAfterMint_recordsNoPhantomIntent() = runTest {
+        val sink = Sink(initial = false)
+        val state = BbcToggleRuntimeState(initialConfirmed = false)
+        val coordinator = testCoordinator(sink, state)
+        coordinator.afterBbcSequenceAllocatedForTests = { closeLane(coordinator, "writes") }
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+
+        val seq = coordinator.submit(true) { outcomes.add(it) }
+
+        assertEquals(BbcToggleCoordinator.REJECTED_SEQUENCE, seq)
+        assertEquals(listOf<BbcWriteOutcome>(BbcWriteOutcome.Skipped), outcomes)
+        assertNull(
+            "work that never entered the lane must not leave a phantom intent",
+            state.latestIntentProjectedValue(),
+        )
+        assertEquals(0L, coordinator.admittedHighWater())
+    }
+
+    /**
+     * N-01: after `writes.trySend` succeeded the work is ADMITTED even if the
+     * CONFLATED wake cannot be signalled (it is never closed in production).
+     * The caller must get the minted sequence and the high-water must move;
+     * reporting rejected would lie about a queued write.
+     */
+    @Test
+    fun atomicSubmit_wakeClosedAfterAdmission_reportsAdmitted() = runTest {
+        val sink = Sink(initial = false)
+        val state = BbcToggleRuntimeState(initialConfirmed = false)
+        val coordinator = testCoordinator(sink, state)
+        coordinator.afterBbcSequenceAllocatedForTests = { closeLane(coordinator, "wake") }
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+
+        val seq = coordinator.submit(true) { outcomes.add(it) }
+
+        assertTrue("the work was admitted to writes, so a sequence must be returned", seq > 0L)
+        assertEquals(seq, coordinator.admittedHighWater())
+        assertEquals(true, state.latestIntentProjectedValue())
+        assertTrue("no rejection callback for an admitted work", outcomes.isEmpty())
+    }
+
+    /**
+     * F-02(3): a rejected atomic submit (dead writer lane) must not store its
+     * -1 sentinel as the last submitted sequence. If it did, `== 0L` would stop
+     * meaning "this dialog issued no tap" and an inherited Confirmed could
+     * never sync the rebuilt CheckBox again.
+     */
+    @Test
+    fun rejectedAtomicSubmit_keepsInheritedConfirmedSyncEnabled() = runTest {
+        val sink = Sink(initial = false)
+        val coordinator = testCoordinator(sink, BbcToggleRuntimeState(initialConfirmed = false))
+        val log = UiLog()
+        val statuses = StatusLog()
+        val c = uiController(coordinator, initial = false, log = log, statusLog = statuses)
+        testScheduler.runCurrent() // subscribe/replay
+        closeLane(coordinator, "writes")
+
+        c.onToggle(true) // rejected: no sequence is admitted
+        testScheduler.advanceUntilIdle()
+
+        // An inherited Confirmed for the OPPOSITE value now arrives; the
+        // rejected tap must not have disabled the F03 sync.
+        assertTrue(coordinator.state.mark(
+            BbcWriteOutcome.Confirmed(false), coordinator.state.nextSequence(),
+        ))
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("statuses", listOf<BbcEffectStatus>(
+            BbcEffectStatus.Provisional, BbcEffectStatus.Confirmed(false),
+        ), statuses.snapshot())
+        assertEquals("the inherited Confirmed must still sync the CheckBox",
+            listOf(false), log.restored)
+        c.dispose()
     }
 
     // --- Source shape: the controller must not split allocation from enqueue --
@@ -1272,10 +2156,220 @@ class BbcToggleConcurrencyTest {
         // trySend() must fail this test.
         val coordinatorSrc = prodSource("BbcToggleCoordinator.kt").readText()
         val atomicSubmit = functionBlock(coordinatorSrc, "fun submit(value: Boolean")
-        val critical = functionBlock(atomicSubmit, "synchronized(enqueueLock)")
+        val critical = functionBlock(atomicSubmit, "synchronized(writerLock)")
         assertTrue("enqueue must share the lock with allocation",
             critical.contains("writes.trySend("))
         assertTrue("allocation must be inside the lock",
             critical.contains("state.nextSequence()"))
+    }
+
+    /**
+     * R5-03 (P1): a rebind between the consent grant and the phase-2 enable must
+     * not let the OLD session's result certify the NEW session or write ON to
+     * the new prefs. The enable carries its authorizing session and is rejected
+     * at execution time. A user OFF has no authorizer and is still committed
+     * against the CURRENT session (highest priority).
+     */
+    @Test
+    fun rebindBeforeEnable_oldSessionCannotWriteOn_newSessionStillAcceptsOff() = runTest {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        val oldPrefs = Any()
+        val newPrefs = Any()
+        val s1 = BbcConsentSessionIdentity(1L, Any(), oldPrefs)
+        val s2 = BbcConsentSessionIdentity(2L, Any(), newPrefs)
+        var current: BbcConsentSessionIdentity = s1
+        val commits = Collections.synchronizedList(
+            mutableListOf<Pair<Boolean, BbcConsentSessionIdentity?>>(),
+        )
+        val sink = Sink(initial = false)
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val minted = CompletableDeferred<Long>()
+        val release = CompletableDeferred<Unit>()
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope,
+            state = BbcToggleRuntimeState(initialConfirmed = false, sequence = holder.sequence),
+            commit = { sink.commit(it) }, io = dispatcher,
+            consentCommitAt = { generation ->
+                BbcConsentWriteResult(BbcWriteOutcome.Confirmed(true), generation, s1)
+            },
+            commitWithSession = { value, session ->
+                commits.add(value to session)
+                BbcRuntimeWriteResult(sink.commit(value), current)
+            },
+            currentSession = { current },
+            consentHolder = holder,
+        )
+        coordinator.effectSequenceMintHook = { seq ->
+            minted.complete(seq)
+            release.await()
+        }
+
+        val grant = holder.startConsentIntent()
+        holder.notePendingEnable(grant, 1L)
+        coordinator.submitConsentWrite(grant, 1L, onResult = {})
+        testScheduler.advanceUntilIdle()
+        assertTrue("the enable must be parked after its sequence mint", minted.isCompleted)
+
+        // Rebind BEFORE the enable commit executes. Its authorizing session S1
+        // is no longer current; S2's prefs must never receive the stale ON.
+        current = s2
+        holder.onServiceGenerationChanged(2L)
+        release.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        assertTrue("a stale authorizing session must never write ON",
+            commits.none { it.first })
+        assertFalse("the new prefs instance received no ON", sink.persisted)
+
+        // User OFF is highest priority: no authorizer, always on the CURRENT
+        // session, even though the grant's session was invalidated.
+        coordinator.submit(holder.nextIntentSequence(), false, onResult = {})
+        testScheduler.advanceUntilIdle()
+        assertEquals("only the user OFF reached the store", listOf(false), commits.map { it.first })
+        assertNull("OFF must not carry a stale authorizing session", commits.single().second)
+        assertEquals(false, sink.persisted)
+        assertFalse("the stale grant must never have been certified on S2",
+            holder.currentState() is BbcActivationConsentState.Granted)
+    }
+
+    /**
+     * R7-02: an ordinary user ON (atomic 2-arg submit) captures the holder's
+     * authorizing session inside writerLock. Switching the current session
+     * and bumping the holder generation before dequeue must gate the ON to
+     * Unknown WITHOUT calling commitWithSession(true, ...) — the commit seam
+     * must never see a true write for the dead authorization.
+     */
+    @Test
+    fun ordinaryOnQueuedBeforeRebind_neverCommitsTrue() = runTest {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val s2 = BbcConsentSessionIdentity(2L, Any(), Any())
+        var current: BbcConsentSessionIdentity = s1
+        // A stamped authoritative read authorizes gen1 and stamps s1.
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L,
+                optIn = BbcOptInValue.TRUE,
+                classification = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+                migrated = null,
+                legacyRuntimeEnabled = false,
+                session = s1,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+        assertSame(s1, holder.captureOnAuthorization())
+
+        val commits = Collections.synchronizedList(
+            mutableListOf<Pair<Boolean, BbcConsentSessionIdentity?>>(),
+        )
+        val sink = Sink(initial = false)
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val state = BbcToggleRuntimeState(initialConfirmed = false, sequence = holder.sequence)
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope,
+            state = state,
+            commit = { sink.commit(it) }, io = dispatcher,
+            commitWithSession = { value, session ->
+                commits.add(value to session)
+                BbcRuntimeWriteResult(sink.commit(value), current)
+            },
+            currentSession = { current },
+            consentHolder = holder,
+            ordinaryOnAuthorizer = { holder.captureOnAuthorization() },
+        )
+
+        val outcomes = mutableListOf<BbcWriteOutcome>()
+        val seq = coordinator.submit(true) { outcomes.add(it) }
+        assertTrue(seq > 0L)
+        // Scheduler NOT advanced: the ON is still parked in the lane.
+
+        // Rebind before dequeue: new current session + holder generation bump.
+        current = s2
+        holder.onServiceGenerationChanged(2L)
+        assertNull(holder.captureOnAuthorization())
+
+        testScheduler.advanceUntilIdle()
+
+        assertTrue(
+            "commitWithSession must never be called with true for the dead authorization",
+            commits.none { it.first },
+        )
+        assertEquals(
+            "the blocked ordinary ON is delivered exactly once as Unknown",
+            listOf<BbcWriteOutcome>(BbcWriteOutcome.Unknown), outcomes,
+        )
+        assertFalse(state.effectStatus.value is BbcEffectStatus.Confirmed &&
+            (state.effectStatus.value as BbcEffectStatus.Confirmed).value)
+        assertFalse(state.appliedConfirmedValue() == true)
+        assertFalse(sink.persisted)
+        // R7-02 round 2: the gated Unknown is stamped with the CURRENT (gen2)
+        // session, not rolled back to the dead gen1 authorizer.
+        assertEquals(2L, state.appliedSession()?.generation)
+        assertTrue(s2 isSameSession state.appliedSession())
+    }
+
+    // --- R6-01: admission fence and atomic-submit liveness -------------------
+
+    /**
+     * S1-3: a write dropped by the pre-commit ADMISSION fence is not silent. It
+     * never reaches disk, but its caller receives Skipped.
+     */
+    @Test
+    fun fencedWriteReceivesSkippedCallback() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val sink = Sink(initial = false)
+        val state = BbcToggleRuntimeState(initialConfirmed = false)
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = state, commit = { sink.commit(it) }, io = dispatcher,
+        )
+        val staleOutcomes = mutableListOf<BbcWriteOutcome>()
+        val staleSeq = state.nextSequence()
+        assertEquals(
+            BbcWorkEnqueue.Accepted,
+            coordinator.submit(staleSeq, false, onResult = { staleOutcomes.add(it) }),
+        )
+        val freshSeq = coordinator.submit(true) {}
+        assertEquals("the atomic submit is newer", 2L, freshSeq)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(
+            "the fenced write must report Skipped, never vanish",
+            listOf<BbcWriteOutcome>(BbcWriteOutcome.Skipped), staleOutcomes,
+        )
+        assertEquals("the fenced OFF must never reach disk", listOf(true), sink.commits)
+        assertEquals(1, coordinator.skippedWrites())
+    }
+
+    /** S1-4: a dead consumer must not be reported as an accepted atomic submit. */
+    @Test
+    fun atomicSubmitOnDeadConsumerDoesNotClaimAccepted() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val commits = mutableListOf<Boolean>()
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = BbcToggleRuntimeState(initialConfirmed = false),
+            commit = { commits.add(it); BbcWriteOutcome.Confirmed(it) }, io = dispatcher,
+        )
+        testScheduler.runCurrent()
+        appScope.cancel()
+        testScheduler.runCurrent()
+        assertFalse(coordinator.isConsumerActive())
+
+        var outcome: BbcWriteOutcome? = null
+        val seq = coordinator.submit(false) { outcome = it }
+        assertEquals(BbcToggleCoordinator.REJECTED_SEQUENCE, seq)
+        assertEquals("a rejected submit reports Skipped, not silence",
+            BbcWriteOutcome.Skipped, outcome)
+        testScheduler.advanceUntilIdle()
+        assertTrue(commits.isEmpty())
+        assertEquals("a rejected submit must not burn an allocator sequence",
+            0L, coordinator.latestSequence())
     }
 }

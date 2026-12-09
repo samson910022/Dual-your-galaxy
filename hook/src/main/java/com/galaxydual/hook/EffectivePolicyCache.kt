@@ -85,9 +85,10 @@ class EffectivePolicyCache(
     @Volatile
     private var lastFailureMs: Long? = null
 
-    // Phase 4: hot-path lock-free IO generation. Bumped only by invalidate()
-    // so an in-flight read started before an explicit invalidation is
-    // discarded on submit (loser drops) instead of resurrecting stale state.
+    // Phase 4: hot-path lock-free IO generation. Bumped by invalidateLocked()
+    // only (public invalidate() and the SEC-F3 closed-gate discard), so an
+    // in-flight read started before either signal is discarded on submit
+    // (loser drops) instead of resurrecting stale state.
     // TTL expiry does NOT bump: a pre-expiry in-flight read already did a
     // fresh read and may satisfy the expiry.
     private var generation = 0L
@@ -110,6 +111,20 @@ class EffectivePolicyCache(
     // completion and cannot publish stale/unproven state after recovery even
     // though [generation] did not change.
     private var clockEpoch = 0L
+
+    // Gate-closure fence (R7-04). Bumped ONLY by discardForClosedGateLocked()
+    // — never by plain invalidate() or clock distrust. The healthy getBbc()
+    // arm captures this epoch BEFORE calling bbcGateOpen() outside [lock]
+    // and re-checks it under [lock] before probe/claim, so a thread that
+    // observed OPEN and then paused pre-claim loses to a concurrent
+    // closed-gate discard instead of claiming under the post-discard
+    // generation and repopulating sticky. Plain invalidate() stays
+    // freshness-only (no bump): a pre-claim thread then re-reads fresh.
+    // Clock distrust does not bump it: the clock arms make no claim and
+    // publish nothing, and a pre-claim thread re-probes with a fresh
+    // trusted sample under [lock] before any read it starts; claimed
+    // readers are already fenced by [clockEpoch]/[generation].
+    private var gateClosureEpoch = 0L
 
     // Follower grace (Phase3 herd fix, Phase7 budget-aware): a follower that
     // arrives while a leader read is in flight waits briefly on [lock], then
@@ -352,7 +367,10 @@ class EffectivePolicyCache(
     // (after either order of clock distrust + invalidate()), while no old
     // version/replay window is reopened. This evidence is process-local and
     // in-memory only: it is not a device guarantee and carries no remote-clear
-    // SLA. [generation] is untouched (only an explicit invalidate() bumps it).
+    // SLA. [generation] is untouched here (it is bumped by invalidateLocked(),
+    // i.e. an explicit invalidate() or the SEC-F3 closed-gate discard).
+    // [gateClosureEpoch] is likewise untouched: this route makes no claim
+    // and publishes nothing, so there is no pre-claim OPEN to fence.
     // Exactly-once accounting: one sticky expiry (iff a sticky existed), one
     // sticky fallback, one Unknown, one once-per-process clock-free log. No
     // reader or version gate runs; a single call returns immediately so no arm
@@ -385,6 +403,27 @@ class EffectivePolicyCache(
         // bypass), so this path uses its own CLOCK-FREE diagnostic line.
         if (hadSticky) noteUntrustedClockDiscard() else noteBbcFallback("clock-no-sticky")
         return BbcPolicy.Unknown(emptySet())
+    }
+
+    // R5-01: EXPLICIT entry-clock-untrusted fail-closed route for the caller
+    // that observed an untrusted clock BEFORE entering getBbc(). It makes NO
+    // clock-based DECISION: the cache's own sample is a DIFFERENT observation
+    // (healthy / skewed / throwing) and MUST NOT decide whether this entry
+    // distrust is honored. (The shared locked helper's only nowMs() touch is a
+    // best-effort throttled diagnostic line; it never affects the result.)
+    // In particular it never reaches the
+    // gate-provider / probeCachedLocked() path, so no cached Good, sticky or
+    // policy-reader result can be laundered into a serve without a successful
+    // coherent consent/opt-out read.
+    //
+    // Effects are exactly those of an in-call clock distrust (the same locked
+    // linearization point): drop sticky, invalidate freshness + cooldown, bump
+    // clockEpoch (fence in-flight reads), release the flight claim, wake
+    // followers, and return Unknown(emptySet()) — with zero reader calls, zero
+    // merge and canonical/version evidence retained. getBbc()'s own
+    // mid-call/sampled-clock behavior is deliberately untouched.
+    fun failClosedEntryClockUntrusted(): BbcPolicy = synchronized(lock) {
+        failClosedUntrustedClockLocked()
     }
 
     // R4: a single under-lock probe for every cached/sticky return decision in
@@ -1137,10 +1176,21 @@ class EffectivePolicyCache(
     // in-flight read from publishing after recovery. Version evidence is kept.
     // Every cached/sticky return goes through probeCachedLocked() with a FRESH
     // trusted sample (R4); now0 only anchors elapsed/deadline arithmetic.
-    // Gate-closed short-circuits to Cleared(-1) with zero IPC/state (BBC
-    // injection disabled => empty, no Unknown log). N06(b): the gate is a LAZY
+    // Gate-closed short-circuits to Cleared(-1) with zero IPC/reader work
+    // (BBC injection disabled => empty, no Unknown log). SEC-F3: an explicit
+    // gate closure is also an explicit opt-out, so it discards the sticky
+    // last-good (and cached freshness, fencing in-flight reads through
+    // invalidateLocked) before returning. Otherwise a snapshot from before the
+    // opt-out could re-attach already-removed packages on the first failed
+    // read after the gate reopens. This discard is driven by the GATE, never
+    // by clock distrust: the clock is not sampled on this arm and no
+    // clock-untrusted counters/log are emitted. N06(b): the gate is a LAZY
     // provider evaluated after now0 so a slow read is charged to the same
-    // bounded 50ms deadline budget.
+    // bounded 50ms deadline budget. R7-04: the healthy arm captures
+    // [gateClosureEpoch] before that provider call (outside [lock]) and
+    // re-checks it under [lock] before probe/claim, so a concurrent closure
+    // during a slow/paused provider fences this call to Cleared(-1) with no
+    // reader/publish; plain invalidate() does not bump the epoch.
     fun getBbc(
         seed: Set<String>,
         bbcGateOpen: () -> Boolean = { PolicySource.BBC_AVAILABLE_APPS_INJECTION },
@@ -1156,27 +1206,42 @@ class EffectivePolicyCache(
             // Preserve the gate-closed invariant even when the clock sample is
             // untrusted: re-evaluate the opt-out provider (wrapped, never
             // throws) and still short-circuit to Cleared(-1) with zero reader
-            // calls and no cache/counter changes (the trusted-clock high-water
-            // may advance when the sample itself is healthy). A broken
-            // provider cannot mask the existing clock fallback.
+            // calls. The gate decision precedes any clock-distrust accounting,
+            // so a closed gate is never reported as a clock fault. A broken
+            // provider cannot mask the existing clock fallback. No closure
+            // epoch is captured here: this arm never claims or publishes
+            // (closed -> discard, open/throw -> clock fail-closed), so a
+            // concurrent closure cannot be laundered into a read by it.
             val gateClosed = try {
                 !bbcGateOpen()
             } catch (_: Throwable) {
                 false
             }
-            if (gateClosed) return BbcPolicy.Cleared(-1L)
+            if (gateClosed) return discardForClosedGate()
             return synchronized(lock) { failClosedUntrustedClockLocked() }
         }
         // N06(b): gate read happens AFTER now0/deadline sampling, inside the
         // guarded section, so a slow pref read consumes the same deadline
         // budget (visible to the follower elapsed clamp below). Gate-closed
-        // still returns the exact Cleared(-1) sentinel with ZERO reader calls.
-        if (!bbcGateOpen()) return BbcPolicy.Cleared(-1L)
+        // still returns the exact Cleared(-1) sentinel with ZERO reader calls
+        // and discards pre-opt-out sticky state (SEC-F3).
+        // R7-04: capture the closure epoch immediately BEFORE the provider
+        // (brief monitor op only; the provider/binder read stays outside
+        // [lock]). A discard during the provider call bumps the epoch, and
+        // the under-lock re-check below then fences this pre-claim OPEN.
+        val gateEpoch0 = synchronized(lock) { gateClosureEpoch }
+        if (!bbcGateOpen()) return discardForClosedGate()
         val gen0: Long
         val epoch0: Long
         val token0: Long
         var isFollower = false
         synchronized(lock) {
+            // R7-04 pre-claim fence: a closed-gate discard landed while this
+            // call was in (or paused before) the provider. Return the discard
+            // result without probing, claiming, reading or publishing; the
+            // locked helper re-discards (epoch+generation bump, sticky drop)
+            // with the usual Cleared(-1) accounting (no counters/logs).
+            if (gateClosureEpoch != gateEpoch0) return discardForClosedGateLocked()
             // R4: the MAIN cached-return site. A FRESH trusted sample re-checks
             // TTL and validity before any cached Good/Cleared is served; now0
             // is only an elapsed/deadline origin, never TTL/cap evidence.
@@ -1519,7 +1584,24 @@ class EffectivePolicyCache(
         }
     }
 
-    fun invalidate() = synchronized(lock) {
+    // R11: explicit invalidate() revokes FRESHNESS only (cached/valid/TTL/
+    // cooldown). It deliberately leaves lastAcceptedBbcCanonical /
+    // lastAcceptedBbcCanonicalVersion (and the version high-water / cleared
+    // marker) intact so a later trusted, successful same-version same-content
+    // re-read can recover after either order of invalidate + clock distrust.
+    // This is process-local in-memory evidence — no device guarantee, no
+    // remote-clear SLA. The BBC path's sticky last-good also survives an
+    // explicit invalidate until the sticky cap (only a closed effect gate
+    // discards it, see discardForClosedGate). See invalidateLocked for the
+    // actual state changes.
+    fun invalidate() = synchronized(lock) { invalidateLocked() }
+
+    // Freshness revocation shared by the public invalidate() and the SEC-F3
+    // gate-closed discard. MUST be called while holding [lock]. Revokes cached
+    // freshness + cooldown, fences in-flight reads via [generation], releases
+    // the single-flight claim and wakes followers. Version/canonical evidence is
+    // deliberately retained (see invalidate()'s KDoc above).
+    private fun invalidateLocked() {
         valid = false
         // Policy change is an explicit signal, allow immediate retry (reset cooldown).
         lastFailureMs = null
@@ -1527,21 +1609,42 @@ class EffectivePolicyCache(
         // pre-invalidation cached value (fail-closed to seed).
         invalidated = true
         cached = emptySet()
-        // R11: explicit invalidate() revokes FRESHNESS only. It deliberately
-        // leaves lastAcceptedBbcCanonical / lastAcceptedBbcCanonicalVersion (and
-        // the version high-water / cleared marker) intact so a later trusted,
-        // successful same-version same-content re-read can recover after either
-        // order of invalidate + clock distrust. This is process-local in-memory
-        // evidence — no device guarantee, no remote-clear SLA.
         failureLogged = false
         // Stage C: release any in-flight single-flight claim so the next miss
         // elects a fresh leader under the new generation (the stale leader
         // discards via the gen0 != generation loser-drop above). invalidate()
-        // does NOT bump clockEpoch — that fence is clock distrust only.
+        // does NOT bump clockEpoch — that fence is clock distrust only — and
+        // does NOT bump gateClosureEpoch (R7-04, discard path only).
         // Wake all waiting followers immediately via notifyAll().
         inFlightToken = null
         generation++
         notifyFollowers()
+    }
+
+    // SEC-F3: the BBC effect gate is authoritatively CLOSED (explicit opt-out,
+    // compile-time switch, or an unreadable coherent consent snapshot). A
+    // closed gate must not leave a pre-closure last-good snapshot behind: after
+    // the gate reopens, a failed read would serve it as sticky and re-attach
+    // packages the App may have removed while the effect was off. Discard
+    // sticky AND cached freshness, and bump the generation so an in-flight
+    // read from before the closure cannot repopulate either. No clock is
+    // sampled here and no clock-distrust counter/log is emitted: this is a
+    // gate signal, not a clock fault. Version/canonical evidence is retained
+    // exactly like invalidate() (replays stay rejected by the monotonic gate).
+    // R7-04: also bump [gateClosureEpoch] so a thread that observed OPEN and
+    // paused pre-claim (outside [lock], before capturing gen0) loses at its
+    // under-lock re-check instead of claiming under the new generation.
+    private fun discardForClosedGate(): BbcPolicy = synchronized(lock) {
+        discardForClosedGateLocked()
+    }
+
+    // MUST be called while holding [lock].
+    private fun discardForClosedGateLocked(): BbcPolicy {
+        gateClosureEpoch++
+        invalidateLocked()
+        lastGoodSticky = null
+        lastGoodStickyAtMs = 0L
+        return BbcPolicy.Cleared(-1L)
     }
 
     // True only while a good value is cached; used by the reader to rate-limit

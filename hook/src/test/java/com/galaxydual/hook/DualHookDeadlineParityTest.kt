@@ -199,7 +199,9 @@ class DualHookDeadlineParityTest {
             notCapableIdx < prefsGateIdx,
         )
         val varRemIdx = indexOfOrFail("var rem = remainingMs()")
-        val capableIdx = indexOfOrFail("val capable =")
+        // Specific to the shared policyRead() body: a bare "val capable =" now
+        // also occurs in readWithinSharedBudget() earlier in the file.
+        val capableIdx = indexOfOrFail("val capable = isRemoteCapable(capTimeout)")
         assertTrue(
             "DualHook.kt drifted: the remaining budget must be sampled " +
                 "(var rem = remainingMs()) before the capability probe runs " +
@@ -222,6 +224,58 @@ class DualHookDeadlineParityTest {
                 "(one per deadline-skip arm — capability and prefs); a different count means the " +
                 "skip-arm shape drifted and EffectivePolicyDeadlineTest's mirror can no longer be trusted",
             exhaustedOccurrences == 2,
+        )
+
+        // --- SEC-F6: the versioned BBC policy read must be charged to the
+        // OUTER 50ms basis (the same one that bounds the coherent gate read),
+        // not to a fresh clock sampled inside the reader. The behavioral
+        // discriminator lives in BbcSharedDeadlineTest; this text pin guards
+        // the production wiring the pure helper test cannot see.
+        indexOfOrFail("policyReadBbcVersioned(::remainingBudget)")
+        val versionedFnIdx = indexOfOrFail(
+            "private fun policyReadBbcVersioned(remainingBudget: () -> Long)",
+        )
+        val propCapIdx = indexOfOrFail("// PROP_CAP_REMOTE probe")
+        assertTrue(
+            "DualHook.kt drifted: policyReadBbcVersioned must be defined before the " +
+                "PROP_CAP_REMOTE probe region marker",
+            versionedFnIdx < propCapIdx,
+        )
+        val versionedFnRegion = text.substring(versionedFnIdx, propCapIdx)
+        assertTrue(
+            "DualHook.kt drifted: policyReadBbcVersioned samples its own clock again; " +
+                "the BBC policy read would get a fresh 50ms budget instead of the outer remaining time",
+            !versionedFnRegion.contains("DeadlineBudget.sampleClock()"),
+        )
+        assertTrue(
+            "DualHook.kt drifted: policyReadBbcVersioned reads the raw clock (nowNanos()); " +
+                "every segment must be charged to the outer remaining budget instead",
+            !versionedFnRegion.contains("nowNanos()"),
+        )
+        assertTrue(
+            "DualHook.kt drifted: policyReadBbcVersioned reads System.nanoTime directly; " +
+                "the segment budget must come only from the outer remainingBudget provider",
+            !versionedFnRegion.contains("System.nanoTime"),
+        )
+        assertTrue(
+            "DualHook.kt drifted: policyReadBbcVersioned references DEFAULT_STALL_BUDGET_MS; " +
+                "the clamp belongs to readWithinSharedBudget, not to this caller",
+            !versionedFnRegion.contains("DEFAULT_STALL_BUDGET_MS"),
+        )
+        val versionedExhausted = Regex(Regex.escape("deadlineExhaustedCount.incrementAndGet()"))
+            .findAll(versionedFnRegion)
+            .count()
+        assertTrue(
+            "DualHook.kt drifted: deadlineExhaustedCount.incrementAndGet() occurs " +
+                "$versionedExhausted time(s) inside policyReadBbcVersioned; exactly 1 is required " +
+                "(the shared-deadline skip arm). A different count means the skip-arm shape drifted " +
+                "and BbcSharedDeadlineTest's accounting mirror can no longer be trusted",
+            versionedExhausted == 1,
+        )
+        assertTrue(
+            "DualHook.kt drifted: policyReadBbcVersioned no longer goes through the " +
+                "shared-deadline helper",
+            versionedFnRegion.contains("readWithinSharedBudget("),
         )
     }
 }

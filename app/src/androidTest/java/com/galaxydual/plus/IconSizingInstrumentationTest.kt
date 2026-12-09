@@ -21,6 +21,9 @@
 //   613f60b7（23013PC75G，density 560／3.5）：單機運行 2/2 PASS（舊 2-test 版，
 //   當時未含 Layer1/2/3）。先前三機並行時真機因屏幕熄滅／process crashed
 //   失敗，單跑＋喚醒後 PASS，屬環境爭用非代碼 bug。
+//   2026-12-09：SM-T870（R52R8001MEE，Android 13，340dpi／density 2.125）：
+//   connectedDebugAndroidTest 60/60 PASS（含本檔 CENTER 負對照 fixture 改為
+//   target*2；此前固定 48px fixture 在此 density 會使負對照失效）。
 //   TODO(matrix)：420dpi（density 2.625，非標準四捨五入對照機）未單獨跑：本檔
 //   一律以 dpPx(dp, 裝置 density) 對拍不同 density 下 dp(24)／dp(36) 的 px
 //   （不寫死 px），預期可移植但僅為預期、未實測，仍屬 TODO。截圖 TODO：仍無
@@ -442,9 +445,13 @@ class IconSizingInstrumentationTest {
         }
     }
 
-    // CENTER 方形 48x48：白底四角 12x12 紅／綠／藍／黃＋中心黑圓 r4，
+    // CENTER 方形 fixture：白底四角 size/4 紅／綠／藍／黃＋中心黑圓，
     // fixture gravity=CENTER（非 FILL），經 snapshot 等比保留四角。
-    // 負對照：direct sizedIcon(fixture,24) 以 CENTER 置中裁切，中央
+    // fixture 尺寸由 expected24Px 推導（source = target*2）：CENTER gravity
+    // 下 bitmap 大於 bounds，四角取樣點必落在角塊外被裁掉。不可固定 48px：
+    // 340dpi（density 2.125）target=51 > 48，bitmap 反而置中留邊，四角取樣
+    // 仍落在色塊內，負對照失效；420dpi target=63 只是邊距剛好使 neg 通過。
+    // 負對照：direct sizedIcon(fixture,24dp) 以 CENTER 置中裁切，中央
     // crop 丟四角，故四角 dominant 必不全成立（若負對照亦全成立則判別無效）。
     // snapshot bounds／bitmap 用 expectedSnapPx（cap 後），sized／fresh(snapshot)
     // 可見、四方（fixture／snapshot／sized／fresh）互異。
@@ -478,10 +485,14 @@ class IconSizingInstrumentationTest {
                     expected36Px = dpPx(EXPECTED_CLONED_ICON_DP, density)
                     expected24Px = dpPx(EXPECTED_SOURCE_ICON_DP, density)
                     expectedSnapPx = clampSnapshotPx(expected36Px, SNAPSHOT_CAP_PX_FOR_TEST)
-                    val srcBmp = createCornerBitmap48x48()
+                    // source = target*2：CENTER 置中後 bitmap 左右各溢出 target/2，
+                    // 取樣點 target/8 的 bitmap 座標為 5*target/8 > size/4 角塊，
+                    // 任何 density 下負對照都必然丟四角（不再依賴邊距巧合）。
+                    val fixtureSizePx = expected24Px * 2
+                    val srcBmp = createCornerBitmap(fixtureSizePx)
                     val fixture = BitmapDrawable(activity.resources, srcBmp).apply {
                         setGravity(Gravity.CENTER)
-                        setBounds(0, 0, 48, 48)
+                        setBounds(0, 0, fixtureSizePx, fixtureSizePx)
                     }
                     fixtureRef = fixture
                     fixtureHasConstantState = fixture.constantState != null
@@ -845,23 +856,29 @@ class IconSizingInstrumentationTest {
         return bmp
     }
 
-    private fun createCornerBitmap48x48(): Bitmap {
-        val bmp = Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888)
+    // 四角方形 fixture：白底、size/4 四角色塊（TL 紅／TR 綠／BL 藍／BR 黃）、
+    // 中心黑圓 r=size/12。尺寸由呼叫端推導（本檔 dp(24) target*2），使
+    // CENTER gravity 在 target bounds 下取樣點（target/8，bitmap 座標
+    // target/8 + target/2）落在 size/4 角塊之外，不依賴 density 邊距。
+    private fun createCornerBitmap(sizePx: Int): Bitmap {
+        val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         canvas.drawColor(Color.WHITE)
+        val corner = maxOf(1, sizePx / 4).toFloat()
+        val edge = sizePx.toFloat()
         val redPaint = Paint().apply { color = Color.RED }
         val greenPaint = Paint().apply { color = Color.GREEN }
         val bluePaint = Paint().apply { color = Color.BLUE }
         val yellowPaint = Paint().apply { color = Color.YELLOW }
-        canvas.drawRect(0f, 0f, 12f, 12f, redPaint)
-        canvas.drawRect(36f, 0f, 48f, 12f, greenPaint)
-        canvas.drawRect(0f, 36f, 12f, 48f, bluePaint)
-        canvas.drawRect(36f, 36f, 48f, 48f, yellowPaint)
+        canvas.drawRect(0f, 0f, corner, corner, redPaint)
+        canvas.drawRect(edge - corner, 0f, edge, corner, greenPaint)
+        canvas.drawRect(0f, edge - corner, corner, edge, bluePaint)
+        canvas.drawRect(edge - corner, edge - corner, edge, edge, yellowPaint)
         val blackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
             style = Paint.Style.FILL
         }
-        canvas.drawCircle(24f, 24f, 4f, blackPaint)
+        canvas.drawCircle(sizePx / 2f, sizePx / 2f, maxOf(1f, sizePx / 12f), blackPaint)
         return bmp
     }
 
