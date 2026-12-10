@@ -1,7 +1,8 @@
 // MIT License - Original code by Galaxy-Dual-app-Plus contributors. No GPL content.
 //
-// Package-identity migration (v0.1.0-beta.3): fail-closed JVM gate for the
-// applicationId / namespace / version / LSPosed module metadata. Reads repo
+// App identity gate (current target v0.1.0-beta.4; the io.github... identity
+// is unchanged since the beta.3 package-identity migration): fail-closed JVM
+// gate for the applicationId / namespace / version / LSPosed module metadata. Reads repo
 // text only — no Android framework, no Gradle, no device, no CWD assumption.
 package com.galaxydual.plus
 
@@ -14,8 +15,8 @@ import java.io.File
 class ApplicationIdentityTest {
     companion object {
         private const val TARGET_ID = "io.github.samson910022.galaxydualplus"
-        private const val TARGET_VERSION = "0.1.0-beta.3"
-        private const val TARGET_CODE = "4"
+        private const val TARGET_VERSION = "0.1.0-beta.4"
+        private const val TARGET_CODE = "5"
         private const val OLD_ID = "com.galaxydual.plus"
         private const val SCOPE_EXACT = "system\ncom.samsung.android.da.daagent"
         private const val JAVA_INIT_EXACT = "com.galaxydual.hook.DualHook"
@@ -77,7 +78,7 @@ class ApplicationIdentityTest {
     }
 
     @Test
-    fun applicationId_namespace_and_version_match_beta2_target() {
+    fun applicationId_namespace_and_version_match_beta4_target() {
         assertEquals("applicationId", TARGET_ID, gradleString("applicationId"))
         // applicationId-only migration: namespace stays the Kotlin source package
         // so relative manifest component names resolve to the real classes.
