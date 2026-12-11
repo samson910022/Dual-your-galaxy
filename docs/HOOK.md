@@ -158,6 +158,62 @@ JVM 的 `DeoptimizeContractTest` 使用 fake 操作，只驗證無框架依賴�
 `DualHook` 的 framework adapter、LSPosed 執行行為或 ART 內聯效果。
 caller-inline fixture 尚未建立，相關裝置驗證尚未完成；驗收待辦見下。
 
+#### 靜態證據盤點（Tab S7，daagent 3.3.00.0 + framework/services，2026-12-12）
+
+以下僅為 dex 靜態 invoke 盤點結果（2026-12-12 以唯讀方式對 Tab S7 的
+DAAgent 3.3.00.0 `classes.dex`、framework.jar 5 個 dex、services.jar 3 個 dex
+做 disassembly 歸因）。**靜態 invoke 存在 ≠ ART 未內聯**：dexopt/JIT 仍可能已把
+callee 本體內聯進下列任一 caller；是否發生內聯、哪一層持有內聯副本、caller-deopt
+是否有效，執行期 counter 實驗**尚未執行**，本小節不宣稱 ART 內聯已被證明或排除。
+三條調用鏈分述如下（證據等級依各 dex 內可直接數到的 invoke／定義分級；跨 jar 的
+落點結合屬較低一級的靜態推論）：
+
+1. **daagent 內 BBC callee 的兩個直接靜態 caller**：目標為
+   `PmWrapper.getPossibleDualAppPackages(Context)`（定義在外部 BBC library、
+   不在本 APK 內）。
+   - `DualAppActivity#getAvailableApps()：ArrayList` 以 `invoke-static` 直接呼叫
+     目標（UI 可用清單主路徑）；
+   - `DAUtility#getWhiteListPkgs(Z)：ArrayList` 以 `invoke-static` 直接呼叫目標，
+     但僅在參數 `true` 分支（`false` 分支改呼叫 `DualAppDBHelper` 的近名方法
+     `getAllInstalledWhitelistedPackages`，與本目標不同、不得混同）。其已知靜態
+     上游為 `SaWrapper.sendStatusLogForAllDualApps`（日誌路徑，以常數 `true`／`false`
+     各呼叫一次）。
+   - `DualAppActivity#updateDualAppList` **不**直接呼叫目標，僅經
+     `invoke-direct` 呼叫 `getAvailableApps`，屬 2-hop 傳遞候選；其 deopt 價值
+     取決於執行期是否為雙層內聯，靜態無法證明。
+2. **白名單查詢經 Binder Stub 分派**：framework `classes5.dex` 內
+   `ISemDualAppManager$Stub.onTransact`（交易碼 3 分支）對
+   `getAllWhitelistedPackages()：String[]` 有一處 `invoke-virtual`（method ref
+   歸屬型別為 `$Stub`、receiver 為 `this`；交易碼常數與 Proxy 端 `transact` 碼
+   三方互證）。該 invoke 的執行期落點為 services 端子類
+   `DualAppManagerService` 的覆寫（跨 jar 靜態結合，非 framework 單檔可證，
+   更非執行期證據）。客戶端 `SemDualAppManager.getAllWhitelistedPackages`
+   為同簽名 `()String[]` 的 PUBLIC STATIC wrapper，經 `invoke-interface`
+   呼叫介面方法（本地路徑落本地覆寫、跨進程經 Proxy），同進程時
+   `SemDualAppManager.isWhitelistedPackage` 還可經 wrapper 間接抵達
+   （2-hop）。framework 報告將 `onTransact` 列為 Binder 路徑首要候選（L1）、
+   客戶端兩層列為僅本地路徑的條件候選（L2／L3）、Proxy 列陰性對照層、
+   Default 空實作排除——皆為靜態排序，不是填入清單的依據。
+3. **services 內部零 invoke**：`DualAppManagerService#getAllWhitelistedPackages()：String[]`
+   定義於 services.jar `classes.dex`（PUBLIC virtual、空表回 `null`），但
+   services 3 個 dex 內對它的 invoke 參照為 **0**（定義與同類別其他
+   whitelist 方法的 22 處 invoke 分帳，與近名
+   `getAllInstalledWhitelistedPackages()：List` 的 0 處分帳）。正確表述僅為
+   「靜態 caller 不在 services.jar 內」，不得外推為裝置上沒有 caller、不得
+   解讀為 dead code。
+
+處置（本 PR Stage A）：`DualHook.knownCallersFor()` **維持回空**——Binder 路徑
+L1 候選（`ISemDualAppManager$Stub.onTransact`）雖已由靜態證據定位，但在執行期
+counter 實驗證明該層持有內聯副本且 deopt 後計數恢復前，不填入任何方法。
+`BbcInjector.resolveCallers` 則新增 `DAUtility#getWhiteListPkgs(boolean)` 的
+參數簽名解析（`getDeclaredMethod(名, Boolean.TYPE)`，找不到即記 log 略過；
+原 `DualAppActivity` 兩候選的零參規格保留；`installWithCallers` 接線不動），
+其依據僅為上述第 1 條的**靜態呼叫關係**（該 dex 內直接 invoke），不是 ART
+內聯證據。本小節不改變上文任何誠實表述：反內聯效果仍未經實機驗證、
+`deoptimize()` 回 `false` 不解讀為 no-op 或「本來就不需要」、caller-inline
+fixture 仍未建立，執行期實驗（分路徑／分層 counter-only 對照）仍屬待辦，
+須在授權裝置時段另行執行後方可升級任何結論。
+
 #### Caller-side 研究註記（issue #10 Stage1，不改行為）
 - callee-only best-effort 維持現狀：真正的反內聯修正需要 **(a)** 按支援
   ROM／版本辨識已內聯 callee 的 caller（方法或建構子，`Executable`）並對

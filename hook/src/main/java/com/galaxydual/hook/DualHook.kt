@@ -1570,6 +1570,15 @@ class DualHook : XposedModule() {
     // which is exactly the current callee-only best-effort behavior -- no
     // blanket deoptimization of system_server. Not covered by JVM tests
     // beyond the empty default (instantiating DualHook needs the framework).
+    //
+    // Static-evidence note (2026-12-12, docs/HOOK.md §1.2 static-evidence
+    // inventory): the Binder-path L1 candidate
+    // ISemDualAppManager$Stub.onTransact (transaction code 3 dispatching to
+    // getAllWhitelistedPackages) is located by static dex evidence, but ART
+    // inlining there is NOT proven until a runtime counter experiment shows
+    // a bypass that caller-deopt reverses -- so nothing is filled in here
+    // yet, and onTransact (or any other method) must not be added on static
+    // evidence alone.
     @Suppress("UNUSED_PARAMETER")
     internal fun knownCallersFor(callee: Method): List<Executable> = emptyList()
 

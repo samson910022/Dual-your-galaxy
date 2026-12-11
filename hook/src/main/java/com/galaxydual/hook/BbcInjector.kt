@@ -44,6 +44,35 @@ internal object BbcInjector {
     internal const val CALLER_GET_AVAILABLE = "getAvailableApps"
     internal const val CALLER_UPDATE_LIST = "updateDualAppList"
 
+    // Second direct static caller in DAAgent 3.3.00.0 (Tab S7 dex static
+    // analysis, 2026-12-12; see docs/HOOK.md §1.2 static-evidence inventory):
+    // DAUtility#getWhiteListPkgs(Z) invokes the BBC callee on its `true`
+    // branch only. It takes one boolean parameter, so the legacy zero-arg
+    // getDeclaredMethod(name) lookup could never resolve it.
+    internal const val DA_UTILITY_CLASS = "com.samsung.android.da.daagent.utils.DAUtility"
+    internal const val CALLER_GET_WHITE_LIST_PKGS = "getWhiteListPkgs"
+
+    // One caller-resolution spec: (class name, method name, parameter types).
+    // Pure data so JVM tests can lock the spec without Samsung classes.
+    internal data class CallerSpec(
+        val className: String,
+        val methodName: String,
+        val parameterTypes: List<Class<*>> = emptyList(),
+    )
+
+    // Static-invoke candidates only (docs/HOOK.md §1.2): the two
+    // DualAppActivity entries keep their zero-arg specs (getAvailableApps is
+    // a direct static caller; updateDualAppList is only a 2-hop caller via
+    // getAvailableApps, retained from the existing candidate list), plus
+    // DAUtility#getWhiteListPkgs(boolean), the second direct static caller.
+    // A static invoke edge does NOT prove ART inlined the callee; whether
+    // caller-deopt matters at runtime still needs the counter experiment.
+    internal val BBC_CALLER_SPECS: List<CallerSpec> = listOf(
+        CallerSpec(DUAL_APP_ACTIVITY_CLASS, CALLER_GET_AVAILABLE),
+        CallerSpec(DUAL_APP_ACTIVITY_CLASS, CALLER_UPDATE_LIST),
+        CallerSpec(DA_UTILITY_CLASS, CALLER_GET_WHITE_LIST_PKGS, listOf(java.lang.Boolean.TYPE)),
+    )
+
     internal const val BBC_HOOK_ID = "galaxydual:bbc:getPossibleDualAppPackages"
 
     // Union-only merge of a policy set into Samsung's available-apps list.
@@ -334,19 +363,19 @@ internal object BbcInjector {
     }
 
     // Resolve the caller Executables (best-effort; may be empty). Never throws.
+    // Each BBC_CALLER_SPECS entry is resolved independently (class load +
+    // getDeclaredMethod with its exact parameter types, e.g. Boolean.TYPE
+    // for DAUtility#getWhiteListPkgs); any failure logs "not found; skipped"
+    // and moves on, so one missing class/method never blocks the others and
+    // the caller list simply falls back toward callee-only deopt.
     internal fun resolveCallers(classLoader: ClassLoader, log: (String) -> Unit): List<Executable?> {
-        val activity = try {
-            classLoader.loadClass(DUAL_APP_ACTIVITY_CLASS)
-        } catch (t: Throwable) {
-            log("BBC-SPIKE caller: $DUAL_APP_ACTIVITY_CLASS not resolvable (${t.message}); callee-only deopt")
-            return emptyList()
-        }
         val callers = ArrayList<Executable?>()
-        for (name in listOf(CALLER_GET_AVAILABLE, CALLER_UPDATE_LIST)) {
+        for (spec in BBC_CALLER_SPECS) {
             try {
-                callers.add(activity.getDeclaredMethod(name))
+                val cls = classLoader.loadClass(spec.className)
+                callers.add(cls.getDeclaredMethod(spec.methodName, *spec.parameterTypes.toTypedArray()))
             } catch (_: Throwable) {
-                log("BBC-SPIKE caller: $DUAL_APP_ACTIVITY_CLASS#$name not found; skipped")
+                log("BBC-SPIKE caller: ${spec.className}#${spec.methodName} not found; skipped")
             }
         }
         return callers
