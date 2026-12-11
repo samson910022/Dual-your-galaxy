@@ -294,6 +294,15 @@ private fun tripleSaturated(v: Long): Long =
 class PolicyRefreshGate(
     @Volatile private var executor: ExecutorService,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    // Handoff fail-fast floor clock (nanos), used ONLY for the elapsed-since-
+    // first-rejection measurement in submitHandoffRetry. Separate from the
+    // breaker nowMs above (ms, frozen by many tests): that clock must never
+    // govern the handoff window. Production default is the same monotonic
+    // System.nanoTime the floor always used, so production behavior is
+    // unchanged; an injected clock must be monotonic, and the loop's real-time
+    // deadline backstop (raw System.nanoTime, untouched) still bounds every
+    // call by timeoutMs even if an injected floor clock froze.
+    private val handoffFloorNowNanos: () -> Long = { System.nanoTime() },
     private val maxConsecutiveTimeouts: Int = PolicyRefreshBudget.MAX_CONSECUTIVE_TIMEOUTS,
     private val stuckOpenMs: Long = PolicyRefreshBudget.STUCK_OPEN_MS,
     private val halfOpenInitialMs: Long = PolicyRefreshBudget.HALF_OPEN_INITIAL_MS,
@@ -888,9 +897,13 @@ class PolicyRefreshGate(
     // cooperative park between attempts; total wait never exceeds
     // timeoutMs), no extra threads (the at-most-one guard is still held, one
     // worker max). Only RejectedExecutionException retries; any other submit
-    // failure fails fast. Uses raw System.nanoTime — never the injectable
-    // nowMs breaker clock (frozen test clocks must not govern a real-time
-    // handoff race, or the loop could never terminate).
+    // failure fails fast. Clock split: the deadline backstop and the
+    // remaining-budget sample use raw System.nanoTime; ONLY the fail-fast
+    // floor elapsed uses handoffFloorNowNanos (production default: the same
+    // raw System.nanoTime). Never the injectable nowMs breaker clock (frozen
+    // breaker test clocks must not govern the floor), and because the real
+    // deadline backstop is untouched, even a frozen injected floor clock
+    // cannot make this loop outlive timeoutMs.
     // H2 fail-fast time floor (replaces the old fixed 6-rejection bound): a
     // healthy serial-reuse handoff succeeds within a few 20µs rounds (the
     // retry exists for a ~1% race window), so rejections that keep occurring
@@ -971,13 +984,23 @@ class PolicyRefreshGate(
                 // only reached via another rejection) instead of burning the
                 // whole budget. (The deadline check below would catch it too,
                 // just later — and backstops tiny capped budgets.)
+                // Floor elapsed comes from handoffFloorNowNanos (in production
+                // the same System.nanoTime sampled just below for the real
+                // deadline backstop); the deadline check itself stays on raw
+                // System.nanoTime so it keeps bounding the loop in real time
+                // regardless of any injected floor clock.
+                val floorNowNanos: Long = try {
+                    handoffFloorNowNanos()
+                } catch (_: Throwable) {
+                    return HandoffResult(null, re, 0L, submitSucceeded)
+                }
                 val nowN: Long = try {
                     System.nanoTime()
                 } catch (_: Throwable) {
                     return HandoffResult(null, re, 0L, submitSucceeded)
                 }
-                if (firstRejectionNanos < 0L) firstRejectionNanos = nowN
-                if (nowN - firstRejectionNanos >= failFastFloorNanos) {
+                if (firstRejectionNanos < 0L) firstRejectionNanos = floorNowNanos
+                if (floorNowNanos - firstRejectionNanos >= failFastFloorNanos) {
                     return HandoffResult(null, re, 0L, submitSucceeded)
                 }
                 if (nowN >= deadlineNanos) return HandoffResult(null, re, 0L, submitSucceeded)
