@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MIT License - Original code by Galaxy-Dual-app-Plus contributors. No GPL content. -->
+<!--
+  DataExtractionRules 遷移 (lint baseline PR): 本檔對應 AndroidManifest 既有
+  android:allowBackup="false" 的宣告語意 (無備份需求、dual_selection 等資料僅本機
+  持久化、fail-closed)。官方定義 false 為「不執行任何備份/還原,停用 cloud backup
+  與 device-to-device (D2D) transfer」。因此 cloud-backup 與 device-transfer 兩節
+  均 exclude 全部資料根 (root/device_root/external,其下涵蓋 file/database/
+  sharedpref 等);只留空節點不算停用 (缺規則時該模式預設全量備份),必須明確 exclude。
+  註: API 31+ 部分 OEM 曾忽略 allowBackup="false" 對 D2D 的停用 (官方備註),本規則
+  使 D2D 在 API 31+ 一律停用,即落實上述 fail-closed 宣告意圖;cloud 端行為不變。
+  API <31 不讀本檔,由 @xml/backup_rules (fullBackupContent,同樣 exclude 全部)
+  與保留的 allowBackup="false" 負責,行為不變。
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>
