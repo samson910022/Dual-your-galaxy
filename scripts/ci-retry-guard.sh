@@ -7,10 +7,13 @@
 # captured to a log. If the command fails AND its output carries a
 # dependency-verification signature, the guard retries the command at most
 # 2 times (3 attempts total, still capped by <max-attempts>), evicting the
-# Gradle modules cache before each verification retry. A truncated/corrupt
-# download is indistinguishable in the output from a tampered artifact, but
-# retrying under strict verification does not weaken it: EVERY attempt is
-# re-verified against verification-metadata.xml, so a tampered artifact (or a
+# Gradle modules cache before each verification retry. The verification cap
+# counts total attempts and shares the same counter with transient failures,
+# so interleaved failures may leave fewer than 2 verification retries.
+# A truncated/corrupt download is indistinguishable in the output from a
+# tampered artifact, but retrying under strict verification does not weaken
+# it: EVERY attempt is re-verified against verification-metadata.xml, so a
+# tampered artifact (or a
 # wrong pin) fails every attempt and only correct bytes can pass. This guard
 # never writes new verification metadata, never disables verification, and
 # never skips a pin. If verification still fails at the cap, the guard prints
@@ -98,8 +101,10 @@ max_verification_retries=$((verification_cap - 1))
 # Gradle-only dependency-refresh flag would be unsafe and would
 # have to special-case every wrapped command shape. Deleting modules-2 only
 # forces a re-download; strict verification still runs on the next attempt.
-# The eviction is skipped for an empty/root gradle home so a mis-set
-# GRADLE_USER_HOME can never turn this into a blanket rm -rf.
+# The eviction is skipped (with a warning) for an unset, empty, root, or
+# relative gradle home — only a non-empty absolute path other than "/" may
+# be evicted — so a mis-set GRADLE_USER_HOME can never turn this into a
+# blanket rm -rf.
 evict_gradle_modules_cache() {
   local gradle_home modules_cache
   if [ -n "${GRADLE_USER_HOME:-}" ]; then
@@ -107,10 +112,17 @@ evict_gradle_modules_cache() {
   elif [ -n "${HOME:-}" ]; then
     gradle_home="$HOME/.gradle"
   else
+    echo "$LABEL: skipping Gradle modules cache eviction: GRADLE_USER_HOME and HOME are unset"
     return 0
   fi
   case "$gradle_home" in
     ""|"/"|"."|"..")
+      echo "$LABEL: skipping Gradle modules cache eviction for unsafe gradle home '$gradle_home'"
+      return 0 ;;
+  esac
+  case "$gradle_home" in
+    /*) ;;
+    *)
       echo "$LABEL: skipping Gradle modules cache eviction for unsafe gradle home '$gradle_home'"
       return 0 ;;
   esac
