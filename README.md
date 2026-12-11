@@ -69,7 +69,7 @@ hook -> XposedModule (DualHook, apiVersion 102)
 ## 需求 (Requirements)
 
 - Android 10+，建議三星 One UI 4.0+，`compileSdk 34`。
-- Kotlin 2.x，AGP 8.x，JDK 17。
+- Kotlin 2.x，AGP 8.x，JDK 17（建置需求；CI 以 Temurin 17 為準）。本機預設 JDK 25 未經完整 build 驗證（`./gradlew --version` 可跑不等於完整 build 通過），請勿以 JDK 25 為建置基準。
 - 可選：LSPosed（NoOp 佔位＋marker 顯示，永不授權）、Shizuku v13+（通道；低於 v13 無 Context 構造 → -1 → EXEC 一律拒絕，本 App 綁定前明確拒絕）。
 
 ## 快速開始 (Quick Start)
@@ -89,6 +89,7 @@ hook -> XposedModule (DualHook, apiVersion 102)
 # ⚠️ 安裝／升級警告見本節上方；一般安裝請用已簽章 app-release.apk，本指令為選配 debug／歷史復現
 git clone https://github.com/samson910022/Dual-your-galaxy.git
 cd Dual-your-galaxy
+# 需要 JDK 17（CI 為 Temurin 17；本機 JDK 25 未經完整 build 驗證，見上方 Requirements）
 ./gradlew assembleDebug   # Gradle 8.7 由已提交 wrapper 固定，見 gradle/wrapper/README.md
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```

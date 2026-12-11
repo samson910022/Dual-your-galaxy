@@ -31,10 +31,10 @@ android {
 // NOTE: no :core dependency (D1) — hook sources never import com.galaxydual.core
 // (verified by grep), keeping the hook free of app-side logic.
 dependencies {
-    compileOnly("io.github.libxposed:api:102.0.0")
+    compileOnly(libs.libxposed.api)
     // Optional compile-time annotations used by the API surface (e.g. @SinceApi).
-    compileOnly("io.github.libxposed:annotation:1.0.0")
+    compileOnly(libs.libxposed.annotation)
     // JVM unit tests for framework-free hook logic (WhitelistPolicy).
     // Same JUnit version as :core; no new dependency versions introduced.
-    testImplementation("junit:junit:4.13.2")
+    testImplementation(libs.junit.junit)
 }
