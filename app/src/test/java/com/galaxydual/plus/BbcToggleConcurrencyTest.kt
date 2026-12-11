@@ -134,6 +134,7 @@ class BbcToggleConcurrencyTest {
         initial: Boolean,
         sink: Sink,
         statusLog: StatusLog? = null,
+        onRevokedConfirmed: (() -> Unit)? = null,
     ): BbcInjectionToggleController = BbcInjectionToggleController(
         coordinator = coordinator,
         initialValue = initial,
@@ -142,6 +143,7 @@ class BbcToggleConcurrencyTest {
         onFailed = { sink.failures++ },
         onUnknown = { sink.unknown++ },
         onEffectStatus = statusLog?.let { log -> { status -> log.add(status) } },
+        onRevokedConfirmed = onRevokedConfirmed,
     )
 
     @Test
@@ -234,6 +236,118 @@ class BbcToggleConcurrencyTest {
         assertEquals(true, c.currentLastGood())
         assertNull("failed commit must clear confirmation", coordinator.state.confirmedOrUnknown)
         c.dispose()
+    }
+
+    // PR3 review Major-1: execute the onRevokedConfirmed trigger matrix for
+    // real (the source-shape assertions in BbcPreactivationConsentTest only
+    // pin the callback's text position/guard). Four INDEPENDENT scenarios,
+    // each with its own Sink/coordinator/controller and counter:
+    // non-stale Confirmed(false) fires exactly once; Confirmed(true) and
+    // Unknown never fire; and a stale Confirmed(false) never fires — that
+    // last case isolates the fence, because the value guard (!value) alone
+    // WOULD pass the stale OFF, so only the myIntent/generation fence at
+    // delivery time can (and must) block it.
+    //
+    // Determinism: everything runs on this one TestScheduler. The gated
+    // scenario reuses the Sink gate idiom of
+    // rapidToggle_staleFailureDoesNotClobberLastGood: the first commit is
+    // held INSIDE Sink.commit (awaiting gate) before any outcome exists,
+    // runCurrent() proves that handshake by recording commits == [false],
+    // the second tap then advances the controller generation, and only
+    // then is the gate released — so the fence decision is fixed by
+    // scheduler order, never by wall-clock timing (no sleeps anywhere).
+    @Test
+    fun onRevokedConfirmed_firesOnceOnlyForNonStaleConfirmedFalse() = runTest {
+        // (1) Non-stale Confirmed(false): fires exactly once, and lastGood
+        // advances in the same Confirmed branch.
+        run {
+            val sink = Sink(initial = true)
+            val coordinator = testCoordinator(
+                sink, BbcToggleRuntimeState(initialConfirmed = true),
+            )
+            var revoked = 0
+            val c = testController(
+                coordinator, initial = true, sink = sink,
+                onRevokedConfirmed = { revoked++ },
+            )
+            c.onToggle(false)
+            testScheduler.advanceUntilIdle()
+            assertEquals("non-stale Confirmed(false) must fire revoked exactly once", 1, revoked)
+            assertEquals(false, c.currentLastGood())
+            assertEquals(false, sink.persisted)
+            c.dispose()
+        }
+
+        // (2) Confirmed(true): the !value guard blocks the callback.
+        run {
+            val sink = Sink(initial = false)
+            val coordinator = testCoordinator(sink)
+            var revoked = 0
+            val c = testController(
+                coordinator, initial = false, sink = sink,
+                onRevokedConfirmed = { revoked++ },
+            )
+            c.onToggle(true)
+            testScheduler.advanceUntilIdle()
+            assertEquals("Confirmed(true) must never fire revoked", 0, revoked)
+            assertEquals(true, c.currentLastGood())
+            c.dispose()
+        }
+
+        // (3) Unknown: the value is false but the outcome is not Confirmed,
+        // so the callback must not fire (the Unknown branch fires instead,
+        // proven by sink.unknown == 1 and lastGood staying at true).
+        run {
+            val sink = Sink(initial = true)
+            sink.resultAt = { idx -> idx != 0 } // commit 0 fails -> Unknown
+            val coordinator = testCoordinator(
+                sink, BbcToggleRuntimeState(initialConfirmed = true),
+            )
+            var revoked = 0
+            val c = testController(
+                coordinator, initial = true, sink = sink,
+                onRevokedConfirmed = { revoked++ },
+            )
+            c.onToggle(false)
+            testScheduler.advanceUntilIdle()
+            assertEquals("Unknown must never fire revoked", 0, revoked)
+            assertEquals("the Unknown branch must have fired exactly once", 1, sink.unknown)
+            assertEquals("a failed commit must not advance lastGood", true, c.currentLastGood())
+            c.dispose()
+        }
+
+        // (4) Stale Confirmed(false) — fence isolation: the first OFF is
+        // gated inside IO, a second tap (ON) supersedes it (generation
+        // advances), then the gate releases the stale Confirmed(false).
+        // The value guard would pass this outcome, so revoked == 0 can
+        // only be explained by the per-intent fence dropping the delivery.
+        run {
+            val sink = Sink(initial = true)
+            val gate0 = CompletableDeferred<Unit>()
+            sink.gates[0] = gate0 // resultAt defaults to true: Confirmed(value)
+            val coordinator = testCoordinator(
+                sink, BbcToggleRuntimeState(initialConfirmed = true),
+            )
+            var revoked = 0
+            val c = testController(
+                coordinator, initial = true, sink = sink,
+                onRevokedConfirmed = { revoked++ },
+            )
+
+            c.onToggle(false) // seq 1: OFF, held in IO by gate0 (no outcome yet)
+            testScheduler.runCurrent()
+            assertEquals("first OFF must be gated inside IO before any outcome",
+                listOf(false), sink.commits)
+
+            c.onToggle(true) // seq 2: newer tap advances generation, supersedes seq 1
+            gate0.complete(Unit) // release the stale Confirmed(false)
+            testScheduler.advanceUntilIdle()
+
+            assertEquals("stale Confirmed(false) must be fenced out, not revoke-fired", 0, revoked)
+            assertEquals("lastGood must come only from the newer ON", true, c.currentLastGood())
+            assertEquals(true, sink.persisted)
+            c.dispose()
+        }
     }
 
     @Test

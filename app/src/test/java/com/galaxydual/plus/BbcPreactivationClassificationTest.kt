@@ -31,6 +31,8 @@ class BbcPreactivationClassificationTest {
     private val optinKey = PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN
     private val packagesKey = PolicySource.POLICY_KEY_EXTRA_PACKAGES
     private val versionKey = PolicySource.POLICY_KEY_EXTRA_VERSION
+    private val epochKey = PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH
+    private val grantedEpochKey = PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH
     private val preUpgrade = PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING
     private val newGeneration = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED
 
@@ -630,5 +632,48 @@ class BbcPreactivationClassificationTest {
         assertEquals(BbcActivationConsentState.Legacy(true), holder.currentState())
         assertFalse(holder.currentState().requiresConsentFor(true))
         assertTrue(hookOpenDurable(prefs))
+    }
+
+    /**
+     * PR3 (U8/G2/N4): neither the bind-time classification confirmation nor a
+     * saveRaw classification write may touch the revocation epochs. Legacy
+     * installs keep both keys ABSENT (= 0, matching) — writing granted=0 at
+     * bind would break the pre-rollout absent semantics.
+     */
+    @Test
+    fun bindConfirmationAndSaveRawClassification_neverWriteEpochKeys() {
+        // Bind-time path on a genuine pre-upgrade draft.
+        val upgrade = PersistedPrefs().apply {
+            data[packagesKey] = setOf("com.example.old")
+            data[versionKey] = 7L
+        }
+        assertEquals(
+            BbcClassificationConfirmation.Confirmed,
+            confirmBbcInstallClassificationDurable { upgrade },
+        )
+        assertEquals(preUpgrade, upgrade.data[classificationKey])
+        assertEquals(true, upgrade.data[markerKey])
+        assertFalse("bind confirmation must not write current epoch",
+            upgrade.data.containsKey(epochKey))
+        assertFalse("bind confirmation must not write granted epoch (U8)",
+            upgrade.data.containsKey(grantedEpochKey))
+        assertFalse("bind confirmation must not even put the epoch keys",
+            upgrade.writtenKeys.contains(epochKey) || upgrade.writtenKeys.contains(grantedEpochKey))
+
+        // saveRaw classification path (legacy re-affirm) on the same prefs.
+        val store = remoteHookPolicyStore { upgrade }
+        assertTrue(store.save(setOf("com.example.old", "com.example.new")))
+        assertEquals(preUpgrade, upgrade.data[classificationKey])
+        assertFalse("saveRaw classification must not write current epoch",
+            upgrade.data.containsKey(epochKey))
+        assertFalse("saveRaw classification must not write granted epoch",
+            upgrade.data.containsKey(grantedEpochKey))
+
+        // Fresh-install saveRaw path writes NEW_GENERATION, still no epochs.
+        val fresh = PersistedPrefs()
+        assertTrue(remoteHookPolicyStore { fresh }.save(setOf("com.example.new")))
+        assertEquals(newGeneration, fresh.data[classificationKey])
+        assertFalse(fresh.data.containsKey(epochKey))
+        assertFalse(fresh.data.containsKey(grantedEpochKey))
     }
 }

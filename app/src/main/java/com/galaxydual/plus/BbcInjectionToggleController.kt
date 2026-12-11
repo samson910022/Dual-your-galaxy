@@ -60,6 +60,14 @@ internal class BbcInjectionToggleController(
      * Defaults to null so existing call sites stay source-compatible.
      */
     private val onEffectStatus: ((BbcEffectStatus) -> Unit)? = null,
+    /**
+     * PR3: fired only for a non-stale per-intent Confirmed(false) from
+     * [onToggle] — the durable revocation (runtime OFF + consent-epoch
+     * increment) has landed. Unknown/Skipped never reach it, and neither do
+     * the effect-status/resync paths (they never go through onToggle).
+     * Defaults to null so existing call sites stay source-compatible.
+     */
+    private val onRevokedConfirmed: (() -> Unit)? = null,
 ) {
     // lastGood = last value the store confirmed for a NON-stale intent (or the
     // initial read); a failed commit must never advance it. persistedValue is now
@@ -183,7 +191,13 @@ internal class BbcInjectionToggleController(
                 // this UI must not move the CheckBox or fire a toast.
                 if (myIntent != generation) return@launch
                 when (outcome) {
-                    is BbcWriteOutcome.Confirmed -> lastGood = outcome.value
+                    is BbcWriteOutcome.Confirmed -> {
+                        lastGood = outcome.value
+                        // PR3: only a non-stale (post-fence) Confirmed(false)
+                        // from THIS intent means the user's OFF — including
+                        // its consent-epoch increment — is durably saved.
+                        if (!outcome.value) onRevokedConfirmed?.invoke()
+                    }
                     BbcWriteOutcome.Unknown -> {
                         // D04: do NOT call onRestored(persistedValue) and do NOT
                         // claim a rollback. The CheckBox stays at the user's last

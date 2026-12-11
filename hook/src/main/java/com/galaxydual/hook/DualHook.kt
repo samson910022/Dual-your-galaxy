@@ -89,7 +89,14 @@ internal fun <T> readBbcPreactivationBounded(
 internal fun bbcPreactivationDecisionOpen(
     compileTimeGate: Boolean,
     prefs: BbcPreactivationPrefs,
-): Boolean = BbcPreactivationHookReader.effectOpen(compileTimeGate, prefs)
+): Boolean = bbcPreactivationGate(
+    compileTimeGate,
+    prefs.optIn,
+    prefs.classification,
+    prefs.migrated,
+    prefs.consentEpoch,
+    prefs.grantedConsentEpoch,
+).effectOpen
 
 // Phase B (B3): production's FINAL BBC effect decision. Both stages are
 // evaluated from ONE coherent snapshot (one getAll() copy, one fence) so a
