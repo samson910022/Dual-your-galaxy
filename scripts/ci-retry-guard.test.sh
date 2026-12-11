@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Self-test for scripts/ci-retry-guard.sh — pins the fail-fast semantics of
-# the dependency-verification signature check used by every until-gradlew
-# retry loop in CI. A verification failure must exit 1 IMMEDIATELY with no
-# retry (retrying only hides it); every other failure may retry up to the
-# attempt cap and must exit 1 at the cap.
+# Self-test for scripts/ci-retry-guard.sh — pins the bounded-retry semantics
+# of the dependency-verification signature check used by every until-gradlew
+# retry loop in CI. A persistent verification failure is retried at most
+# 2 times (3 attempts total, capped by the caller's max-attempts) and then
+# exits 1; a verification failure that clears (e.g. a transient corrupt
+# download re-verified clean) exits 0 on the retry. Every other failure may
+# retry up to the attempt cap and must exit 1 at the cap, unchanged.
 #
 # Signature detection is two-pass: a line-based `grep -E`, then a
 # CR-dropped, newline-collapsed fallback (`tr -d '\r' | tr '\n' ' '`, with the
@@ -14,21 +16,26 @@
 # wording within the budget still does NOT hard-fail — pinned below by the
 # proxy-504 fixture. Its substring mirror image — 'artifact' present only as
 # a substring of 'artifactory' inside the budget, with no verification|metadata
-# wording anywhere in the body — DOES hard-fail, pinned below by the
-# artifactory-in-budget fixture. A signature SPLIT ACROSS LINES (including across a CRLF
-# boundary) is caught by the fallback and fails fast — pinned below. Also
+# wording anywhere in the body — DOES classify as verification (bounded
+# retry, then exit 1), pinned below by the artifactory-in-budget fixture. A
+# signature SPLIT ACROSS LINES (including across a CRLF boundary) is caught
+# by the fallback and classified as verification — pinned below. Also
 # pinned below: a split whose collapsed gap exceeds the 200-byte budget is NOT
 # matched and is retried up to the cap (overbudget-split-signature), a
-# CRLF-wrapped signature fails fast (split-crlf-signature), and the fallback
+# CRLF-wrapped signature is classified as verification
+# (split-crlf-signature), and the fallback
 # reprint is bounded to 3 `matched:` lines even when more matches exist
 # (split-signatures-many + standalone count check at the end). Argument
 # validation: labels carrying control characters (CR, LF) are rejected with
 # exit 2 before the wrapped command runs ('label containing CR rejected',
 # 'label containing LF rejected'; invocations == 0, the [[:cntrl:]] class pin). NUL-gap
 # fixtures pin the `-a` flag that lets GNU grep's `.` span \x00: a NUL byte in
-# the co-occurrence gap fails fast on a single line (nul-gap-singleline,
-# line-based pass) and across a line boundary (nul-gap-split-signature,
-# multiline fallback).
+# the co-occurrence gap classifies as verification on a single line
+# (nul-gap-singleline, line-based pass) and across a line boundary
+# (nul-gap-split-signature, multiline fallback), each retried to the
+# verification cap. Cache eviction between verification retries is pinned
+# by a dedicated fixture at the end (sentinel under a per-case
+# GRADLE_USER_HOME must be gone after a verify-then-ok run).
 #
 # Synthetic "gradle" commands are emitted as a bash script written to a temp
 # dir (FAKE_MODE selects the behavior, every invocation is counted in
@@ -96,6 +103,26 @@ case "$mode" in
     # standalone 'checksum verification failed' alternative alone.
     echo 'Checksum verification failed'
     exit 1 ;;
+  verify-then-ok)
+    # Transient corrupt-download model (PR #91): attempt 1 fails verification,
+    # attempt 2 re-downloads clean bytes, re-verifies against the same pin and
+    # succeeds. The guard must exit 0 with exactly 2 invocations.
+    if [ "$attempt" -ge 2 ]; then
+      echo 'BUILD SUCCESSFUL in 12s'
+      exit 0
+    fi
+    echo 'Dependency verification failed for org.junit:junit-bom:5.9.2'
+    exit 1 ;;
+  split-verify-then-ok)
+    # Same transient model, but the signature is split across lines on
+    # attempt 1 so only the multiline fallback classifies it; attempt 2
+    # succeeds. Pins that the fallback path also retries (not just fails).
+    if [ "$attempt" -ge 2 ]; then
+      echo 'BUILD SUCCESSFUL in 12s'
+      exit 0
+    fi
+    printf 'Dependency verification\nfailed for org.junit:junit-bom:5.9.2\n'
+    exit 1 ;;
   http-504)
     echo 'FAILURE: Could not GET https://repo.example.com/org/junit/junit-bom/5.9.2/junit-bom-5.9.2.pom. Received status code 504 from server: Gateway Timeout'
     exit 1 ;;
@@ -130,7 +157,7 @@ case "$mode" in
     exit 0 ;;
   split-signature)
     # Signature printed across two lines: the line-based pass cannot match;
-    # the newline-collapsed fallback can and fails fast.
+    # the newline-collapsed fallback can and classifies it as verification.
     printf 'Dependency verification\nfailed for org.junit:junit-bom:5.9.2\n'
     exit 1 ;;
   split-checksum-context)
@@ -138,7 +165,7 @@ case "$mode" in
     # word on the same line, so the line-based pass does NOT match; line 2
     # supplies the 'artifact' context word. The collapsed stream has
     # 'checksum mismatch ... artifact' well within the 200-byte budget, so
-    # the fallback fails fast.
+    # the fallback classifies it as verification.
     printf 'checksum mismatch for org.example:library\nwhile verifying artifact foo\n'
     exit 1 ;;
   proxy-504-checksum-no-context)
@@ -153,8 +180,8 @@ case "$mode" in
     # Substring trade-off pin: 'checksum mismatch' followed 17 bytes later
     # by 'artifact' (only as a substring of 'artifactory'), with NO
     # verification|metadata wording anywhere in the line, so the legacy
-    # checksum branch's co-occurrence budget matches — the guard fails fast
-    # (accepted substring trade-off pinned here).
+    # checksum branch's co-occurrence budget matches — the guard classifies
+    # it as verification (accepted substring trade-off pinned here).
     printf 'FAILURE: Could not GET https://repo.example.com/x/y.pom. Received status code 504 from server: Gateway Timeout; checksum mismatch relayed through artifactory proxy for org.example:lib-marker\n'
     exit 1 ;;
   split-signatures-many)
@@ -234,7 +261,10 @@ run_guard() {
   # can ONLY pass via the explicit `-- env ALLOW_RELEASE_MANIFEST_MERGE=1` in
   # the guard arguments — an ambient export cannot mask a dropped `env`
   # prefix. Harmless for every other fixture.
+  # GRADLE_USER_HOME is pinned to the per-case temp dir so the guard's
+  # verification-retry cache eviction can never touch a real ~/.gradle.
   INVOCATIONS_FILE="$case_dir/invocations" FAKE_MODE="$fake_mode" \
+    GRADLE_USER_HOME="$case_dir/gradle-home" \
     env -u ALLOW_RELEASE_MANIFEST_MERGE bash "$GUARD" "$@" >"$case_dir/output.log" 2>&1
   case_rc=$?
   case_invocations="$(wc -l < "$case_dir/invocations" | tr -d ' ')"
@@ -247,28 +277,50 @@ run_guard() {
   rm -rf "$case_dir"
 }
 
-# --- (a) dependency-verification signatures: fail fast, no retry -------------
-run_guard 'verification signature: Dependency verification failed (junit-bom)' \
-  1 1 verify-junit-bom \
+# --- (a) dependency-verification signatures: bounded retry, then exit 1 ------
+# Persistent verification failures retry at most 2 times (3 attempts total
+# when the caller cap is >= 3) and then exit 1 — strict verification re-runs
+# on every attempt, so a tampered artifact or a wrong pin still fails all 3.
+run_guard 'verification signature: Dependency verification failed (junit-bom) persistent -> 3 attempts, exit 1' \
+  1 3 verify-junit-bom \
   3 0 "test verify-junit-bom" -- "$FAKE_GRADLE"
-run_guard 'verification signature: failed verification:' \
-  1 1 verify-failed-verification \
+run_guard 'verification signature: failed verification: persistent -> 3 attempts, exit 1' \
+  1 3 verify-failed-verification \
   3 0 "test failed-verification" -- "$FAKE_GRADLE"
-run_guard 'verification signature: verification-metadata checksum mismatch' \
-  1 1 verify-metadata-checksum \
+run_guard 'verification signature: verification-metadata checksum mismatch persistent -> 3 attempts, exit 1' \
+  1 3 verify-metadata-checksum \
   3 0 "test verification-metadata" -- "$FAKE_GRADLE"
-run_guard 'verification signature: Verification-metadata prefix (could not be parsed)' \
-  1 1 verify-verification-metadata-prefix \
+run_guard 'verification signature: Verification-metadata prefix (could not be parsed) persistent -> 3 attempts, exit 1' \
+  1 3 verify-verification-metadata-prefix \
   3 0 "test verification-metadata-prefix" -- "$FAKE_GRADLE"
-run_guard 'verification signature: Verification metadata (spaced wording)' \
-  1 1 verify-verification-metadata-space \
+run_guard 'verification signature: Verification metadata (spaced wording) persistent -> 3 attempts, exit 1' \
+  1 3 verify-verification-metadata-space \
   3 0 "test verification-metadata-space" -- "$FAKE_GRADLE"
-run_guard 'verification signature: Signature verification failed' \
-  1 1 verify-signature-verification \
+run_guard 'verification signature: Signature verification failed persistent -> 3 attempts, exit 1' \
+  1 3 verify-signature-verification \
   3 0 "test signature-verification" -- "$FAKE_GRADLE"
-run_guard 'verification signature: Checksum verification failed (bare)' \
-  1 1 verify-checksum-verification-failed \
+run_guard 'verification signature: Checksum verification failed (bare) persistent -> 3 attempts, exit 1' \
+  1 3 verify-checksum-verification-failed \
   3 0 "test checksum-verification-failed" -- "$FAKE_GRADLE"
+
+# --- (a2) verification failure that clears on retry: exit 0 -------------------
+# PR #91 model: attempt 1 verification fails (corrupt download), attempt 2
+# re-downloads correct bytes and passes the SAME pin.
+run_guard 'verification failure then success on 2nd attempt (exits 0, invocations 2)' \
+  0 2 verify-then-ok \
+  3 0 "test verify-then-ok" -- "$FAKE_GRADLE"
+run_guard 'split verification failure then success on 2nd attempt via multiline fallback (exits 0, invocations 2)' \
+  0 2 split-verify-then-ok \
+  3 0 "test split-verify-then-ok" -- "$FAKE_GRADLE"
+# Verification cap is independent of a larger caller cap (workflow call sites
+# pass 5): persistent verification must stop at 3 attempts, not burn all 5.
+run_guard 'persistent verification with caller max 5 stops at verification cap (exit 1, invocations 3)' \
+  1 3 verify-junit-bom \
+  5 0 "test verify-cap-over-max5" -- "$FAKE_GRADLE"
+# ...and never exceeds a smaller caller cap either.
+run_guard 'persistent verification with caller max 2 stops at caller cap (exit 1, invocations 2)' \
+  1 2 verify-junit-bom \
+  2 0 "test verify-cap-under-max2" -- "$FAKE_GRADLE"
 
 # --- (b)/(f) transient transport failures: retried up to the cap, rc 1 --------
 run_guard 'transient HTTP 504 retried up to cap (invocations == cap)' \
@@ -283,8 +335,8 @@ run_guard 'proxy-504 checksum mismatch NOT within 200-byte budget is retried (in
 run_guard 'overbudget split signature (collapsed gap > 200 bytes) is retried to cap (invocations == cap)' \
   1 3 overbudget-split-signature \
   3 0 "test overbudget-split-signature" -- "$FAKE_GRADLE"
-run_guard 'artifactory-in-budget pins substring match fails fast (exit 1, 1 invocation)' \
-  1 1 artifactory-in-budget \
+run_guard 'artifactory-in-budget pins substring match classifies as verification (exit 1, invocations 3)' \
+  1 3 artifactory-in-budget \
   3 0 "test artifactory-in-budget" -- "$FAKE_GRADLE"
 
 # --- (c) silent failure then success on the 2nd attempt ------------------------
@@ -308,14 +360,14 @@ run_guard 'passing command is not retried (exits 0, invocations 1)' \
 # The `env-passthrough` fake mode requires the exported variable, so dropping
 # the `-- env` prefix makes the success fixture go RED (it would retry to
 # the cap with a non-zero exit). The other three fixtures pin that wrapping
-# the command in `env` does not alter fail-fast, retry, or eventual-success
-# semantics.
+# the command in `env` does not alter verification bounded-retry, transient
+# retry, or eventual-success semantics.
 run_guard 'env passthrough via -- env VAR=... (pass, 1 invocation)' \
   0 1 env-passthrough \
   3 0 "test env passthrough" -- env ALLOW_RELEASE_MANIFEST_MERGE=1 "$FAKE_GRADLE"
-run_guard 'env wrapper preserves verification fail-fast (exit 1, 1 invocation)' \
-  1 1 verify-junit-bom \
-  3 0 "test env fail-fast" -- env ALLOW_RELEASE_MANIFEST_MERGE=1 "$FAKE_GRADLE"
+run_guard 'env wrapper preserves verification bounded retry (exit 1, invocations 3)' \
+  1 3 verify-junit-bom \
+  3 0 "test env verification-bounded-retry" -- env ALLOW_RELEASE_MANIFEST_MERGE=1 "$FAKE_GRADLE"
 run_guard 'env wrapper preserves transient retry (exit 1, 3 invocations)' \
   1 3 http-504 \
   3 0 "test env transient" -- env ALLOW_RELEASE_MANIFEST_MERGE=1 "$FAKE_GRADLE"
@@ -323,21 +375,22 @@ run_guard 'env wrapper preserves flaky-then-ok (exit 0, 2 invocations)' \
   0 2 flaky-then-ok \
   5 0 "test env flaky-then-ok" -- env ALLOW_RELEASE_MANIFEST_MERGE=1 "$FAKE_GRADLE"
 
-# --- (e) multiline fallback: signature split across lines fails fast ---------
+# --- (e) multiline fallback: signature split across lines classifies ---------
 # The guard collapses newlines to spaces and re-matches with the SAME
-# VERIFICATION_RE, so a signature Gradle wrapped across line boundaries still
-# fails fast (exit 1, exactly one invocation).
-run_guard 'split verification signature fails fast via multiline fallback (exit 1, 1 invocation)' \
-  1 1 split-signature \
+# VERIFICATION_RE, so a signature Gradle wrapped across line boundaries is
+# classified as verification and retried to the cap (exit 1, 3 invocations
+# with caller max 3); the bounded reprint happens only on the final attempt.
+run_guard 'split verification signature via multiline fallback retried to cap (exit 1, invocations 3)' \
+  1 3 split-signature \
   3 0 "test split-signature" -- "$FAKE_GRADLE"
-run_guard 'split checksum context fails fast via multiline fallback (exit 1, 1 invocation)' \
-  1 1 split-checksum-context \
+run_guard 'split checksum context via multiline fallback retried to cap (exit 1, invocations 3)' \
+  1 3 split-checksum-context \
   3 0 "test split-checksum-context" -- "$FAKE_GRADLE"
-run_guard 'split CRLF signature fails fast via multiline fallback (exit 1, 1 invocation)' \
-  1 1 split-crlf-signature \
+run_guard 'split CRLF signature via multiline fallback retried to cap (exit 1, invocations 3)' \
+  1 3 split-crlf-signature \
   3 0 "test split-crlf-signature" -- "$FAKE_GRADLE"
-run_guard '5 split signatures fail fast via multiline fallback (exit 1, 1 invocation)' \
-  1 1 split-signatures-many \
+run_guard '5 split signatures via multiline fallback retried to cap (exit 1, invocations 3)' \
+  1 3 split-signatures-many \
   3 0 "test split-signatures-many" -- "$FAKE_GRADLE"
 
 # --- (g) NUL bytes in the co-occurrence gap: -a pins on both passes ---------
@@ -345,11 +398,11 @@ run_guard '5 split signatures fail fast via multiline fallback (exit 1, 1 invoca
 # carrying NUL bytes inside the gap failed open even under LC_ALL=C. Both
 # fixtures carry no verification|metadata|artifact wording except the context
 # word after the NULs, within the 200-byte budget.
-run_guard 'NUL byte in gap fails fast (line-based pass, -a)' \
-  1 1 nul-gap-singleline \
+run_guard 'NUL byte in gap classifies as verification (line-based pass, -a; exit 1, invocations 3)' \
+  1 3 nul-gap-singleline \
   3 0 "test nul-gap-singleline" -- "$FAKE_GRADLE"
-run_guard 'NUL bytes in wrapped gap fail fast via multiline fallback' \
-  1 1 nul-gap-split-signature \
+run_guard 'NUL bytes in wrapped gap classify as verification via multiline fallback (exit 1, invocations 3)' \
+  1 3 nul-gap-split-signature \
   3 0 "test nul-gap-split-signature" -- "$FAKE_GRADLE"
 
 # --- argument validation: exit 2, command never runs (invocations == 0) --------
@@ -390,25 +443,77 @@ fi
 
 # --- bound pin: the multiline-fallback reprint is capped at 3 matched: lines -
 # split-signatures-many emits 5 wrapped signatures; the fallback reprint must
-# print at most 3 'matched:' lines even though 5 matches exist. run_guard
+# print at most 3 'matched:' lines even though 5 matches exist, and only on
+# the final attempt (earlier verification retries must not reprint). run_guard
 # itself cannot assert this (it only checks rc + invocation count), so run the
-# guard directly and count the reprinted lines.
+# guard directly and count the reprinted lines; also pin invocations == 3.
 total=$((total + 1))
 bound_dir="$(mktemp -d "${TMPDIR:-/tmp}/ci-retry-guard-test.XXXXXX")"
 : > "$bound_dir/invocations"
 INVOCATIONS_FILE="$bound_dir/invocations" FAKE_MODE="split-signatures-many" \
+  GRADLE_USER_HOME="$bound_dir/gradle-home" \
   bash "$GUARD" 3 0 "test split-signatures-many-bound" -- "$FAKE_GRADLE" >"$bound_dir/output.log" 2>&1
 bound_rc=$?
 bound_count="$(grep -c '^     matched: ' "$bound_dir/output.log" || true)"
-if [ "$bound_rc" = "1" ] && [ "$bound_count" = "3" ]; then
+bound_invocations="$(wc -l < "$bound_dir/invocations" | tr -d ' ')"
+if [ "$bound_rc" = "1" ] && [ "$bound_count" = "3" ] && [ "$bound_invocations" = "3" ]; then
   matched=$((matched + 1))
-  printf 'PASS fixture fallback reprint bounded to 3 matched: lines (split-signatures-many)\n'
+  printf 'PASS fixture fallback reprint bounded to 3 matched: lines (split-signatures-many, invocations 3)\n'
 else
   mismatched=$((mismatched + 1))
-  printf '::error::FAIL fixture fallback reprint bound (expected exit 1 + 3 matched: lines, got exit %s + %s)\n' "$bound_rc" "$bound_count"
+  printf '::error::FAIL fixture fallback reprint bound (expected exit 1 + 3 matched: lines + 3 invocations, got exit %s + %s matched: + %s invocations)\n' "$bound_rc" "$bound_count" "$bound_invocations"
   sed 's/^/     /' "$bound_dir/output.log"
 fi
 rm -rf "$bound_dir"
+
+# --- cache-eviction pin: verification retry evicts modules-2 -----------------
+# A sentinel under <GRADLE_USER_HOME>/caches/modules-2 must be gone after a
+# verify-then-ok run: the guard evicts the possibly corrupt cache before the
+# retry (command-agnostically; no Gradle flag is injected into "$@").
+total=$((total + 1))
+cache_dir="$(mktemp -d "${TMPDIR:-/tmp}/ci-retry-guard-test.XXXXXX")"
+mkdir -p "$cache_dir/gradle-home/caches/modules-2"
+printf 'corrupt-download-sentinel\n' > "$cache_dir/gradle-home/caches/modules-2/corrupt-sentinel"
+: > "$cache_dir/invocations"
+INVOCATIONS_FILE="$cache_dir/invocations" FAKE_MODE="verify-then-ok" \
+  GRADLE_USER_HOME="$cache_dir/gradle-home" \
+  bash "$GUARD" 3 0 "test cache-eviction" -- "$FAKE_GRADLE" >"$cache_dir/output.log" 2>&1
+cache_rc=$?
+cache_invocations="$(wc -l < "$cache_dir/invocations" | tr -d ' ')"
+if [ "$cache_rc" = "0" ] && [ "$cache_invocations" = "2" ] && [ ! -e "$cache_dir/gradle-home/caches/modules-2/corrupt-sentinel" ] && [ ! -d "$cache_dir/gradle-home/caches/modules-2" ]; then
+  matched=$((matched + 1))
+  printf 'PASS fixture verification retry evicts Gradle modules cache (verify-then-ok, invocations 2, sentinel gone)\n'
+else
+  mismatched=$((mismatched + 1))
+  printf '::error::FAIL fixture cache eviction (expected exit 0 + 2 invocations + modules-2 gone, got exit %s + %s invocations, modules-2 present=%s)\n' "$cache_rc" "$cache_invocations" "$([ -d "$cache_dir/gradle-home/caches/modules-2" ] && echo yes || echo no)"
+  sed 's/^/     /' "$cache_dir/output.log"
+fi
+rm -rf "$cache_dir"
+
+# --- exhaustion message pin: ::error:: states retries + still failing -------
+# On persistent verification failure the final message must be a ::error::
+# that states how many verification retries were performed and that
+# verification is still failing.
+total=$((total + 1))
+msg_dir="$(mktemp -d "${TMPDIR:-/tmp}/ci-retry-guard-test.XXXXXX")"
+: > "$msg_dir/invocations"
+INVOCATIONS_FILE="$msg_dir/invocations" FAKE_MODE="verify-junit-bom" \
+  GRADLE_USER_HOME="$msg_dir/gradle-home" \
+  bash "$GUARD" 3 0 "test verification-exhaustion-message" -- "$FAKE_GRADLE" >"$msg_dir/output.log" 2>&1
+msg_rc=$?
+msg_invocations="$(wc -l < "$msg_dir/invocations" | tr -d ' ')"
+if [ "$msg_rc" = "1" ] && [ "$msg_invocations" = "3" ] \
+  && grep -Fq '::error::' "$msg_dir/output.log" \
+  && grep -Fq '2 verification retries' "$msg_dir/output.log" \
+  && grep -Fq 'verification still failing' "$msg_dir/output.log"; then
+  matched=$((matched + 1))
+  printf 'PASS fixture exhaustion message states 2 verification retries + verification still failing (exit 1, invocations 3)\n'
+else
+  mismatched=$((mismatched + 1))
+  printf '::error::FAIL fixture exhaustion message (expected exit 1 + 3 invocations + ::error:: with retry count and still-failing wording, got exit %s + %s invocations)\n' "$msg_rc" "$msg_invocations"
+  sed 's/^/     /' "$msg_dir/output.log"
+fi
+rm -rf "$msg_dir"
 
 echo "----"
 printf 'summary: %d fixtures, %d as expected, %d mismatched\n' "$total" "$matched" "$mismatched"

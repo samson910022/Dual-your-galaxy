@@ -29,6 +29,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # Supply-chain gate: verify the committed wrapper shim matches the
       # official Gradle 8.13 wrapper jar (see gradle/wrapper/README.md and
       # scripts/verify-wrapper.sh). Runs before any ./gradlew invocation.
@@ -52,8 +54,9 @@ jobs:
           chmod +x ./gradlew
           # Failure classification (scripts/ci-retry-guard.sh): dependency-verification
           # failures (signature: "Dependency verification failed" / verification-metadata /
-          # checksum mismatch) exit 1 immediately with ::error:: — never retried; only
-          # transient failures (e.g. 504s) are retried, up to the attempt cap.
+          # checksum mismatch) are retried at most 2 times (3 attempts total, Gradle modules
+          # cache evicted between retries) and exit 1 with ::error:: only if still failing;
+          # transient failures (e.g. 504s) are retried up to the attempt cap.
           bash scripts/ci-retry-guard.sh 5 30 "wrapper warmup" -- ./gradlew --version
       - name: Enable KVM
         run: |
@@ -91,6 +94,8 @@ jobs:
     steps:
       # Check out the repository.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # Supply-chain gate: verify the committed wrapper shim matches the
       # official Gradle 8.13 wrapper jar (see gradle/wrapper/README.md and
       # scripts/verify-wrapper.sh). Runs before any ./gradlew invocation.
@@ -208,7 +213,9 @@ jobs:
       # Compile all modules (app APK + hook/core AARs). No swallow-echo fallback here:
       # any compilation failure must propagate a nonzero exit code and fail the job.
       # Phase A2: wrapper is committed, so always use ./gradlew (pinned Gradle 8.7).
-      # Dependency-verification failures fail fast (ci-retry-guard.sh, no retry).
+      # Dependency-verification failures are retried at most 2 times by ci-retry-guard.sh
+      # (3 attempts total, Gradle modules cache evicted between retries) and exit 1 with
+      # ::error:: only if still failing.
       - name: Assemble app, hook, core (debug)
         run: |
           chmod +x ./gradlew
@@ -565,10 +572,11 @@ jobs:
             exit 1
           fi
           echo "PASS: release policy provider parity"
-      # Retry-guard fixture self-test: pins ci-retry-guard.sh's fail-fast semantics
-      # (verification-failure signatures exit 1 immediately with no retry; transient
-      # failures retry up to the cap and exit 1 there) so a future weakening of the
-      # signature regex is caught here, not in a gradle invocation.
+      # Retry-guard fixture self-test: pins ci-retry-guard.sh's bounded-retry semantics
+      # (verification-failure signatures are retried at most 2 times — 3 attempts total,
+      # Gradle modules cache evicted between retries — and exit 1 with ::error:: only if
+      # still failing; transient failures retry up to the cap and exit 1 there) so a
+      # future weakening of the signature regex is caught here, not in a gradle invocation.
       - name: CI retry guard self-test
         run: bash scripts/ci-retry-guard.test.sh
       # H1 honesty gate: unverified features must never be claimed as working.
@@ -761,6 +769,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # Supply-chain gate: verify the committed wrapper shim matches the
       # official Gradle 8.13 wrapper jar (see gradle/wrapper/README.md and
       # scripts/verify-wrapper.sh). Runs before any ./gradlew invocation.

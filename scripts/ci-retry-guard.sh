@@ -5,12 +5,20 @@
 #
 # Runs <command...> with combined stdout+stderr streamed to the console AND
 # captured to a log. If the command fails AND its output carries a
-# dependency-verification signature (Gradle's dependency verification does
-# not fail intermittently — retrying only hides it), the guard prints a
-# ::error:: with the matched lines and exits 1 IMMEDIATELY, with NO retry.
-# Signature detection is two-pass: a line-based grep, then a CR-dropped,
-# newline-collapsed fallback with the SAME VERIFICATION_RE (Gradle wraps long
-# lines, so a signature can be split across line boundaries).
+# dependency-verification signature, the guard retries the command at most
+# 2 times (3 attempts total, still capped by <max-attempts>), evicting the
+# Gradle modules cache before each verification retry. A truncated/corrupt
+# download is indistinguishable in the output from a tampered artifact, but
+# retrying under strict verification does not weaken it: EVERY attempt is
+# re-verified against verification-metadata.xml, so a tampered artifact (or a
+# wrong pin) fails every attempt and only correct bytes can pass. This guard
+# never writes new verification metadata, never disables verification, and
+# never skips a pin. If verification still fails at the cap, the guard prints
+# a ::error:: with the matched lines and exits 1 (fail-fast at the cap, not
+# on the first attempt). Signature detection is two-pass: a line-based grep,
+# then a CR-dropped, newline-collapsed fallback with the SAME VERIFICATION_RE
+# (Gradle wraps long lines, so a signature can be split across line
+# boundaries).
 # All other failures are retried up to <max-attempts>, sleeping
 # <sleep-seconds> between attempts. Exit 0 when the command eventually
 # succeeds; nonzero otherwise.
@@ -46,7 +54,7 @@ if [ "$#" -lt 1 ]; then
   exit 2
 fi
 
-# Fail-fast signatures (case-insensitive, extended grep). 'Dependency
+# Bounded-retry verification signatures (case-insensitive, extended grep). 'Dependency
 # verification failed' and 'verification-metadata' are the observed CI #304
 # signatures and stay as-is; the `verification[ -]metadata` branch additionally
 # matches the spaced 'Verification metadata' wording (grep -E alternation is
@@ -62,8 +70,9 @@ fi
 # miss a bare line). The newline-collapsed fallback below re-matches with the
 # SAME regex; after CR-dropping + LF collapsing a wrap stands for one extra
 # byte (a CRLF wrap also stands for one byte). Any of
-# these wordings appearing in a FAILED run is a
-# deterministic dependency-verification failure — retrying only hides it. Note:
+# these wordings appearing in a FAILED run is classified as a
+# dependency-verification failure and gets the bounded verification retry
+# described in the header (re-verified on every attempt). Note:
 # the legacy checksum branch STILL requires the trailing context; keep the
 # bare alternative in sync when touching it.
 VERIFICATION_RE='Dependency verification failed|verification[ -]metadata|artifacts? failed verification|failed verification:|checksum (verification|mismatch|failed|missing).{0,200}(verification|metadata|artifact)|artifact (verification|checksum) failed|signature verification (failed|failure|error|exception)|checksum verification failed'
@@ -72,7 +81,52 @@ LOG=$(mktemp "${TMPDIR:-/tmp}/ci-retry-guard.XXXXXX.log")
 [ -n "$LOG" ] || { echo "ci-retry-guard.sh: mktemp failed" >&2; exit 2; }
 trap 'rm -f "$LOG"' EXIT
 
+# Verification failures get at most 2 retries (3 attempts total), and never
+# more attempts than the caller-specified <max-attempts>. The caller cap is
+# not raised: a caller that passed max-attempts=1 or 2 keeps that budget.
+VERIFICATION_MAX_ATTEMPTS=3
+verification_cap=$((10#$MAX_ATTEMPTS))
+if [ "$verification_cap" -gt "$VERIFICATION_MAX_ATTEMPTS" ]; then
+  verification_cap="$VERIFICATION_MAX_ATTEMPTS"
+fi
+max_verification_retries=$((verification_cap - 1))
+
+# Evict the Gradle modules cache before a verification retry so a corrupt or
+# truncated download cannot be replayed from cache. This is deliberately
+# command-agnostic: the guard executes an arbitrary "$@" (call sites include
+# `env VAR=value ./gradlew ...` and `./gradlew --version`), so injecting a
+# Gradle-only dependency-refresh flag would be unsafe and would
+# have to special-case every wrapped command shape. Deleting modules-2 only
+# forces a re-download; strict verification still runs on the next attempt.
+# The eviction is skipped for an empty/root gradle home so a mis-set
+# GRADLE_USER_HOME can never turn this into a blanket rm -rf.
+evict_gradle_modules_cache() {
+  local gradle_home modules_cache
+  if [ -n "${GRADLE_USER_HOME:-}" ]; then
+    gradle_home="$GRADLE_USER_HOME"
+  elif [ -n "${HOME:-}" ]; then
+    gradle_home="$HOME/.gradle"
+  else
+    return 0
+  fi
+  case "$gradle_home" in
+    ""|"/"|"."|"..")
+      echo "$LABEL: skipping Gradle modules cache eviction for unsafe gradle home '$gradle_home'"
+      return 0 ;;
+  esac
+  modules_cache="$gradle_home/caches/modules-2"
+  if [ "$modules_cache" = "/caches/modules-2" ]; then
+    echo "$LABEL: skipping Gradle modules cache eviction for unsafe path '$modules_cache'"
+    return 0
+  fi
+  if [ -e "$modules_cache" ]; then
+    echo "$LABEL: removing possibly corrupt Gradle modules cache before verification retry: $modules_cache"
+    rm -rf -- "$modules_cache" || echo "$LABEL: warning: could not remove $modules_cache; retrying anyway"
+  fi
+}
+
 attempt=1
+verification_retries=0
 while true; do
   : > "$LOG"
   "$@" 2>&1 | tee "$LOG"
@@ -80,34 +134,53 @@ while true; do
   if [ "$rc" -eq 0 ]; then
     exit 0
   fi
+  verification_kind=""
+  verification_multiline=0
   if LC_ALL=C grep -Eaqi "$VERIFICATION_RE" "$LOG"; then
-    echo "::error::$LABEL failed with a dependency-verification error — NOT retrying (verification failures are deterministic; fix verification-metadata.xml or the pinned checksums). Matched lines:"
-    LC_ALL=C grep -Enia "$VERIFICATION_RE" "$LOG" | head -n 3 | LC_ALL=C tr -d '\000-\010\013\014\015-\037\177'
-    exit 1
+    verification_kind="dependency-verification error"
+  else
+    # Multiline fallback: Gradle wraps long lines, so a verification signature
+    # can be split across line boundaries and defeat the line-based grep above.
+    # Drop CR bytes and collapse LF to spaces, then re-match with the SAME
+    # VERIFICATION_RE. After collapsing, a LF wrap stands for one extra byte
+    # (CR bytes are dropped, so a CRLF wrap also stands for exactly one extra
+    # byte), so the legacy `.{0,200}` co-occurrence budget survives wraps; the
+    # budget still caps the collapsed gap at 200 bytes. An LF wrap mid-token
+    # cannot match, but CR bytes are dropped everywhere in the collapsed
+    # stream, so a mid-token CR stitches bytes (deliberate, fail-closed-biased
+    # over-match — endorsed because deleting bytes can only strengthen matches,
+    # never create a non-match or fake a clean bill). Note the widened
+    # surface: the co-occurrence alternative can now match across arbitrary line
+    # boundaries anywhere in the log (still bounded to 200 collapsed bytes; the
+    # anchor must still precede the context word), and `artifact` matches as a
+    # substring (e.g. `artifactory`) — accepted trade-off, pinned by the
+    # `artifactory-in-budget` fixture; the over-budget direction is pinned by
+    # proxy-504-checksum-no-context and overbudget-split-signature. A proxy-504 body with 'checksum mismatch' but no
+    # verification/metadata/artifact wording within the budget STILL does not
+    # match. Full attempt output is already teed to the console; at the
+    # verification cap, print the matched signature(s) bounded (head -n 3),
+    # not the whole collapsed log.
+    if LC_ALL=C grep -Eaqi "$VERIFICATION_RE" < <(tr -d '\r' < "$LOG" | tr '\n' ' '); then
+      verification_kind="dependency-verification error SPLIT ACROSS LINES (multiline match)"
+      verification_multiline=1
+    fi
   fi
-  # Multiline fallback: Gradle wraps long lines, so a verification signature
-  # can be split across line boundaries and defeat the line-based grep above.
-  # Drop CR bytes and collapse LF to spaces, then re-match with the SAME
-  # VERIFICATION_RE. After collapsing, a LF wrap stands for one extra byte
-  # (CR bytes are dropped, so a CRLF wrap also stands for exactly one extra
-  # byte), so the legacy `.{0,200}` co-occurrence budget survives wraps; the
-  # budget still caps the collapsed gap at 200 bytes. An LF wrap mid-token
-  # cannot match, but CR bytes are dropped everywhere in the collapsed
-  # stream, so a mid-token CR stitches bytes (deliberate, fail-closed-biased
-  # over-match — endorsed because deleting bytes can only strengthen matches,
-  # never create a non-match or fake a clean bill). Note the widened
-  # surface: the co-occurrence alternative can now match across arbitrary line
-  # boundaries anywhere in the log (still bounded to 200 collapsed bytes; the
-  # anchor must still precede the context word), and `artifact` matches as a
-  # substring (e.g. `artifactory`) — accepted trade-off, pinned by the
-  # `artifactory-in-budget` fixture; the over-budget direction is pinned by
-  # proxy-504-checksum-no-context and overbudget-split-signature. A proxy-504 body with 'checksum mismatch' but no
-  # verification/metadata/artifact wording within the budget STILL does not
-  # match. Full attempt output is already teed to the console; print the
-  # matched signature(s) bounded (head -n 3), not the whole collapsed log.
-  if LC_ALL=C grep -Eaqi "$VERIFICATION_RE" < <(tr -d '\r' < "$LOG" | tr '\n' ' '); then
-    echo "::error::$LABEL failed with a dependency-verification error SPLIT ACROSS LINES (multiline match) — NOT retrying (verification failures are deterministic; fix verification-metadata.xml or the pinned checksums)."
-    tr -d '\r' < "$LOG" | tr '\n' ' ' | LC_ALL=C grep -Eaio "$VERIFICATION_RE" | head -n 3 | LC_ALL=C tr -d '\000-\010\013\014\016-\037\177' | sed 's/^/     matched: /'
+  if [ -n "$verification_kind" ]; then
+    if [ "$attempt" -lt "$verification_cap" ]; then
+      echo "$LABEL attempt $attempt failed with a $verification_kind — verification retry $((verification_retries + 1)) of $max_verification_retries; evicting possibly corrupt Gradle modules cache and re-verifying on the next attempt"
+      evict_gradle_modules_cache
+      echo "$LABEL attempt $attempt failed, sleep $SLEEP_SECONDS"
+      sleep "$SLEEP_SECONDS"
+      verification_retries=$((verification_retries + 1))
+      attempt=$((attempt + 1))
+      continue
+    fi
+    echo "::error::$LABEL failed with a $verification_kind after $verification_retries verification retries ($attempt attempts total; verification still failing) — giving up (fix verification-metadata.xml or the pinned checksums). Matched lines:"
+    if [ "$verification_multiline" -eq 1 ]; then
+      tr -d '\r' < "$LOG" | tr '\n' ' ' | LC_ALL=C grep -Eaio "$VERIFICATION_RE" | head -n 3 | LC_ALL=C tr -d '\000-\010\013\014\016-\037\177' | sed 's/^/     matched: /'
+    else
+      LC_ALL=C grep -Enia "$VERIFICATION_RE" "$LOG" | head -n 3 | LC_ALL=C tr -d '\000-\010\013\014\015-\037\177'
+    fi
     exit 1
   fi
   if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
