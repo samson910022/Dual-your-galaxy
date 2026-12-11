@@ -46,6 +46,19 @@
 - **無 tested-byte provenance**：測試位元組證據必須來自 manual job 的 `tested-apk-provenance` artifact；`apk-debug` 僅為編譯產物，**不是** tested-byte 證據；無 emulator 時由本機 build 取得且須自行記錄 provenance。其餘章節為摘要，完整限制以本節為準。
 - build／CI 成功、release asset digest 皆**不是**裝置通過證明；§2 人工矩陣維持全部 ☐，不得留空冒充通過。
 
+### 1.3 v0.1.0-beta.4 provenance（2026-12-11 補錄）
+
+本小節只補 beta.4 的 commit／CI 錨，不更新 §2、§6 的任何 pass／UNMEASURED 狀態；上列 beta.3 錨（`fc579de3`、APK `98a3ce20…`、run `#45228233599`／`#45233459919`）保留為歷史記錄。
+
+| 面向 | 狀態 | 證據／限制 |
+| --- | --- | --- |
+| 版本錨定 | 已錨定（文件） | `v0.1.0-beta.4`（versionCode `5`），commit `44aef0bc` |
+| Android CI | SUCCESS | run `48467811151`；此為 JVM/CI 結果，非裝置通過 |
+| Release run | SUCCESS | run `48467830204` |
+| manual emulator matrix | SKIPPED／未測 | 未測，不得寫成通過 |
+| Samsung 實機／人工矩陣 | 未測 | 無 beta.4 正向實機證據；§2 全部 ☐ 維持，BBC 效應仍 experimental／DEVICE-UNVERIFIED |
+| tested-byte／installed-byte provenance | 未記錄 | 無 tested-byte 證據；不填 tree hash、APK digest 等未核實數字，不得以 CI 結果冒充 |
+
 ## 2. 操作矩陣
 
 | # | 操作 | 預期 | 實際 | 通過 |
@@ -107,7 +120,7 @@ Harness 共 60 個自動化測試（`app/src/androidTest`，16 個檔案 / 15 �
 >
 > **本矩陣為 BBC 證據狀態的唯一真相來源（single source of truth）；其餘保留歷史摘要與既有標記的檔案（README／HOOK／TAB7／USAGE／ARCHITECTURE 等）一律以本矩陣為準；既有 ☑/☐ 標記僅為歷史摘要，不得解讀為本版本（beta.3）通過。**
 >
-> 狀態 enum：`POSITIVE-HISTORICAL`／`PARTIAL-POSITIVE`／`UNVERIFIED`／`NEGATIVE-CONFIRMED`／`DESTRUCTIVE-FAIL`／`NOT-TESTED`／`INCONCLUSIVE`。可重查性 enum：`repo-artifact`／`private-only-not-in-repo`／`user-report-only`／`JVM-only`／`CI-only`／`session-only-not-persisted`。每列均標「本 PR 是否獨立稽核：No」。
+> 狀態 enum：`POSITIVE-HISTORICAL`／`PARTIAL-POSITIVE`／`UNVERIFIED`／`NEGATIVE-CONFIRMED`／`DESTRUCTIVE-FAIL`／`NOT-TESTED`／`INCONCLUSIVE`／`NEGATIVE-CONTROL ASSOCIATION`。可重查性 enum：`repo-artifact`／`private-only-not-in-repo`／`user-report-only`／`JVM-only`／`CI-only`／`session-only-not-persisted`。每列均標「本 PR 是否獨立稽核：No」。
 
 | ID | Build / source | 日期時間 | 裝置 / ROM | 項目 | 觀察結果 | 狀態(enum) | 可重查性(enum) | 與本版本（beta.3）的關係 | 限制 / 風險 | 引用 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -127,6 +140,7 @@ Harness 共 60 個自動化測試（`app/src/androidTest`，16 個檔案 / 15 �
 | E-18-U-S23-BBC6 | unified build `3e9ccede`／APK `953803c4…` | 2026-11-18 | S23 Ultra / One UI 9 | 空政策 deletion／SSAID／恢復 | 卸載分身、SSAID 拒絕；reboot＋toggle 恢復；資料全清 | DESTRUCTIVE-FAIL | private-only-not-in-repo | 歷史事故，非本版本通過項 | 「清空才刪」因果已撤回；raw log 私有 | `BBC6_SSAID_INCIDENT.md`；本 PR 是否獨立稽核：No |
 | E-20/21-DELETE | 非空政策冷啟動（11-20／11-21） | 2026-11-20／21 | S23 Ultra / One UI 9 | 系統 DELETE | 非空政策下遭 system uid 刪除 u95 分身；DELETE 早於回調 116–144ms | NEGATIVE-CONFIRMED | private-only-not-in-repo | 負向控制；不解讀為本版本通過 | 觸發機制未證實；raw log 私有、本 PR 未獨立稽核 | `BBC_COLDSTART_DELETE_INCIDENT.md`；本 PR 是否獨立稽核：No |
 | E-23-ABC | 11-23 三臂 A/B/C（不同 App build） | 2026-11-23 | S23 Ultra / One UI 9 | 對照臂 DELETE | A/B/C 皆出現 system uid DELETE；A/B 早於回調（−83/−99 ms、−69/−89 ms），C 無回調可比（process-start 代理、低精度 +103 ms）（ASSOCIATION，非因果） | NEGATIVE-CONFIRMED | private-only-not-in-repo | 負向控制關聯，非本版本通過 | 不同 build；prior data 未還原；C 臂非 pure Samsung baseline（其他 LSPosed/framework 修改仍在、scope row 事後還原、soft reboot）；非因果 | `BBC_COLDSTART_DELETE_INCIDENT.md`；本 PR 是否獨立稽核：No |
+| E-24-XDEV-TAB7 | 跨裝置對比觀察（build 未錨定至 repo commit；Tab S7 模組為舊版） | 2026-11-24 | Tab S7（SM-T870，Android 13／SDK 33／One UI 5／daagent 3.3.00.0）vs S23 Ultra 參照（One UI 9／Android 17／daagent 3.7.x） | 相同 installed-state 基線下 DELETE／SSAID 對比 | Tab S7 以 `pm install-existing --user 95 com.openai.chatgpt` 建立相同 installed-state，冷啟動前後**無** `START DELETE PACKAGE`，DB forbidden/delete/chatgpt 列 0；hook `installed=1`（pid 21538）、callback 觸發但 `merge added 0`（政策不含目標，近似 Arm C）；解鎖後單次 `am start --user 95` 成功（pid 10100，`notLaunched/stopped` true→false），SSAID crash／FATAL／ANR 全 0、keymint 正常；reboot 臂停在鎖屏、daagent 未啟動，僅能說「未觀察到 DELETE」 | NEGATIVE-CONTROL ASSOCIATION | private-only-not-in-repo | 非 beta.4 驗收證據；與 S23 的 DELETE 差異屬 ROM 差異的負向控制關聯，非根因證明、非任何裝置安全結論 | 單一裝置單次對比；reboot 臂不足；SSAID 單次觀察；ROM／framework／模組版本皆為混淆因素，不宣稱 Root／Shizuku／Knox 狀態是原因；Scope A dialog 仍未觸發（§3 Scope A bullet 與 §6「Scope A dialog（issue #73）」段維持 UNMEASURED） | issue #75／#73 2026-11-24 comment；§6 三臂 `E-23-ABC` 參照；本 PR 是否獨立稽核：No |
 | E-B3-HEAD | beta.3 source `fc579de3`／APK `98a3ce20…` | 2026-11-24 review | —（無實機） | BBC effect／tested-byte／manual matrix | 皆 NOT-TESTED／EXPERIMENTAL；CI #45228233599／#45233459919 | NOT-TESTED | CI-only | 即本版本；無實機、無 tested-apk-provenance | build 成功不等於裝置通過 | `docs/ACCEPTANCE.md` §1；本 PR 是否獨立稽核：No |
 | E-JVM-LOCAL-18 | 本機 orchestrator 記錄（unified tree） | 2026-11-18（orchestrator 記錄） | —（JVM） | 本機 JVM tests／build | 1924 JVM tests 全綠；`assembleDebug` OK | POSITIVE-HISTORICAL | JVM-only | 僅 11-18 本機記錄；非本版本（beta.3）驗收證據 | 未錨定 CI run／commit；**不含 locale-instrumentation**；不證明 hook 安裝／callback／裝置行為；raw log 私有、本 PR 未獨立稽核 | `TAB7_BBC_INJECTION_PLAN.md` §12 第 1 條／Addendum B；本 PR 是否獨立稽核：No |
 | E-CI-ANCHORED | beta.3／本 PR CI（#45228233599／#45233459919；run #45326857828（PR #91 審查基線 head `6876be77`）、run #45442918490（Stage C 審查快照 `991fba60`；固定標籤、非最新 head，tree `eadd5222…`）） | 2026-11-24（§1 錨定 run；Stage C 審查快照 run 已錨定） | API 29 emulator（CI；僅 #45228233599／#45326857828／#45442918490；#45233459919 release／publish run 無 emulator job） | build＋locale-instrumentation（CI，僅上述 PR run） | build＋locale-instrumentation SUCCESS 僅屬 #45228233599／#45326857828／#45442918490；instrumentation-manual SKIPPED 亦僅屬上述 PR run；#45233459919 為 §1 的 release／publish run，無 emulator／manual job，不納入上述 emulator 狀態；無 tested-byte provenance；#45442918490 conclusion=success（Stage C 審查快照純文件 run），manual matrix SKIPPED | POSITIVE-HISTORICAL | CI-only | 本版本／本 PR CI 錨點；非本版本裝置通過；Stage C 審查快照 run 亦非 Samsung 實機通過 | CI/emulator only，非 JVM-only、非本版本裝置通過；無 tested-byte；manual matrix SKIPPED | `docs/ACCEPTANCE.md` §1／§1.1／§1.2；本 PR 是否獨立稽核：No |

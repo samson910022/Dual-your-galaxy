@@ -31,7 +31,7 @@ opt-in 只校正「生效前取得同意」的時機，**不是**資料安全保
 
 - **PR #90（#80）：BBC pre-activation opt-in（見上方 breaking change）**——新安裝首次 ON 才取得同意、既有安裝經 owner App bind 分類＋一次性 migrated marker 遷移（未 `Confirmed` 即維持 OFF，草稿值不變）、明確 opt-out 仍最高優先、讀取失敗 fail-closed。
 - **PR #86：DEX `class_defs` 精確驗證**——release gate 改以 DEX `class_defs` 表實際定義驗證目標類別，不再以 descriptor 字串出現與否判定，避免僅有字串／type 參照的假陽性（no descriptor-string false positives）。此為 JVM／CI 閘門，非裝置驗證。
-- **PR #88：身分／選取 fence（#66／#68／#69／#70）**——listing 後 serial drift（#66）、同 id 新 serial 的選取重建（#68）、`VerifyUnknown` 時將 inventory 由 FRESH 降級為 STALE（UNKNOWN 不提升為 STALE）（#69）、clear-selection 的 generation fence（#70）。
+- **PR #88：身分／選取 fence（#66／#68／#69／#70）**——listing 後 serial drift（#66）、同 id 新 serial 的選取重建（#68）、單筆 `VerifyUnknown`：已知 FRESH inventory 降為 STALE；若原本已是 UNKNOWN 則維持 UNKNOWN，不升級為 STALE（#69）、clear-selection 的 generation fence（#70）。
 - **PR #89：fail-closed 持久化／warning retry／consent 生命週期（#76／#77／#78／#81）**——`PolicyTxCoordinator` ticket fence、程序內 risk-ack 狀態不再讀取可能被污染的 `mMap`、repair-hint 的 durabilityUnknown、BBC sequence 的 mint-before-enqueue。
 - **PR #91：文件誠實性／provenance 校正**——僅文件，無行為變更。
 
@@ -47,8 +47,8 @@ opt-in 只校正「生效前取得同意」的時機，**不是**資料安全保
 
 ## 驗證狀態（如實）
 
-- JVM 單元測試在 main CI 為綠：app 1778／hook 601／core 597（main run 48338175870，transient infra fail 後 rerun success；對應 PR run 48329515038 success）。以上僅指**該等 CI run 的 JVM 結果**，不代表裝置行為。
-- release workflow 的簽章與 SHA256SUMS 等閘門仍為 fail-closed（閘門失敗即不發布／不通過），但本節不對尚未產生的 release artifact 作任何已生成或已驗證宣稱。
+- JVM 單元測試在 main CI 為綠：app 1778／hook 601／core 597（main run 48338175870，transient infra fail 後 rerun success；對應 PR run 48329515038 success）。以上僅指**該等 CI run 的 JVM 結果**，不代表裝置行為。最終標籤 commit `44aef0bc` 的 Android CI run 為 `48467811151`、Release run 為 `48467830204`（皆 SUCCESS，manual emulator matrix SKIPPED）；`48338175870` 為功能 merge（`30bbc0679`）當下的 JVM 結果，兩者間只有版本 bump。
+- release workflow 的簽章與 SHA256SUMS 等閘門仍為 fail-closed（閘門失敗即不發布／不通過）；具體 artifact 與 digest 以 Release run `48467830204` 及該 Release 附帶的 `SHA256SUMS.txt` 為準，本 notes 不填未核實的 digest 數字。
 - **DEVICE-UNVERIFIED（本版本未實機驗證）**：
   - BBC 跨行程可見性（LSPosed remote-prefs 在 hooked app 中的實際讀取時機）；
   - opt-in／遷移在真實裝置上的矩陣（#80 維持 OPEN）；
