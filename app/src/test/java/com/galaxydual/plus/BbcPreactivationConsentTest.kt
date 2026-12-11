@@ -119,10 +119,33 @@ class BbcPreactivationConsentTest {
         assertTrue("must declare a tracked handle",
             main.contains("private var bbcPreactivationDialog: AlertDialog? = null"))
         val onDestroy = block(main, "override fun onDestroy()")
-        assertTrue("onDestroy must dismiss the consent dialog",
+        // PR2 / F-4: onDestroy must take the silent path (listeners detached
+        // before dismiss) so teardown can never fire the onCancel restore.
+        assertTrue("onDestroy must silently dismiss the consent dialog",
+            onDestroy.contains("dismissBbcConsentDialogSilently()"))
+        assertFalse("onDestroy must not bare-dismiss the consent dialog (F-4)",
             onDestroy.contains("bbcPreactivationDialog?.dismiss()"))
         assertTrue("onDestroy must clear the consent handle",
             onDestroy.contains("bbcPreactivationDialog = null"))
+    }
+
+    // PR2 / F-A2-1 方案 (i): pin the ORDER inside the silent-dismiss helper —
+    // both listeners must be detached BEFORE dismiss() runs, otherwise a
+    // teardown dismiss could still fire onCancel -> cancelPreactivationOptIn.
+    // This locks source order only; it is not device-behaviour evidence.
+    @Test
+    fun silentDismiss_detachesListenersBeforeDismiss() {
+        val helper = block(main, "private fun dismissBbcConsentDialogSilently(")
+        val cancelDetach = helper.indexOf("setOnCancelListener(null)")
+        val dismissDetach = helper.indexOf("setOnDismissListener(null)")
+        val dismiss = helper.indexOf(".dismiss()")
+        assertTrue("helper must detach the cancel listener", cancelDetach >= 0)
+        assertTrue("helper must detach the dismiss listener", dismissDetach >= 0)
+        assertTrue("helper must dismiss the dialog", dismiss >= 0)
+        assertTrue("cancel listener must be detached BEFORE dismiss",
+            cancelDetach < dismiss)
+        assertTrue("dismiss listener must be detached BEFORE dismiss",
+            dismissDetach < dismiss)
     }
 
     @Test
