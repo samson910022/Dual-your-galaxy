@@ -16,7 +16,8 @@ package com.galaxydual.hook
 // THE FAILURE MAPPING IS ALL-OR-NOTHING:
 //   any read failure / invalid classification / wrong type / torn generation
 //   -> optIn = null, classification = null, migrated = null (and the coherent
-//      snapshot's runtimeEnabled = null, coherent = false)
+//      snapshot's runtimeEnabled = null, coherent = false; the PR3 epoch
+//      fields are then 0L, with coherent=false closing the gate)
 // A transient remote-prefs outage must NEVER be converted into "existing
 // install" or into an authorization. An ABSENT classification key is a normal
 // pre-rollout state: it stays null (not a failure) and fails closed at the
@@ -28,6 +29,9 @@ data class BbcPreactivationPrefs(
     val optIn: Boolean?,
     val classification: String?,
     val migrated: Boolean?,
+    // PR3 revocation epochs (Long); absent keys are normalized to 0 (match).
+    val consentEpoch: Long = 0L,
+    val grantedConsentEpoch: Long = 0L,
 )
 
 // Phase B (B1): the ONE coherent snapshot consumed by BOTH final BBC stages.
@@ -43,6 +47,9 @@ internal data class BbcCoherentPrefsSnapshot(
     val optIn: Boolean?,
     val classification: String?,
     val migrated: Boolean?,
+    // PR3 revocation epochs (Long), read from the SAME generation; absent = 0.
+    val consentEpoch: Long = 0L,
+    val grantedConsentEpoch: Long = 0L,
     // The hybrid stage's runtime opt-out, read from the SAME generation. The
     // legacy absent-key default (true) is applied by [readBbcCoherentPrefs].
     val runtimeEnabled: Boolean?,
@@ -50,15 +57,23 @@ internal data class BbcCoherentPrefsSnapshot(
     val versionAfter: VersionProbeResult,
     val coherent: Boolean,
 ) {
-    /** The pre-activation stage consumes only its three original fields. */
+    /** The pre-activation stage consumes only its original fields plus the epochs. */
     fun preactivationPrefs(): BbcPreactivationPrefs =
-        BbcPreactivationPrefs(optIn, classification, migrated)
+        BbcPreactivationPrefs(
+            optIn,
+            classification,
+            migrated,
+            consentEpoch,
+            grantedConsentEpoch,
+        )
 
     companion object {
         fun failClosed(): BbcCoherentPrefsSnapshot = BbcCoherentPrefsSnapshot(
             optIn = null,
             classification = null,
             migrated = null,
+            consentEpoch = 0L,
+            grantedConsentEpoch = 0L,
             runtimeEnabled = null,
             versionBefore = VersionProbeResult.Unavailable,
             versionAfter = VersionProbeResult.Unavailable,
@@ -142,6 +157,11 @@ internal class MapBackedBbcPreactivationPrefsView(
 //  - runtime (bbc_injection_enabled): absent => legacy defValue=true (the
 //    pre-activation gate is now the consent authority); a throw/wrong type
 //    fails the whole snapshot.
+//  - consent epochs (bbc_consent_epoch / bbc_consent_granted_epoch): absent
+//    => 0L (not a failure; 0 == 0 matches for pre-rollout installs); present
+//    => getLong, so a wrong type / present-null throws like Android and
+//    fails the whole snapshot; a negative value is corrupt (like a corrupt
+//    version) and also fails the whole snapshot.
 //  - packages / version: still READ, but ONLY as failure detectors (e.g. a
 //    corrupt version key must fail the whole snapshot). They are NEVER used to
 //    infer a legacy install / consent — see BbcPreactivationGate.
@@ -219,6 +239,32 @@ internal fun readBbcCoherentPrefs(view: BbcPreactivationPrefsView): BbcCoherentP
         view.getBoolean(PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED, true)
     }
 
+    // PR3 revocation epochs, from the SAME generation via the same double-read
+    // coherence pattern. Absent => 0L (no failure); present => getLong (wrong
+    // type / present-null throws through read() and fails the whole snapshot);
+    // negative => corrupt, fail the whole snapshot like a corrupt version.
+    // A null here only occurs alongside failed=true, so the 0L fallback is
+    // never part of a coherent snapshot.
+    val consentEpoch = coherent {
+        if (!view.contains(PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH)) {
+            0L
+        } else {
+            val value = view.getLong(PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH, 0L)
+            if (value < 0L) failed = true
+            value
+        }
+    } ?: 0L
+
+    val grantedConsentEpoch = coherent {
+        if (!view.contains(PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH)) {
+            0L
+        } else {
+            val value = view.getLong(PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH, 0L)
+            if (value < 0L) failed = true
+            value
+        }
+    } ?: 0L
+
     // Lower fence: a torn tuple / corrupt version fails the whole snapshot.
     val versionAfter = probe()
     if (versionBefore is VersionProbeResult.Invalid ||
@@ -235,6 +281,8 @@ internal fun readBbcCoherentPrefs(view: BbcPreactivationPrefsView): BbcCoherentP
         optIn = optIn,
         classification = classification,
         migrated = migrated,
+        consentEpoch = consentEpoch,
+        grantedConsentEpoch = grantedConsentEpoch,
         runtimeEnabled = runtimeEnabled,
         versionBefore = versionBefore,
         versionAfter = versionAfter,

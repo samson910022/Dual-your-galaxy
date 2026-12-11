@@ -89,6 +89,18 @@ object PolicySource {
     const val POLICY_KEY_BBC_PREACTIVATION_OPTIN = "bbc_preactivation_optin"
     const val POLICY_KEY_BBC_LEGACY_MIGRATED = "bbc_legacy_migrated"
 
+    // PR3 (#80 revocation): consent epoch pair (Long, same dual_policy group).
+    // POLICY_KEY_BBC_CONSENT_EPOCH is the current epoch (incremented on
+    // revocation by the App writer); POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH is
+    // the snapshot recorded at grant time. An absent key is 0 for both: the
+    // pre-rollout neutral state, so existing installs read 0 == 0 (match, no
+    // forced re-consent) until a revocation diverges current from granted.
+    // Renaming either key abandons persisted revocation state (breaking
+    // change; review required). Overflow saturation is writer-side (Stage 2);
+    // the Hook gate only compares for equality.
+    const val POLICY_KEY_BBC_CONSENT_EPOCH = "bbc_consent_epoch"
+    const val POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH = "bbc_consent_granted_epoch"
+
     // PR #90 Phase A (P0): DURABLE install classification. The owner App writes
     // this key (in the writable XposedService remote-prefs channel) BEFORE any
     // new-generation packages/version write, under the same versionCommitLock.

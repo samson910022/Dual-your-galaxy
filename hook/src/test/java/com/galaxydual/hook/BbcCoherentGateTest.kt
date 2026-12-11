@@ -327,6 +327,79 @@ class BbcCoherentGateTest {
     }
 
     @Test
+    fun epochMismatchCoherentSnapshotStillClosesGate() {
+        // PR3: epochs come from the SAME single getAll() as every other field;
+        // a coherent-but-mismatched snapshot (revoked) must still gate OFF.
+        val executor = CountingExecutor(newExecutor())
+        val prefs = CountingPrefs(
+            mapOf(
+                optInKey to true,
+                PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION to granted,
+                runtimeKey to true,
+                PolicySource.POLICY_KEY_EXTRA_PACKAGES to setOf("com.example.pkg"),
+                PolicySource.POLICY_KEY_EXTRA_VERSION to 4L,
+                PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH to 1L,
+                PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH to 0L,
+            ),
+        )
+        val observed = AtomicReference<BbcCoherentPrefsSnapshot?>()
+        try {
+            assertFalse(finalGate(
+                prefs, executor,
+                timeoutMs = GENEROUS_READ_TIMEOUT_MS,
+                snapshotSpy = { observed.set(it) },
+            ))
+            assertEquals(1, executor.submissions.get())
+            assertEquals("epoch must come from the one getAll() copy", 1, prefs.getAllCalls)
+            assertEquals(0, prefs.editCalls)
+            val snapshot = observed.get()
+            assertNotNull(snapshot)
+            assertTrue("mismatch snapshot itself is coherent", snapshot!!.coherent)
+            assertEquals(1L, snapshot.consentEpoch)
+            assertEquals(0L, snapshot.grantedConsentEpoch)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun wrongTypeEpochFailsWholeSnapshotAndClosesGate() {
+        // PR3: a present-but-wrong-type epoch is corrupt, not absent=0; with a
+        // generous timeout the spy distinguishes a real fail-closed snapshot
+        // from a timeout-produced null.
+        val executor = CountingExecutor(newExecutor())
+        val prefs = CountingPrefs(
+            mapOf(
+                optInKey to true,
+                PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION to granted,
+                runtimeKey to true,
+                PolicySource.POLICY_KEY_EXTRA_PACKAGES to setOf("com.example.pkg"),
+                PolicySource.POLICY_KEY_EXTRA_VERSION to 4L,
+                PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH to "1",
+                PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH to 1L,
+            ),
+        )
+        val observed = AtomicReference<BbcCoherentPrefsSnapshot?>()
+        try {
+            assertFalse(finalGate(
+                prefs, executor,
+                timeoutMs = GENEROUS_READ_TIMEOUT_MS,
+                snapshotSpy = { observed.set(it) },
+            ))
+            assertEquals(1, executor.submissions.get())
+            assertEquals(1, prefs.getAllCalls)
+            assertEquals(0, prefs.editCalls)
+            assertEquals(
+                "wrong-type epoch must yield the fail-closed snapshot, not a timeout null",
+                BbcCoherentPrefsSnapshot.failClosed(),
+                observed.get(),
+            )
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
     fun stickyRuntimeOptOutIsPreservedByCoherentDecision() {
         // A coherent snapshot whose runtime read failed (null) still keeps a
         // process-local confirmed-OFF inside the TTL — sticky/CAS/clock logic

@@ -103,6 +103,30 @@ class BbcPreactivationReadOnlyTest {
     }
 
     @Test
+    fun epochKeysAreReadWithoutAnyWriteAttempt() {
+        // PR3: the new epoch keys are read from the same getAll() copy and the
+        // fake's edit() counter must still be zero — a mismatched revoked
+        // legacy snapshot reads its epochs correctly but stays CLOSED.
+        val prefs = ReadOnlyFakePrefs(
+            mapOf(
+                PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION to
+                    PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING,
+                PolicySource.POLICY_KEY_BBC_LEGACY_MIGRATED to true,
+                PolicySource.POLICY_KEY_EXTRA_PACKAGES to setOf("com.example.old"),
+                PolicySource.POLICY_KEY_EXTRA_VERSION to 1L,
+                PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH to 1L,
+                PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH to 0L,
+            ),
+        )
+        val snapshot = BbcPreactivationHookReader.read(prefs)
+        assertEquals(1L, snapshot.consentEpoch)
+        assertEquals(0L, snapshot.grantedConsentEpoch)
+        assertFalse(BbcPreactivationHookReader.effectOpen(true, snapshot))
+        assertFalse(BbcPreactivationHookReader.effectOpen(true, prefs))
+        assertEquals("zero write attempts even with epoch keys present", 0, prefs.editCalls)
+    }
+
+    @Test
     fun nullRemotePrefsFailsClosed() {
         val snapshot = BbcPreactivationHookReader.read(null)
         assertEquals(BbcPreactivationPrefs(null, null, null), snapshot)

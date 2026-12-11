@@ -451,11 +451,17 @@ class BbcPreactivationPrefsTest {
                 PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED to false,
                 PolicySource.POLICY_KEY_EXTRA_PACKAGES to setOf("com.example.pkg"),
                 PolicySource.POLICY_KEY_EXTRA_VERSION to 3L,
+                PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH to 5L,
+                PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH to 3L,
             ),
         )
         val s = readBbcCoherentPrefs(view)
         assertEquals(true, s.coherent)
         assertEquals(true, s.optIn)
+        assertEquals(5L, s.consentEpoch)
+        assertEquals(3L, s.grantedConsentEpoch)
+        assertEquals(5L, s.preactivationPrefs().consentEpoch)
+        assertEquals(3L, s.preactivationPrefs().grantedConsentEpoch)
         assertEquals(
             PolicySource.INSTALL_CLASSIFICATION_EXPLICITLY_GRANTED,
             s.classification,
@@ -464,5 +470,125 @@ class BbcPreactivationPrefsTest {
         assertEquals(false, s.runtimeEnabled)
         assertEquals(VersionProbeResult.Present(3L), s.versionBefore)
         assertEquals(s.versionBefore, s.versionAfter)
+    }
+
+    // ---- PR3 consent epochs: present / absent / wrong-type / negative ----
+
+    @Test
+    fun epochKeysPresentLongAreReadCoherently() {
+        val view = MapBackedBbcPreactivationPrefsView(
+            mapOf(
+                PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN to true,
+                PolicySource.POLICY_KEY_EXTRA_PACKAGES to setOf("com.example.pkg"),
+                PolicySource.POLICY_KEY_EXTRA_VERSION to 1L,
+                PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH to 2L,
+                PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH to 2L,
+            ),
+        )
+        val s = readBbcCoherentPrefs(view)
+        assertTrue(s.coherent)
+        assertEquals(2L, s.consentEpoch)
+        assertEquals(2L, s.grantedConsentEpoch)
+        assertEquals(2L, s.preactivationPrefs().consentEpoch)
+        assertEquals(2L, s.preactivationPrefs().grantedConsentEpoch)
+    }
+
+    @Test
+    fun epochKeysAbsentAreZeroAndCoherent() {
+        val view = MapBackedBbcPreactivationPrefsView(
+            mapOf(
+                PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN to true,
+                PolicySource.POLICY_KEY_EXTRA_PACKAGES to setOf("com.example.pkg"),
+                PolicySource.POLICY_KEY_EXTRA_VERSION to 1L,
+            ),
+        )
+        val s = readBbcCoherentPrefs(view)
+        assertTrue(s.coherent)
+        assertEquals(0L, s.consentEpoch)
+        assertEquals(0L, s.grantedConsentEpoch)
+    }
+
+    @Test
+    fun wrongTypeEpochKeysThrowLikeAndroidAndFailWholeSnapshot() {
+        // String / Int / present-null epoch values are corrupt (never defValue).
+        val cases = listOf<Pair<String, Any?>>(
+            PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH to "2",
+            PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH to "2",
+            PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH to 2,
+            PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH to 2,
+            PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH to null,
+            PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH to null,
+        )
+        for ((key, badValue) in cases) {
+            val view = MapBackedBbcPreactivationPrefsView(
+                mapOf<String, Any?>(
+                    PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN to true,
+                    PolicySource.POLICY_KEY_EXTRA_PACKAGES to setOf("com.example.pkg"),
+                    PolicySource.POLICY_KEY_EXTRA_VERSION to 1L,
+                    key to badValue,
+                ),
+            )
+            assertThrowsClassCast { view.getLong(key, 0L) }
+            assertFalse("key=$key badValue=$badValue must be incoherent",
+                readBbcCoherentPrefs(view).coherent)
+            assertEquals(failClosed, readBbcPreactivationPrefs(view))
+        }
+    }
+
+    @Test
+    fun negativeEpochKeysFailWholeSnapshot() {
+        for (key in listOf(
+            PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH,
+            PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH,
+        )) {
+            val view = MapBackedBbcPreactivationPrefsView(
+                mapOf(
+                    PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN to true,
+                    PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION to
+                        PolicySource.INSTALL_CLASSIFICATION_EXPLICITLY_GRANTED,
+                    PolicySource.POLICY_KEY_EXTRA_PACKAGES to setOf("com.example.pkg"),
+                    PolicySource.POLICY_KEY_EXTRA_VERSION to 1L,
+                    key to -1L,
+                ),
+            )
+            assertFalse("negative $key must be incoherent",
+                readBbcCoherentPrefs(view).coherent)
+            assertEquals(failClosed, readBbcPreactivationPrefs(view))
+            assertFalse(BbcPreactivationHookReader.effectOpen(true, readBbcPreactivationPrefs(view)))
+        }
+    }
+
+    // Flips an epoch Long between the two coherent reads — no exception, so
+    // only the double-read snapshot can detect it (cf. FlippingBooleanView).
+    private class FlippingLongView : BbcPreactivationPrefsView {
+        private var epochCalls = 0
+
+        override fun contains(key: String): Boolean = key in setOf(
+            PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN,
+            PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH,
+            PolicySource.POLICY_KEY_EXTRA_PACKAGES,
+            PolicySource.POLICY_KEY_EXTRA_VERSION,
+        )
+
+        override fun getBoolean(key: String, defValue: Boolean): Boolean =
+            if (key == PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN) true else defValue
+
+        override fun getString(key: String): String? = null
+        override fun getStringSet(key: String): Set<String>? = setOf("com.example.pkg")
+
+        override fun getLong(key: String, defValue: Long): Long = when (key) {
+            PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH -> {
+                epochCalls++
+                epochCalls.toLong()
+            }
+            PolicySource.POLICY_KEY_EXTRA_VERSION -> 1L
+            else -> defValue
+        }
+    }
+
+    @Test
+    fun mutatingEpochBetweenCoherentReadsFailsWholeSnapshot() {
+        assertEquals(failClosed, readBbcPreactivationPrefs(FlippingLongView()))
+        assertFalse(readBbcCoherentPrefs(FlippingLongView()).coherent)
     }
 }
