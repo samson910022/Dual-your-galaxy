@@ -136,19 +136,97 @@ commit 清除 opt-in／marker，因此**若資料還原或卸載 wipe 未如預�
 舊的 `bbc_preactivation_optin=true` 殘留**，Hook 會視為已同意而開閘；這是
 remote-prefs 生命週期與 reinstall 語意的已知限制，不是資料安全保證。
 `docs/TAB7_BBC_INJECTION_PLAN.md` 是舊規劃文件，其 `pm clear`／卸載 wipe
-描述需重新確認，不是現行保證。目前沒有已驗證的
-App 內撤回路徑：使用者明確 OFF 只會寫入 runtime=false 並在同一 commit 清除 pending
-標記，同意鍵保留；若 classification＋migration marker 殘留，legacy 授權仍可能生效
-（實際效應仍受 runtime opt-out 約束：成功持久化的 OFF 仍會關閉最終效應；此處指同意本身未被撤回）。
+描述需重新確認，不是現行保證。PR3 起的使用者撤回路徑見下「Epoch 撤回」章節：
+使用者明確 OFF 仍寫入 runtime=false 並在同一 commit 清除 pending 標記，同時遞增
+同意 epoch；殘留的 `optIn=true`／classification＋migration marker 與新 epoch 不匹配後
+不再授權（hook 端待下次讀到 prefs，非即時，SEC-F1 限制不變）。
 同意鍵位於 LSPosed daemon 側的 remote prefs（不是 App 私有資料），其生命週期仍
 DEVICE-UNVERIFIED，不能保證清除 App 資料即可撤回同意；以上為生命週期描述，
-不是撤回操作建議。分類鍵本身永遠不能撤銷同意。
+不是撤回操作建議。分類鍵本身永遠不能撤銷同意（撤回由 epoch 遞增達成）。
+
+## Epoch 撤回（PR3，#80 撤回子項）
+
+PR3 解決 #80 的「撤回」子項：使用者 OFF／停用時遞增同意 epoch，使殘留的舊授權與
+legacy 分類在下次讀到時不再匹配、不能復活；但生效定義為「hook 行程下次讀到 prefs
+時」（最終一致），不宣稱即時生效（見下 SEC-F1 限制）。
+
+- **雙鍵 schema（皆 `Long`、同住 `dual_policy`）**：
+  `bbc_consent_epoch`（`POLICY_KEY_BBC_CONSENT_EPOCH`，目前 epoch，缺席 = `0`）與
+  `bbc_consent_granted_epoch`（`POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH`，授權時快照，
+  缺席 = `0`）。兩鍵皆缺席 → `0 == 0` 匹配，既有安裝零行為變化、不強制重新同意、
+  不改寫任何既有鍵；只有一鍵缺席時另一鍵與 `0` 比較（例如 current 已遞增為 `1`
+  而 granted 仍缺席 → 不匹配，撤回對 legacy 殘留生效）。
+- **原子寫入位置（皆在既有 `versionCommitLock` 內、單一 editor 單次 `commit()`，
+  不新增 commit 模式、不觸碰政策草稿鍵）**：
+  - Grant：`HookPolicyStore.saveBbcConsentGrantRaw` 在同一個 editor 內於
+    `optin=true`＋`pending=true` 之外，以 `contains()` 把關讀出的 current 寫入
+    `granted=current`（缺席得 `0`）。讀取與 commit 同一臨界區，防 grant／revoke 競態。
+  - Revoke（runtime 寫入 seam `HookPolicyStore.saveBbcRuntimeAndPendingRaw`）：
+    **僅 `enabled==false`** 時在同一個 editor 內以飽和遞增寫入 current
+    （`current >= Long.MAX_VALUE` 時保持 `MAX` 並把 granted 覆寫為 `MAX-1`，保證
+    不匹配）；`enabled==true`（consumer enable／resync 補寫）絕不讀、不增、不寫 epoch。
+    epoch 讀取拋錯 → 整筆 commit 中止回 `Unknown`、三／四鍵皆不落盤（不得半寫）。
+  - Bind-time 分類確認、`saveRaw` 草稿／分類寫入、對話框取消（零寫入）皆不觸碰 epoch；
+    deprecated 單鍵 seam `setBbcPreactivationOptInDetailed` 維持 test-only、不 stamp granted。
+- **Hook 決策表增量（`bbcPreactivationGate`，順序在既有列 1–2 之後、`optIn=true` 與
+  legacy 分支之前）**：
+
+  | compile | optIn | epoch（granted vs current） | legacy（classification＋migrated=true） | 輸出 |
+  | --- | --- | --- | --- | --- |
+  | false | 任意 | 任意 | 任意 | OFF |
+  | true | false | 任意 | 任意 | OFF（明確 opt-out 最高優先） |
+  | true | 任意 | **不匹配**（含任一負數） | 任意 | **OFF**（撤回：舊授權／舊 legacy 不再復活） |
+  | true | true | 匹配 | 任意 | ON |
+  | true | null | 匹配 | 是 | ON |
+  | true | null | 匹配 | 否（未遷移／無效分類／未知） | OFF |
+
+  逐情境：fresh grant 匹配（`N/N`）→ ON；legacy 匹配（`0/0`）→ ON；撤回後舊授權
+  （`granted=0, current=1`）→ OFF；撤回後舊 legacy → OFF；重新 grant（`1/1`）→ ON；
+  `optIn=false` 與 compile 關閉仍各自先行短路。reader 側型別錯誤／負數視為毀損，
+  整份 coherent snapshot fail-closed（`coherent=false`），負值永不進入 gate 比較。
+- **App `resolve()` 映射（不新增 UI 狀態）**：epoch 不匹配映射到既有 `NotGranted`
+  （TRUE＋不匹配、已確認 legacy＋不匹配皆然；下次 ON 必彈重新同意）。
+  `classificationConfirmed` 只是「此 generation 分類 commit 已成功」，與 epoch 匹配是
+  AND 關係、不得繞過 epoch；未確認 legacy 維持既有 keep 語意。`grantedFromThisRead`
+  必須加 `epochMatch` 前置，撤回後的 TRUE 讀取不得 promotion 為 resync 補寫理由。
+  同 generation 內已 `Granted`／`Legacy` 者遇後續 resync 的 epochMismatch 同樣落
+  `NotGranted` 並清除授權 stamp（不等下次 generation 變化）。
+- **優先序：fence > coherent > epoch**。session fence（durable Unknown fence，決定 7）
+  仍在 epoch 判斷之前且無條件保持：同 prefs 污染讀取即使 epoch 看似匹配也不能清 fence；
+  `!coherent`／`UNAVAILABLE` 亦先行保持。epoch 欄位與 `optIn`／`migrated`／`runtime`
+  同來自同一 coherent snapshot，無跨代混合。此優先序與決定 7「fence 單調、只有
+  `Confirmed` grant 或不同 prefs instance 的權威 resync 可清除」相容、不放寬。
+- **UI 呈現（Stage 3，toast-only 主案 U3）**：使用者 OFF 的 per-intent `Confirmed(false)`
+  才顯示誠實提示 toast（`settings_bbc_consent_revoke_restart_hint`，三語），明示待
+  hook 行程下次讀到設定（通常需重啟 Hook 行程或重新開機）才生效；`Unknown`／`Skipped`、
+  bind／resync／effect-read 路徑不觸發。既有常駐 summary 投影不改、作為 TalkBack 保底，
+  故新提示對 TalkBack 是否被宣告**未驗證**（見下 DEVICE-UNVERIFIED），不得宣稱已驗。
+- **殘餘限制（保留，不得省略）**：同意已撤回≠hook 已停止（SEC-F1）——hook 行程在下次
+  讀到 prefs 前仍可能讀到快取舊值、注入可能繼續；opt-out 仍非 #75 防護
+  （此開關不是 Samsung 冷啟動刪除防護）；跨行程可見性與一切實機行為仍
+  **DEVICE-UNVERIFIED**。新版 app＋舊 hook 時舊 gate 忽略 epoch 鍵，撤回的 hook 端
+  阻擋需 app 與 hook 同版升級混搭不保證；舊 app＋新 hook 因雙鍵缺席 = `0/0` 而零變化。
+  回滾本 PR 後舊 code 忽略 epoch 鍵、行為回到 PR3 前（已遞增的 current 靜默殘留、不需
+  清 prefs），再升級時若 current 與 granted 不匹配將多彈一次同意（一次性、fail-closed
+  方向）。Downgrade 至舊 app 期間的 OFF 不遞增 epoch、撤回狀態不保證（降級非安全邊界，
+  與既有 downgrade 立場一致，不另加防護）。
+- **epoch 毀損恢復限制**：epoch 任一鍵型別錯誤／負數時雙側讀取恆 fail-closed（負值永不
+  進入 gate 比較）。**`bbc_consent_epoch`（current）鍵**錯型別時 writer 讀取拋錯、整筆
+  寫入中止回 Unknown；current 負數時讀取端恆 mask、無專用修復路徑（小負值僅理論上依
+  OFF 公式逐次爬回、之後再 grant 才可能完全恢復，不宣稱可由 App 內操作回復）。
+  **`bbc_consent_granted_epoch`（granted）鍵**單獨錯型別／負數（current 合法）時，grant
+  路徑不讀 granted、直接同 commit 以 `putLong` 覆寫 `granted=current`，機制上可一次
+  覆寫治癒該單鍵（治癒落盤前讀取端仍整份 fail-closed）。除該例外外，實務恢復需清除該
+  `dual_policy` remote prefs 資料（非清除 App 私有資料；政策草稿可能一併遺失），屬刻意
+  fail-closed 取捨。
 
 ## 破壞性變更與 key 穩定性
 
 `bbc_preactivation_optin`、`bbc_legacy_migrated`、`install_classification`
-（連同其分類值字彙）與 app-only 的 `bbc_enable_pending` 是
-breaking-change-sensitive keys。**重命名任何一個或其值都會放棄已持久化的
+（連同其分類值字彙）、`bbc_consent_epoch`／`bbc_consent_granted_epoch` 與
+app-only 的 `bbc_enable_pending` 是
+breaking-change-sensitive keys（epoch 雙鍵改名即放棄已持久化的撤回／授權快照狀態）。
+**重命名任何一個或其值都會放棄已持久化的
 同意／遷移／分類狀態**（`bbc_enable_pending` 改名只會失去 pending-enable 收斂，
 方向是 fail-closed：不會因此多開效應），必須經過明確的遷移計劃與審查；
 `BbcPreactivationGateTest` 以字面值 pin 住鍵與值。
@@ -179,7 +257,8 @@ breaking-change-sensitive keys。**重命名任何一個或其值都會放棄已
 - **已知殘餘風險（P3-1／P3-STAMP-1／P3-CB-1，未修）**：未持久化的 OFF
   （runtime commit 回 Unknown）在行程死亡後，若 `bbc_enable_pending` 仍在，
   cold-start coherent resync 可能補寫一次 ON，把該 OFF 反轉；這是同意生命週期的
-  殘餘風險（durable OFF epoch 未實作，以免破壞 R5-04／R6-02 的 OFF-wins 語意）。
+  殘餘風險（已持久化的 OFF 自 PR3 起在同一 commit 遞增 epoch、見上「Epoch 撤回」章節；
+  未持久化／`Unknown` 的 OFF 因未落盤仍可能被此補寫反轉，維持未修）。
   `BbcToggleRuntimeState.applyOutcome` 在 `session==null` 的 Unknown 會把較新
   session stamp 覆寫為 null（保守歸屬；未改以免把無法歸屬的結果錯記到舊 session）。
   `executeConsentWrite` 的 UI callback 傳原始 commit outcome；若 holder 因
