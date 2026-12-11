@@ -118,12 +118,136 @@ class BbcPreactivationGateTest {
         }
     }
 
+    // ---- PR3 consent-epoch revocation (design §2.2, pure equality) ----
+
+    @Test
+    fun epochFreshGrantMatchOpens() {
+        // 0/0 (pre-rollout / first grant) and N/N (re-grant after revocation).
+        assertTrue(
+            bbcPreactivationGate(
+                true, true, null, null,
+                consentEpoch = 0L, grantedConsentEpoch = 0L,
+            ).effectOpen,
+        )
+        assertTrue(
+            bbcPreactivationGate(
+                true, true, null, null,
+                consentEpoch = 7L, grantedConsentEpoch = 7L,
+            ).effectOpen,
+        )
+    }
+
+    @Test
+    fun epochLegacyMatchOpens() {
+        assertTrue(
+            bbcPreactivationGate(
+                true, null, preUpgrade, true,
+                consentEpoch = 0L, grantedConsentEpoch = 0L,
+            ).effectOpen,
+        )
+    }
+
+    @Test
+    fun epochRevokeAfterOldOptInCloses() {
+        // Residual optIn=true must not resurrect a revoked consent.
+        assertFalse(
+            bbcPreactivationGate(
+                true, true, null, null,
+                consentEpoch = 1L, grantedConsentEpoch = 0L,
+            ).effectOpen,
+        )
+    }
+
+    @Test
+    fun epochRevokeAfterOldLegacyCloses() {
+        // Residual classification + marker must not resurrect via legacy path.
+        assertFalse(
+            bbcPreactivationGate(
+                true, null, preUpgrade, true,
+                consentEpoch = 1L, grantedConsentEpoch = 0L,
+            ).effectOpen,
+        )
+    }
+
+    @Test
+    fun epochRegrantOpens() {
+        assertTrue(
+            bbcPreactivationGate(
+                true, true, null, null,
+                consentEpoch = 1L, grantedConsentEpoch = 1L,
+            ).effectOpen,
+        )
+    }
+
+    @Test
+    fun epochMatchDoesNotOverrideOptOutOrCompileGate() {
+        assertFalse(
+            "optIn=false wins over a matching epoch",
+            bbcPreactivationGate(
+                true, false, null, null,
+                consentEpoch = 3L, grantedConsentEpoch = 3L,
+            ).effectOpen,
+        )
+        assertFalse(
+            "compile=false wins over a matching epoch",
+            bbcPreactivationGate(
+                false, true, preUpgrade, true,
+                consentEpoch = 3L, grantedConsentEpoch = 3L,
+            ).effectOpen,
+        )
+    }
+
+    @Test
+    fun epochAnyNegativeCloses() {
+        // Either side negative is defensive OFF, even if both are equal.
+        for ((current, grantedEpoch) in listOf(-1L to 0L, 0L to -1L, -1L to -1L)) {
+            assertFalse(
+                "optIn=true with current=$current granted=$grantedEpoch",
+                bbcPreactivationGate(
+                    true, true, null, null,
+                    consentEpoch = current, grantedConsentEpoch = grantedEpoch,
+                ).effectOpen,
+            )
+            assertFalse(
+                "legacy with current=$current granted=$grantedEpoch",
+                bbcPreactivationGate(
+                    true, null, preUpgrade, true,
+                    consentEpoch = current, grantedConsentEpoch = grantedEpoch,
+                ).effectOpen,
+            )
+        }
+    }
+
+    @Test
+    fun epochMaxBoundaryIsPureEquality() {
+        // Saturation is writer-side; the gate only compares. MAX/MAX opens,
+        // MAX-1 (granted) vs MAX (current) closes.
+        assertTrue(
+            bbcPreactivationGate(
+                true, true, null, null,
+                consentEpoch = Long.MAX_VALUE, grantedConsentEpoch = Long.MAX_VALUE,
+            ).effectOpen,
+        )
+        assertFalse(
+            bbcPreactivationGate(
+                true, true, null, null,
+                consentEpoch = Long.MAX_VALUE,
+                grantedConsentEpoch = Long.MAX_VALUE - 1L,
+            ).effectOpen,
+        )
+    }
+
     @Test
     fun migrationSafetyKeyLiteralsArePinned() {
         // MIGRATION-SAFETY PIN (not a behavior test): renaming any of these
         // strings abandons persisted consent / classification state.
         assertEquals("bbc_preactivation_optin", PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN)
         assertEquals("bbc_legacy_migrated", PolicySource.POLICY_KEY_BBC_LEGACY_MIGRATED)
+        assertEquals("bbc_consent_epoch", PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH)
+        assertEquals(
+            "bbc_consent_granted_epoch",
+            PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH,
+        )
         assertEquals("install_classification", PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION)
         assertEquals("PRE_UPGRADE_EXISTING", preUpgrade)
         assertEquals("NEW_GENERATION_NOT_CONSENTED", newGeneration)
