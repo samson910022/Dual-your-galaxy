@@ -216,7 +216,7 @@ dependencies {
     // Phase F4a (issue #6): JVM unit tests for the device-free parts of the
     // true channels (su argv assembly, Shizuku error mapping, capture helper).
     // Same pinned junit:junit:4.13.2 the core module already uses (cached).
-    testImplementation("junit:junit:4.13.2")
+    testImplementation(libs.junit.junit)
     // PR-32 P2-2: deterministic DualViewModel tests (dispatchers/heartbeat/
     // dedup/channel queue). Test-only, production dependencies unchanged.
     // PR-4 P1 (issue #23): RemoveConfirmTest drives DualViewModel (viewModelScope

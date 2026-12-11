@@ -29,8 +29,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # Supply-chain gate: verify the committed wrapper shim matches the
-      # official Gradle 8.13 wrapper jar (see gradle/wrapper/README.md and
+      # Supply-chain gate: verify the committed wrapper shim (8.13-compatible
+      # wrapper jar; distribution pinned to 8.7 — see gradle/wrapper/README.md and
       # scripts/verify-wrapper.sh). Runs before any ./gradlew invocation.
       - name: Verify gradle-wrapper.jar integrity
         run: bash scripts/verify-wrapper.sh
@@ -91,8 +91,8 @@ jobs:
     steps:
       # Check out the repository.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # Supply-chain gate: verify the committed wrapper shim matches the
-      # official Gradle 8.13 wrapper jar (see gradle/wrapper/README.md and
+      # Supply-chain gate: verify the committed wrapper shim (8.13-compatible
+      # wrapper jar; distribution pinned to 8.7 — see gradle/wrapper/README.md and
       # scripts/verify-wrapper.sh). Runs before any ./gradlew invocation.
       - name: Verify gradle-wrapper.jar integrity
         run: bash scripts/verify-wrapper.sh
@@ -761,8 +761,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # Supply-chain gate: verify the committed wrapper shim matches the
-      # official Gradle 8.13 wrapper jar (see gradle/wrapper/README.md and
+      # Supply-chain gate: verify the committed wrapper shim (8.13-compatible
+      # wrapper jar; distribution pinned to 8.7 — see gradle/wrapper/README.md and
       # scripts/verify-wrapper.sh). Runs before any ./gradlew invocation.
       - name: Verify gradle-wrapper.jar integrity
         run: bash scripts/verify-wrapper.sh
