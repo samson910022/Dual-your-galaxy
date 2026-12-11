@@ -191,6 +191,15 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    // Lint baseline (chore/lint-baseline): freeze pre-existing warnings in
+    // lint-baseline.xml; warningsAsErrors makes any NEW warning fail lint
+    // (AGP default lets warning-only issues pass — verified empirically).
+    // Do not set abortOnError=false.
+    lint {
+        baseline = file("lint-baseline.xml")
+        warningsAsErrors = true
+    }
 }
 
 // App depends on core for privilege routing and parsing.

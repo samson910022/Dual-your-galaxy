@@ -158,8 +158,6 @@
     <string name="pre_clear_uninstall_verify_failed">Post-uninstall re-probe could not complete (%1$s); residual state unknown.\n\n“Verified, continue clearing” is disabled; choose “Clear anyway (at my own risk)” to proceed, or cancel and retry.</string>
     <string name="pre_clear_verify_proceed">Verified, continue clearing</string>
     <string name="pre_clear_force_proceed">Clear anyway (at my own risk)</string>
-    <string name="pre_clear_editor_try_anyway">Continue anyway (empty - the VM rejects empty writes)</string>
-    <string name="pre_clear_editor_keep_unticked">Keep unselected (does not clear the policy yet)</string>
     <!-- Phase C (Option A: editor forbids clearing to empty): empty set shows no warning, guides to Main clear. Synced across all three locales. -->
     <string name="policy_editor_empty_guide_title">Cannot clear policy in editor</string>
     <string name="policy_editor_empty_guide_message">The editor does not allow clearing the policy to empty. To clear all policies, return to the main screen and use “Clear draft” — clearing/empty policy was observed preceding Samsung auto-deletion of clones on 11-18 (mechanism unproven; data cannot be recovered after deletion); confirm dual-app copies are turned off first. On 11-20/11-21 cold-start deletions also occurred under a non-empty policy; a non-empty policy is not guaranteed safe; data cannot be recovered after deletion.</string>

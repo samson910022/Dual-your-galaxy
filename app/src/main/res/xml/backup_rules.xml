@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MIT License - Original code by Galaxy-Dual-app-Plus contributors. No GPL content. -->
+<!--
+  API <31 對應規則 (AndroidManifest android:fullBackupContent): 與
+  data_extraction_rules.xml 同一 fail-closed 意圖 — exclude 全部資料根
+  (root/device_root/external),對應 allowBackup="false" 語意,行為不變。
+  官方要求 targetSdk 31+ 仍須為 Android 11- 另給一組 backup rules;
+  lint DataExtractionRules 在僅設 dataExtractionRules 且 minSdk=29 時即
+  依此提示 (實測訊息要求同時設 fullBackupContent)。
+-->
+<full-backup-content>
+    <exclude domain="root" path="." />
+    <exclude domain="device_root" path="." />
+    <exclude domain="external" path="." />
+</full-backup-content>
