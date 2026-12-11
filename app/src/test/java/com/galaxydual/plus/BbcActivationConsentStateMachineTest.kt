@@ -50,9 +50,15 @@ class BbcActivationConsentStateMachineTest {
         migrated: Boolean? = null,
         coherent: Boolean = true,
         enablePending: Boolean? = null,
+        consentEpoch: Long = 0L,
+        grantedConsentEpoch: Long = 0L,
     ) = bbcConsentAuthoritativeReadLegacyBoolean(
         generation, optIn, classification, migrated, runtime, coherent,
-    ).copy(enablePending = enablePending)
+    ).copy(
+        enablePending = enablePending,
+        consentEpoch = consentEpoch,
+        grantedConsentEpoch = grantedConsentEpoch,
+    )
 
     /** Explicit enum helper for the ABSENT-vs-FALSE-vs-UNAVAILABLE parity cases. */
     private fun read(
@@ -63,8 +69,12 @@ class BbcActivationConsentStateMachineTest {
         migrated: Boolean? = null,
         coherent: Boolean = true,
         enablePending: Boolean? = null,
+        consentEpoch: Long = 0L,
+        grantedConsentEpoch: Long = 0L,
     ) = BbcConsentAuthoritativeRead(
         generation, optIn, classification, migrated, runtime, coherent, enablePending,
+        consentEpoch = consentEpoch,
+        grantedConsentEpoch = grantedConsentEpoch,
     )
 
     /**
@@ -3732,6 +3742,221 @@ class BbcActivationConsentStateMachineTest {
             ).checked,
         )
         rebuilt.dispose()
+    }
+
+    // ---- PR3 epoch resolve mapping (design §3.2/§3.3) -------------------------
+
+    @Test
+    fun epochTrueMatch_grants_andTrueMismatch_isNotGranted() {
+        val matched = BbcActivationConsentHolder()
+        matched.onServiceGenerationChanged(1L)
+        matched.resolve(
+            read(1L, optIn = true, consentEpoch = 1L, grantedConsentEpoch = 1L),
+        )
+        assertEquals(BbcActivationConsentState.Granted, matched.currentState())
+
+        val revoked = BbcActivationConsentHolder()
+        revoked.onServiceGenerationChanged(1L)
+        revoked.resolve(
+            read(1L, optIn = true, consentEpoch = 1L, grantedConsentEpoch = 0L),
+        )
+        assertEquals(
+            "a residual optIn=true with a stale granted epoch must re-ask",
+            BbcActivationConsentState.NotGranted, revoked.currentState(),
+        )
+        assertTrue(revoked.currentState().requiresConsentFor(true))
+    }
+
+    // Stage 2 review Minor-2: the SAME holder in the SAME generation goes
+    // Granted -> (later resync sees the revoked epoch) -> NotGranted, and the
+    // previously captured authorization stamp must be cleared. This is the
+    // design §3.3 path that fresh-holder / generation-change cases cannot pin:
+    // no onServiceGenerationChanged, no different prefs instance in between.
+    @Test
+    fun epochMismatchSameGeneration_grantedThenResyncMismatch_clearsStamp() {
+        val s1 = BbcConsentSessionIdentity(1L, Any(), Any())
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.TRUE,
+                classification = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+                migrated = null, legacyRuntimeEnabled = false, session = s1,
+                consentEpoch = 1L, grantedConsentEpoch = 1L,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+        assertSame(s1, holder.captureOnAuthorization())
+        assertTrue(holder.isOnAuthorizationStillValid(s1))
+
+        // Same generation, same holder: a later resync reads a revoked epoch
+        // (current advanced past the granted snapshot). Must land on
+        // NotGranted and drop the stamp — not stay Granted until rebind.
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.TRUE,
+                classification = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+                migrated = null, legacyRuntimeEnabled = false, session = s1,
+                consentEpoch = 2L, grantedConsentEpoch = 1L,
+            ),
+        )
+        assertEquals(
+            "same-generation epochMismatch resync must revoke Granted",
+            BbcActivationConsentState.NotGranted, holder.currentState(),
+        )
+        assertNull(holder.captureOnAuthorization())
+        assertFalse(
+            "the revoked object's old stamp must no longer authorize an ON",
+            holder.isOnAuthorizationStillValid(s1),
+        )
+        assertTrue(holder.currentState().requiresConsentFor(true))
+    }
+
+    @Test
+    fun epochLegacyConfirmed_matchIsLegacy_mismatchIsNotGranted() {
+        val matched = BbcActivationConsentHolder()
+        matched.onServiceGenerationChanged(1L)
+        matched.markInstallClassificationConfirmed(1L)
+        matched.resolve(
+            read(
+                1L, optIn = false,
+                classification = PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING,
+                migrated = true, runtime = true,
+                consentEpoch = 0L, grantedConsentEpoch = 0L,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Legacy(true), matched.currentState())
+
+        val revoked = BbcActivationConsentHolder()
+        revoked.onServiceGenerationChanged(1L)
+        revoked.markInstallClassificationConfirmed(1L)
+        revoked.resolve(
+            read(
+                1L, optIn = false,
+                classification = PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING,
+                migrated = true, runtime = true,
+                consentEpoch = 1L, grantedConsentEpoch = 0L,
+            ),
+        )
+        assertEquals(
+            "classificationConfirmed must NOT bypass epochMatch",
+            BbcActivationConsentState.NotGranted, revoked.currentState(),
+        )
+    }
+
+    @Test
+    fun epochLegacyUnconfirmed_keepsCurrent_forBothMatchAndMismatch() {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        holder.resolve(
+            read(
+                1L, optIn = false,
+                classification = PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING,
+                migrated = true, runtime = true,
+                consentEpoch = 3L, grantedConsentEpoch = 3L,
+            ),
+        )
+        assertEquals(
+            "unconfirmed legacy keeps Initializing even when epochs match",
+            BbcActivationConsentState.Initializing, holder.currentState(),
+        )
+        holder.resolve(
+            read(
+                1L, optIn = false,
+                classification = PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING,
+                migrated = true, runtime = true,
+                consentEpoch = 3L, grantedConsentEpoch = 0L,
+            ),
+        )
+        assertEquals(
+            "unconfirmed legacy keeps current on mismatch too (no invented state)",
+            BbcActivationConsentState.Initializing, holder.currentState(),
+        )
+    }
+
+    @Test
+    fun epochFalseOptIn_shortCircuits_evenWhenEpochsMatch() {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        holder.markInstallClassificationConfirmed(1L)
+        holder.resolve(
+            read(
+                1L, optIn = BbcOptInValue.FALSE,
+                classification = PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING,
+                migrated = true, runtime = true,
+                consentEpoch = 2L, grantedConsentEpoch = 2L,
+            ),
+        )
+        assertEquals(
+            "explicit FALSE wins over legacy and a matching epoch (Hook parity)",
+            BbcActivationConsentState.NotGranted, holder.currentState(),
+        )
+    }
+
+    @Test
+    fun epochNewGenerationClassification_unchangedForMatchAndMismatch() {
+        val matched = BbcActivationConsentHolder()
+        matched.onServiceGenerationChanged(1L)
+        matched.resolve(
+            read(
+                1L, optIn = BbcOptInValue.ABSENT,
+                classification = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+                consentEpoch = 1L, grantedConsentEpoch = 1L,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.NotGranted, matched.currentState())
+
+        val mismatched = BbcActivationConsentHolder()
+        mismatched.onServiceGenerationChanged(1L)
+        mismatched.resolve(
+            read(
+                1L, optIn = BbcOptInValue.ABSENT,
+                classification = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+                consentEpoch = 1L, grantedConsentEpoch = 0L,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.NotGranted, mismatched.currentState())
+    }
+
+    @Test
+    fun epochNegativeEqualValues_neverMatch() {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        holder.resolve(
+            read(1L, optIn = true, consentEpoch = -1L, grantedConsentEpoch = -1L),
+        )
+        assertEquals(
+            "equal-but-negative epochs are corrupt and must not authorize",
+            BbcActivationConsentState.NotGranted, holder.currentState(),
+        )
+    }
+
+    @Test
+    fun epochFenceIsCurrent_overridesEpochMatch_samePrefsStaysUnknown() {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        val prefs = Any()
+        val session = BbcConsentSessionIdentity(1L, Any(), prefs)
+        assertTrue(holder.markConsentWriteOutcome(
+            BbcWriteOutcome.Unknown, holder.nextIntentSequence(), 1L, session = session,
+        ))
+        assertEquals(BbcActivationConsentState.Unknown, holder.currentState())
+
+        // A polluted same-prefs read whose epochs DO match must not clear the fence.
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.TRUE,
+                classification = PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+                migrated = null, legacyRuntimeEnabled = true,
+                consentEpoch = 1L, grantedConsentEpoch = 1L,
+                session = BbcConsentSessionIdentity(1L, Any(), prefs),
+            ),
+        )
+        assertEquals(
+            "fenceIsCurrent is evaluated before epochMatch and must win",
+            BbcActivationConsentState.Unknown, holder.currentState(),
+        )
+        assertSame(session, holder.currentFenceSession())
     }
 
     /**

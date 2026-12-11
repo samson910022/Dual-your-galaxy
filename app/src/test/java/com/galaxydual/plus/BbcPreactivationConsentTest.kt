@@ -227,6 +227,7 @@ class BbcPreactivationConsentTest {
         "settings_bbc_preactivation_dialog_positive",
         "settings_bbc_preactivation_dialog_negative",
         "settings_bbc_preactivation_write_failed",
+        "settings_bbc_consent_revoke_restart_hint",
     )
 
     private fun resFile(locale: String): File {
@@ -306,6 +307,7 @@ class BbcPreactivationConsentTest {
         "risk_details_full",
         "settings_bbc_preactivation_write_failed",
         "settings_bbc_preactivation_dialog_message",
+        "settings_bbc_consent_revoke_restart_hint",
     )
 
     private fun honestCopyMap(locale: String): Map<String, String> {
@@ -426,6 +428,76 @@ class BbcPreactivationConsentTest {
                 if (locale == "values-en") label.contains("last known state")
                 else label.contains("最後已知狀態"))
         }
+    }
+
+    // PR3 §6.3/§7.3: the Confirmed(false) revoke hint must be honest in ALL
+    // three locales — revocation is durable but takes effect only when the
+    // hook process next reads its settings; it must NOT claim injection has
+    // already stopped, and it must keep the #75 cold-start disclaimer.
+    @Test
+    fun consentRevokeRestartHintIsHonestInEveryLocaleAndToastOnly() {
+        val maps = locales.associateWith(::honestCopyMap)
+        val key = "settings_bbc_consent_revoke_restart_hint"
+
+        // Banned PHRASES are deliberately complete positive claims. A crude
+        // substring ban on "already stopped" / "已即時停止" would mis-kill the
+        // mandated NEGATED sentences ("does not mean injection has already
+        // stopped" / "不代表注入已即時停止"), which are asserted positively
+        // below; the en positive claim is therefore banned with a lookbehind
+        // that only allows the does-not-mean occurrence.
+        for (locale in locales) {
+            val copy = maps.getValue(locale).getValue(key)
+            if (locale == "values-en") {
+                assertTrue("en hint must carry restart semantics", copy.contains("restart"))
+                assertTrue("en hint must carry reboot semantics", copy.contains("rebooting"))
+                assertTrue("en hint must NEGATE already-stopped",
+                    copy.contains("does not mean injection has already stopped"))
+                assertTrue("en hint must keep the cold-start guard disclaimer",
+                    copy.contains("NOT a Samsung cold-start deletion guard"))
+                assertFalse("en hint must not POSITIVELY claim injection has already stopped",
+                    Regex("(?<!does not mean )injection has already stopped").containsMatchIn(copy))
+                assertFalse("en hint must not claim immediate effect",
+                    copy.contains("takes effect immediately"))
+            } else {
+                assertTrue("$locale hint must carry restart semantics", copy.contains("重啟"))
+                assertTrue("$locale hint must NEGATE immediate stop",
+                    copy.contains("不代表注入已即時停止"))
+                assertTrue("$locale hint must keep the cold-start guard disclaimer",
+                    copy.contains("不是 Samsung 冷啟動刪除防護"))
+                for (phrase in listOf("即時生效", "立即生效", "立即停止", "已即時停用")) {
+                    assertFalse("$locale hint must not claim '$phrase'", copy.contains(phrase))
+                }
+            }
+        }
+
+        // Wiring (source shape): the toast fires only from the controller's
+        // post-fence Confirmed(false) branch, is deduped per tap and guarded
+        // by Activity state; renderEffect/summary projection stays untouched
+        // (toast-only main case, U3 — persistent summary is the fallback).
+        val controller = prodFile("BbcInjectionToggleController.kt").readText()
+        assertTrue("controller must take the optional revoke callback",
+            controller.contains("onRevokedConfirmed: (() -> Unit)? = null"))
+        val fenceIdx = controller.indexOf("if (myIntent != generation) return@launch")
+        val invokeIdx = controller.indexOf("onRevokedConfirmed?.invoke()")
+        assertTrue("revoke callback must be invoked only AFTER the per-intent fence",
+            fenceIdx >= 0 && invokeIdx > fenceIdx)
+        assertTrue("revoke callback fires only for Confirmed(false)",
+            controller.contains("if (!outcome.value) onRevokedConfirmed?.invoke()"))
+
+        val build = block(main, "private fun buildBbcInjectionToggle()")
+        assertTrue("MainActivity must wire the revoke handler",
+            build.contains("onRevokedConfirmed = { markConsentRevokedConfirmed() }"))
+        val handler = block(build, "fun markConsentRevokedConfirmed()")
+        assertTrue("handler must show the revoke hint toast",
+            handler.contains("R.string.settings_bbc_consent_revoke_restart_hint"))
+        assertTrue("handler toast must be LENGTH_LONG", handler.contains("Toast.LENGTH_LONG"))
+        assertTrue("handler must dedupe and guard a dying Activity",
+            handler.contains("!revokedToastShown && !isFinishing && !isDestroyed"))
+        assertTrue("revokedToastShown must be declared once and reset at BOTH tap sites (explicit OFF + checkbox)",
+            build.split("revokedToastShown = false").size - 1 >= 3)
+        val render = block(build, "fun renderEffect(")
+        assertFalse("summary projection must stay unchanged (toast-only, U3)",
+            render.contains("settings_bbc_consent_revoke_restart_hint"))
     }
 
     @Test

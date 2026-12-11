@@ -22,6 +22,8 @@ class HookPolicyStorePreactivationTest {
 
     private companion object {
         const val OPTIN_KEY = "bbc_preactivation_optin"
+        val EPOCH_KEY = PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH
+        val GRANTED_EPOCH_KEY = PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH
     }
 
     // 與 HookPolicyRemoteStoreTest.RecordingPrefs 同類型的精簡 fake：
@@ -42,6 +44,9 @@ class HookPolicyStorePreactivationTest {
          */
         var flushOnFailedCommit = true
         var booleanReadThrows = false
+        // Throwing-prefs mode for the PR3 epoch getLong (mirrors booleanReadThrows).
+        var longReadThrows = false
+        var longReadThrowsCancellation = false
         val writtenKeys = mutableListOf<String>()
         val removedKeys = mutableListOf<String>()
         var clearCalls = 0
@@ -55,7 +60,11 @@ class HookPolicyStorePreactivationTest {
             return data[key] as? MutableSet<String> ?: defValues
         }
         override fun getInt(key: String?, defValue: Int): Int = (data[key] as? Int) ?: defValue
-        override fun getLong(key: String?, defValue: Long): Long = (data[key] as? Long) ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long {
+            if (longReadThrowsCancellation) throw CancellationException("long read cancelled")
+            if (longReadThrows) throw RuntimeException("long read failed")
+            return (data[key] as? Long) ?: defValue
+        }
         override fun getFloat(key: String?, defValue: Float): Float = (data[key] as? Float) ?: defValue
         override fun getBoolean(key: String?, defValue: Boolean): Boolean {
             if (booleanReadThrows) throw RuntimeException("boolean read failed")
@@ -124,6 +133,9 @@ class HookPolicyStorePreactivationTest {
     fun optinKeyLiteralIsStable() {
         assertEquals("dual_policy", PolicySource.POLICY_PREFS_NAME)
         assertEquals(OPTIN_KEY, PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN)
+        // PR3 Stage 1 frozen literals (app side pins the same strings it writes).
+        assertEquals("bbc_consent_epoch", EPOCH_KEY)
+        assertEquals("bbc_consent_granted_epoch", GRANTED_EPOCH_KEY)
     }
 
     @Test
@@ -155,6 +167,7 @@ class HookPolicyStorePreactivationTest {
     @Test
     fun consentGrantWritesOptinAndMarkerInOneCommit() {
         val prefs = OptinPrefs()
+        prefs.data[EPOCH_KEY] = 7L // preset current epoch: granted must stamp THIS value
         val store = remoteHookPolicyStore { prefs }
 
         assertEquals(BbcWriteOutcome.Confirmed(true), store.setBbcConsentGrantDetailed())
@@ -163,12 +176,15 @@ class HookPolicyStorePreactivationTest {
         assertEquals("never apply(): the grant must be durable before its callback",
             0, prefs.applyCalls)
         assertEquals(
-            "the opt-in and app-only marker must be written in the SAME commit",
-            listOf(OPTIN_KEY, BBC_ENABLE_PENDING_PREF_KEY),
+            "opt-in, app-only marker AND granted-epoch stamp in the SAME commit",
+            listOf(OPTIN_KEY, BBC_ENABLE_PENDING_PREF_KEY, GRANTED_EPOCH_KEY),
             prefs.writtenKeys,
         )
         assertEquals(true, prefs.data[OPTIN_KEY])
         assertEquals(true, prefs.data[BBC_ENABLE_PENDING_PREF_KEY])
+        assertEquals("granted must snapshot the preset current epoch",
+            7L, prefs.data[GRANTED_EPOCH_KEY])
+        assertEquals("grant must not move the current epoch", 7L, prefs.data[EPOCH_KEY])
     }
 
     @Test
@@ -177,6 +193,8 @@ class HookPolicyStorePreactivationTest {
         prefs.data[OPTIN_KEY] = true
         prefs.data[BBC_ENABLE_PENDING_PREF_KEY] = true // enable still owed after grant
         prefs.data[PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED] = true
+        prefs.data[EPOCH_KEY] = 4L
+        prefs.data[GRANTED_EPOCH_KEY] = 4L
         val store = remoteHookPolicyStore { prefs }
 
         assertEquals(
@@ -187,18 +205,27 @@ class HookPolicyStorePreactivationTest {
         assertEquals(1, prefs.commitCalls)
         assertEquals(0, prefs.applyCalls)
         assertEquals(
-            "runtime value and marker must be written in the SAME commit",
-            listOf(PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED, BBC_ENABLE_PENDING_PREF_KEY),
+            "runtime OFF, marker clear AND epoch increment in the SAME commit",
+            listOf(
+                PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED,
+                BBC_ENABLE_PENDING_PREF_KEY,
+                EPOCH_KEY,
+            ),
             prefs.writtenKeys,
         )
         assertEquals(false, prefs.data[PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED])
         assertEquals(false, prefs.data[BBC_ENABLE_PENDING_PREF_KEY])
         assertEquals("the opt-in grant is untouched by a runtime OFF", true, prefs.data[OPTIN_KEY])
+        assertEquals("OFF must saturated-increment current in the same commit",
+            5L, prefs.data[EPOCH_KEY])
+        assertEquals("OFF must not rewrite the granted snapshot (U5: optIn kept)",
+            4L, prefs.data[GRANTED_EPOCH_KEY])
     }
 
     @Test
     fun refusedConsentGrantCommitLeavesNeitherKeyDurable() {
         val prefs = OptinPrefs()
+        prefs.data[EPOCH_KEY] = 3L
         prefs.commitSucceeds = false
         prefs.flushOnFailedCommit = false // the daemon refused the write entirely
         val store = remoteHookPolicyStore { prefs }
@@ -208,6 +235,9 @@ class HookPolicyStorePreactivationTest {
         assertFalse("no opt-in may be durable after a refused commit", prefs.data.containsKey(OPTIN_KEY))
         assertFalse("no enable marker may be durable after a refused commit",
             prefs.data.containsKey(BBC_ENABLE_PENDING_PREF_KEY))
+        assertFalse("no granted-epoch stamp may be durable after a refused commit",
+            prefs.data.containsKey(GRANTED_EPOCH_KEY))
+        assertEquals("the preset current epoch must be untouched", 3L, prefs.data[EPOCH_KEY])
     }
 
     @Test
@@ -224,6 +254,242 @@ class HookPolicyStorePreactivationTest {
         assertEquals(true, prefs.data[PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED])
         assertEquals("the still-owed enable must survive a refused runtime write",
             true, prefs.data[BBC_ENABLE_PENDING_PREF_KEY])
+        assertFalse("no epoch increment may be durable after a refused OFF commit",
+            prefs.data.containsKey(EPOCH_KEY))
+        assertFalse("no granted overwrite may be durable after a refused OFF commit",
+            prefs.data.containsKey(GRANTED_EPOCH_KEY))
+    }
+
+    @Test
+    fun runtimeEnableTrue_neverIncrementsEpochNorWritesGranted() {
+        val prefs = OptinPrefs()
+        prefs.data[EPOCH_KEY] = 4L
+        prefs.data[GRANTED_EPOCH_KEY] = 4L
+        prefs.data[PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED] = false
+        val store = remoteHookPolicyStore { prefs }
+
+        assertEquals(
+            BbcWriteOutcome.Confirmed(true),
+            store.setBbcRuntimeAndEnablePendingDetailed(true),
+        )
+
+        assertEquals(1, prefs.commitCalls)
+        assertEquals(
+            "an enable writes only runtime+pending — no epoch key at all",
+            listOf(PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED, BBC_ENABLE_PENDING_PREF_KEY),
+            prefs.writtenKeys,
+        )
+        assertEquals(4L, prefs.data[EPOCH_KEY])
+        assertEquals(4L, prefs.data[GRANTED_EPOCH_KEY])
+    }
+
+    // Stage 2 review Minor-3: pin the enabled==true short-circuit itself, not
+    // just its "writes nothing" outcome. The fake throws on ANY getLong, so
+    // this only succeeds if the runtime writer never reads the epoch at all
+    // when enabling (consumer enable / resync refill must not be blocked by a
+    // corrupt epoch read, and must never increment it).
+    @Test
+    fun runtimeEnableTrue_epochReadThrows_stillSucceedsAndNeverTouchesEpoch() {
+        val prefs = OptinPrefs()
+        prefs.data[EPOCH_KEY] = 4L
+        prefs.data[GRANTED_EPOCH_KEY] = 4L
+        prefs.data[PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED] = false
+        prefs.longReadThrows = true
+        val store = remoteHookPolicyStore { prefs }
+
+        assertEquals(
+            BbcWriteOutcome.Confirmed(true),
+            store.setBbcRuntimeAndEnablePendingDetailed(true),
+        )
+
+        assertEquals(1, prefs.commitCalls)
+        assertEquals(
+            "an enable writes only runtime+pending — no epoch key at all",
+            listOf(PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED, BBC_ENABLE_PENDING_PREF_KEY),
+            prefs.writtenKeys,
+        )
+        assertFalse("enabled=true must not write the current epoch", EPOCH_KEY in prefs.writtenKeys)
+        assertFalse("enabled=true must not write the granted epoch", GRANTED_EPOCH_KEY in prefs.writtenKeys)
+        assertEquals(4L, prefs.data[EPOCH_KEY])
+        assertEquals(4L, prefs.data[GRANTED_EPOCH_KEY])
+    }
+
+    @Test
+    fun runtimeOffAtSaturation_keepsMaxCurrentAndForcesGrantedToMaxMinusOne() {
+        val prefs = OptinPrefs()
+        prefs.data[OPTIN_KEY] = true
+        prefs.data[EPOCH_KEY] = Long.MAX_VALUE
+        prefs.data[GRANTED_EPOCH_KEY] = Long.MAX_VALUE
+        val store = remoteHookPolicyStore { prefs }
+
+        assertEquals(
+            BbcWriteOutcome.Confirmed(false),
+            store.setBbcRuntimeAndEnablePendingDetailed(false),
+        )
+
+        assertEquals(1, prefs.commitCalls)
+        assertEquals(
+            listOf(
+                PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED,
+                BBC_ENABLE_PENDING_PREF_KEY,
+                EPOCH_KEY,
+                GRANTED_EPOCH_KEY,
+            ),
+            prefs.writtenKeys,
+        )
+        assertEquals("current saturates at MAX (no wrap)", Long.MAX_VALUE, prefs.data[EPOCH_KEY])
+        assertEquals("granted is forced to MAX-1 so revoked state holds",
+            Long.MAX_VALUE - 1L, prefs.data[GRANTED_EPOCH_KEY])
+    }
+
+    @Test
+    fun runtimeOffEpochReadThrows_abortsWholeCommitAsUnknown() {
+        val prefs = OptinPrefs()
+        prefs.data[PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED] = true
+        prefs.data[BBC_ENABLE_PENDING_PREF_KEY] = true
+        prefs.data[EPOCH_KEY] = 2L // contains() guard passes, then getLong throws
+        prefs.data[GRANTED_EPOCH_KEY] = 2L
+        prefs.longReadThrows = true
+        val store = remoteHookPolicyStore { prefs }
+
+        assertTrue(store.setBbcRuntimeAndEnablePendingDetailed(false) is BbcWriteOutcome.Unknown)
+
+        assertEquals("no commit may be entered when the epoch read fails", 0, prefs.commitCalls)
+        assertTrue(prefs.writtenKeys.isEmpty())
+        assertEquals(true, prefs.data[PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED])
+        assertEquals(true, prefs.data[BBC_ENABLE_PENDING_PREF_KEY])
+        assertEquals(2L, prefs.data[EPOCH_KEY])
+        assertEquals(2L, prefs.data[GRANTED_EPOCH_KEY])
+    }
+
+    @Test
+    fun consentGrantEpochReadThrows_abortsWholeCommitAsUnknown() {
+        val prefs = OptinPrefs()
+        prefs.data[EPOCH_KEY] = 5L
+        prefs.longReadThrows = true
+        val store = remoteHookPolicyStore { prefs }
+
+        assertTrue(store.setBbcConsentGrantDetailed() is BbcWriteOutcome.Unknown)
+
+        assertEquals(0, prefs.commitCalls)
+        assertTrue(prefs.writtenKeys.isEmpty())
+        assertFalse(prefs.data.containsKey(OPTIN_KEY))
+        assertFalse(prefs.data.containsKey(GRANTED_EPOCH_KEY))
+        assertEquals(5L, prefs.data[EPOCH_KEY])
+    }
+
+    @Test(expected = CancellationException::class)
+    fun runtimeOffEpochReadCancellation_propagatesAndWritesNothing() {
+        val prefs = OptinPrefs()
+        prefs.data[PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED] = true
+        prefs.data[BBC_ENABLE_PENDING_PREF_KEY] = true
+        prefs.data[EPOCH_KEY] = 1L
+        prefs.longReadThrowsCancellation = true
+        try {
+            remoteHookPolicyStore { prefs }.setBbcRuntimeAndEnablePendingDetailed(false)
+        } finally {
+            assertEquals(0, prefs.commitCalls)
+            assertEquals(true, prefs.data[PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED])
+            assertEquals(true, prefs.data[BBC_ENABLE_PENDING_PREF_KEY])
+            assertEquals(1L, prefs.data[EPOCH_KEY])
+        }
+    }
+
+    // Final-review Minor-4: the grant-side twin of the runtime CE pin above.
+    // The grant lambda reads the current epoch (to stamp granted) BEFORE
+    // building its editor, so a CancellationException from that read must
+    // propagate untouched (never collapsed to Unknown) with zero writes:
+    // optin, pending marker and granted epoch all stay at their pre-call
+    // values and no commit is entered.
+    @Test(expected = CancellationException::class)
+    fun consentGrantEpochReadCancellation_propagatesAndWritesNothing() {
+        val prefs = OptinPrefs()
+        prefs.data[EPOCH_KEY] = 5L // contains() guard passes, then getLong throws CE
+        prefs.data[GRANTED_EPOCH_KEY] = 3L
+        prefs.longReadThrowsCancellation = true
+        try {
+            remoteHookPolicyStore { prefs }.setBbcConsentGrantDetailed()
+        } finally {
+            assertEquals("no commit may be entered when the epoch read is cancelled",
+                0, prefs.commitCalls)
+            assertTrue(prefs.writtenKeys.isEmpty())
+            assertFalse("optin must not be written on a cancelled grant read",
+                prefs.data.containsKey(OPTIN_KEY))
+            assertFalse("pending marker must not be written on a cancelled grant read",
+                prefs.data.containsKey(BBC_ENABLE_PENDING_PREF_KEY))
+            assertEquals("granted epoch must keep its pre-call value",
+                3L, prefs.data[GRANTED_EPOCH_KEY])
+            assertEquals(5L, prefs.data[EPOCH_KEY])
+        }
+    }
+
+    @Test
+    fun deprecatedPreactivationOptInSeam_neverStampsGrantedEpoch() {
+        // U6 pin: the deprecated test-only seam keeps its old single-key
+        // behavior and must NOT be usable as a production grant path.
+        val prefs = OptinPrefs()
+        prefs.data[EPOCH_KEY] = 9L
+        val store = remoteHookPolicyStore { prefs }
+
+        assertEquals(
+            BbcWriteOutcome.Confirmed(true),
+            store.setBbcPreactivationOptInDetailed(true),
+        )
+
+        assertEquals(listOf(OPTIN_KEY), prefs.writtenKeys)
+        assertFalse("deprecated seam must not stamp granted",
+            prefs.data.containsKey(GRANTED_EPOCH_KEY))
+        assertEquals("deprecated seam must not move current", 9L, prefs.data[EPOCH_KEY])
+    }
+
+    @Test
+    fun durableReadEpochs_presentLongsReadCoherently_absentDefaultsZero() {
+        val prefs = OptinPrefs()
+        prefs.data[OPTIN_KEY] = true
+        var snapshot = remoteHookPolicyStore { prefs }.readBbcConsentAuthoritative()
+        assertTrue(snapshot.coherent)
+        assertEquals(0L, snapshot.consentEpoch)
+        assertEquals(0L, snapshot.grantedConsentEpoch)
+
+        prefs.data[EPOCH_KEY] = 5L
+        prefs.data[GRANTED_EPOCH_KEY] = 2L
+        snapshot = remoteHookPolicyStore { prefs }.readBbcConsentAuthoritative()
+        assertTrue(snapshot.coherent)
+        assertEquals(5L, snapshot.consentEpoch)
+        assertEquals(2L, snapshot.grantedConsentEpoch)
+        assertEquals(BbcOptInValue.TRUE, snapshot.optIn)
+    }
+
+    @Test
+    fun durableReadEpochWrongType_masksWholeSnapshot() {
+        // Unlike enablePending (downgrade-only), a corrupt epoch is an
+        // authorization input and must fail the WHOLE snapshot closed.
+        val prefs = OptinPrefs()
+        prefs.data[OPTIN_KEY] = true
+        prefs.data[EPOCH_KEY] = "not-a-long"
+        val snapshot = remoteHookPolicyStore { prefs }.readBbcConsentAuthoritative()
+        assertFalse(snapshot.coherent)
+        assertEquals(BbcOptInValue.UNAVAILABLE, snapshot.optIn)
+        assertEquals(0L, snapshot.consentEpoch)
+        assertEquals(0L, snapshot.grantedConsentEpoch)
+    }
+
+    @Test
+    fun durableReadEpochNegativeOrPresentNull_masksWholeSnapshot() {
+        val negative = OptinPrefs()
+        negative.data[OPTIN_KEY] = true
+        negative.data[EPOCH_KEY] = -1L
+        negative.data[GRANTED_EPOCH_KEY] = -1L
+        val negSnap = remoteHookPolicyStore { negative }.readBbcConsentAuthoritative()
+        assertFalse("a negative epoch is corrupt, never a gate input", negSnap.coherent)
+        assertEquals(BbcOptInValue.UNAVAILABLE, negSnap.optIn)
+
+        val presentNull = OptinPrefs()
+        presentNull.data[OPTIN_KEY] = true
+        presentNull.data[GRANTED_EPOCH_KEY] = null
+        val nullSnap = remoteHookPolicyStore { presentNull }.readBbcConsentAuthoritative()
+        assertFalse("a present-null epoch is corrupt, never absent", nullSnap.coherent)
+        assertEquals(BbcOptInValue.UNAVAILABLE, nullSnap.optIn)
     }
 
     @Test
