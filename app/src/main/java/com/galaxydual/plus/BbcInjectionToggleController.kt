@@ -71,9 +71,10 @@ internal class BbcInjectionToggleController(
     // RemotePreferences mMap, so neither that mMap nor this bookkeeping value is
     // an authority for a rollback. Unknown is reported via onUnknown() instead.
     // This is NOT a Samsung cold-start deletion guard (issue #75).
-    // @Volatile only to keep JVM test accessors honest; production taps come
-    // from Main, results are applied on Main, and the single global coordinator
-    // consumer serializes commits.
+    // @Volatile keeps fence reads honest across threads (results are applied
+    // on Main). The increments are serialized by the @Synchronized onToggle /
+    // restoreConsentUi pair below (same monitor), so the old "taps come from
+    // Main" comment is documentation, not the only line of defence (PR2 / F-3).
     @Volatile
     private var lastGood: Boolean = initialValue
 
@@ -153,7 +154,14 @@ internal class BbcInjectionToggleController(
         }
     }
 
-    /** Called from the CheckBox listener; order of calls is the user-intent order. */
+    /**
+     * Called from the CheckBox listener; order of calls is the user-intent order.
+     * @Synchronized (same monitor as restoreConsentUi): generation++ and the
+     * atomic submit form one critical section, so concurrent callers can
+     * neither lose an increment (two intents sharing one fence token) nor
+     * invert token order against submit order (PR2 / F-3).
+     */
+    @Synchronized
     fun onToggle(checked: Boolean) {
         if (!alive) return
         generation++

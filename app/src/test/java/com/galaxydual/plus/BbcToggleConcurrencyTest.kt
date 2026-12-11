@@ -40,6 +40,7 @@ import kotlinx.coroutines.yield
 import java.io.File
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -2371,5 +2372,68 @@ class BbcToggleConcurrencyTest {
         assertTrue(commits.isEmpty())
         assertEquals("a rejected submit must not burn an allocator sequence",
             0L, coordinator.latestSequence())
+    }
+
+    // --- PR2 / C F-3: concurrent onToggle must never lose a generation ------
+    //
+    // onToggle's generation increment used to be a bare volatile read-modify-
+    // write protected only by a "taps come from Main" comment. Two threads
+    // tapping at once can read the same generation, so two intents end up
+    // sharing one fence token and a lost increment makes the final generation
+    // smaller than the number of taps. The coordinator's own sequence lane is
+    // already atomic (#81), so latestSequence() is the control assertion: it
+    // must equal the tap count both before and after the fix, while the
+    // controller generation only matches once onToggle is serialized.
+    // Every executed commit is forced Unknown so fence leakage is observable:
+    // the conflated writes lane keeps only the newest intent queued (the
+    // consumer never runs until advanceUntilIdle), so exactly one Unknown —
+    // the newest intent's — may reach onUnknown.
+    @Test
+    fun concurrentOnToggle_generationEqualsTapCountAndStaleResultFenced() = runTest {
+        val sink = Sink(initial = false)
+        sink.resultAt = { false } // every executed commit is Unknown
+        val coordinator = testCoordinator(sink)
+        val c = testController(coordinator, initial = false, sink = sink)
+
+        val threadCount = 2
+        // Barrier-aligned rounds: both threads are released together at the
+        // top of every round, so their generation increments genuinely race
+        // thousands of times instead of settling into a lock-step alternation
+        // where each increment lands inside the other thread's submit.
+        val rounds = 50_000
+        val tapsPerRound = 2
+        val totalTaps = threadCount * rounds * tapsPerRound
+        val startBarrier = CyclicBarrier(threadCount)
+        val errors = Collections.synchronizedList(mutableListOf<Throwable>())
+        val workers = (0 until threadCount).map { t ->
+            Thread {
+                try {
+                    repeat(rounds) { round ->
+                        startBarrier.await(30, TimeUnit.SECONDS)
+                        repeat(tapsPerRound) { i ->
+                            c.onToggle((round * tapsPerRound + i + t) % 2 == 0)
+                        }
+                    }
+                } catch (e: Throwable) {
+                    errors.add(e)
+                }
+            }
+        }
+        workers.forEach { it.start() }
+        workers.forEach { it.join(60_000) }
+        assertTrue("workers must finish, errors=$errors",
+            workers.none { it.isAlive } && errors.isEmpty())
+
+        assertEquals("coordinator sequences are atomic (control assertion)",
+            totalTaps.toLong(), coordinator.latestSequence())
+        assertEquals("every onToggle must advance the generation exactly once",
+            totalTaps.toLong(), c.currentGeneration())
+
+        testScheduler.advanceUntilIdle()
+        assertEquals("only the newest intent's Unknown may pass the fence",
+            1, sink.unknown)
+        assertEquals("onUnknown owns Unknown reporting; onFailed must stay unused",
+            0, sink.failures)
+        c.dispose()
     }
 }
