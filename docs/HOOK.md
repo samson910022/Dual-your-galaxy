@@ -5,6 +5,8 @@
 > 全部自創 MIT 程式碼，僅思路參考第三方（見 `docs/CREDITS.md`），無抄襲 OnePlus / GPL hook 碼。
 > 本文件所述 log 均為 best-effort：記錄可能失敗或不可取得，缺少日誌不等於事件未發生。
 
+> **版本範圍註記（2026-12-11 補錄）**：本文多處「本版本（beta.3）」係 beta.3（annotated tag → `fc579de3`）當時的錨點，僅描述該版的歷史狀態；現行 beta.4（commit `44aef0bc`，versionCode 5）同為 **experimental／DEVICE-UNVERIFIED**，尚無版本綁定的正向實機證據，beta.3 的 run／provenance 數字不得當作 beta.4 的驗收（beta.4 provenance 見 `docs/ACCEPTANCE.md` §1.3）。本文其餘 experimental／UNMEASURED／opt-out 非防護用語，對 beta.4 同樣成立。(English Summary references to beta.3 below are beta.3-scoped historical anchors; beta.4 is likewise experimental / not device-verified on this version.)
+
 ## 1. Hook 原理
 
 ### 1.1 目標：只放寬「白名單查詢」，不碰安裝 / 移除路徑
@@ -660,7 +662,7 @@ Marker 實測現況（S24 [S24 已驗證]，root 讀取；五層之 marker 歷�
   non-scope processes get `detach()`.
 - **JVM tests prove pure decision/selection logic only** (not on-device class presence,
   signatures/return types, hook installation, callback interception, or that eligible overloads
-  are hit on Samsung DAAgent/LSPosed). The BBC effect seam was device-verified on the 2026-11-17 (pre-unification) and 2026-11-18 builds only; it is experimental / not device-verified on this version (beta.3);
+  are hit on Samsung DAAgent/LSPosed). The BBC effect seam was device-verified on the 2026-11-17 (pre-unification) and 2026-11-18 builds only; it is experimental / not device-verified on this version (beta.4; commit `44aef0bc`);
   the Stage-1 gate stays sealed: a code-level gate (`PolicySource.NON_EMPTY_POLICY_EFFECTIVE_GATE`, default `false`) keeps
   `effective(...)` fail-closed (returns empty when closed) — this is a code gate, not device verification, and Stage 1 defaults remain unchanged;
   the fail-closed gate seam remains unit-tested.
