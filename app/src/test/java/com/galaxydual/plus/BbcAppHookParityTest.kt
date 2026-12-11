@@ -29,6 +29,8 @@ class BbcAppHookParityTest {
     private val migrated = PolicySource.INSTALL_CLASSIFICATION_MIGRATED
     private val versionKey = PolicySource.POLICY_KEY_EXTRA_VERSION
     private val packagesKey = PolicySource.POLICY_KEY_EXTRA_PACKAGES
+    private val epochKey = PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH
+    private val grantedEpochKey = PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH
 
     /** Read-only map view with real SharedPreferences typed-getter semantics. */
     private class MapPrefs(initial: Map<String, Any?>) : SharedPreferences {
@@ -320,6 +322,95 @@ class BbcAppHookParityTest {
         )
         val state = assertParity(prefs, confirmedClassification = true, expectedOpen = false)
         assertEquals(BbcActivationConsentState.Initializing, state)
+        assertTrue(state.requiresConsentFor(true))
+    }
+
+    // ---- PR3 epoch parity (design §3.2/§7.2) ----------------------------------
+
+    @Test
+    fun revokedOptInWithLegacyAndMarker_bothClosed() {
+        val prefs = MapPrefs(
+            mapOf(
+                optinKey to true,
+                classKey to preUpgrade,
+                markerKey to true,
+                runtimeKey to true,
+                epochKey to 1L,
+                grantedEpochKey to 0L,
+            ),
+        )
+        val state = assertParity(prefs, confirmedClassification = true, expectedOpen = false)
+        assertEquals(BbcActivationConsentState.NotGranted, state)
+        assertTrue(state.requiresConsentFor(true))
+    }
+
+    @Test
+    fun revokedLegacyWithGrantedAbsent_bothClosed() {
+        val prefs = MapPrefs(
+            mapOf(
+                classKey to preUpgrade,
+                markerKey to true,
+                runtimeKey to true,
+                epochKey to 1L,
+                // granted ABSENT => 0 != 1: the legacy residual must not revive.
+            ),
+        )
+        val state = assertParity(prefs, confirmedClassification = true, expectedOpen = false)
+        assertEquals(BbcActivationConsentState.NotGranted, state)
+        assertTrue(state.requiresConsentFor(true))
+    }
+
+    @Test
+    fun regrantedEpochMatch_bothOpen() {
+        val prefs = MapPrefs(
+            mapOf(
+                optinKey to true,
+                classKey to newGeneration,
+                runtimeKey to true,
+                epochKey to 1L,
+                grantedEpochKey to 1L,
+            ),
+        )
+        val state = assertParity(prefs, confirmedClassification = false, expectedOpen = true)
+        assertEquals(BbcActivationConsentState.Granted, state)
+        assertFalse(state.requiresConsentFor(true))
+    }
+
+    @Test
+    fun epochWrongType_bothFailClosed() {
+        val prefs = MapPrefs(
+            mapOf(
+                optinKey to true,
+                classKey to newGeneration,
+                runtimeKey to true,
+                epochKey to "not-a-long",
+                grantedEpochKey to 0L,
+            ),
+        )
+        val state = assertParity(prefs, confirmedClassification = true, expectedOpen = false)
+        assertEquals(
+            "a wrong-typed epoch masks the whole snapshot on both sides",
+            BbcActivationConsentState.Initializing, state,
+        )
+        assertTrue(state.requiresConsentFor(true))
+    }
+
+    @Test
+    fun epochNegative_bothFailClosed() {
+        val prefs = MapPrefs(
+            mapOf(
+                optinKey to true,
+                classKey to newGeneration,
+                runtimeKey to true,
+                epochKey to -1L,
+                grantedEpochKey to -1L,
+            ),
+        )
+        val state = assertParity(prefs, confirmedClassification = true, expectedOpen = false)
+        assertEquals(
+            "a negative epoch is corrupt on both sides, never a gate input",
+            BbcActivationConsentState.Initializing, state,
+        )
         assertTrue(state.requiresConsentFor(true))
     }
 }

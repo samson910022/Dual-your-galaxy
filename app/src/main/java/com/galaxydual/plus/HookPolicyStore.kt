@@ -837,6 +837,11 @@ class HookPolicyStore(
     // Tri-state write seam mirroring setBbcInjectionEnabledDetailed(): a
     // commit(false)/throw is Unknown, NOT "the old value survived". No hook
     // behavior is asserted: Confirmed only means the daemon persisted the key.
+    // PR3 epoch: TEST-ONLY semantics are deliberately retained here — this seam
+    // does NOT stamp POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH. Production grants go
+    // through setBbcConsentGrantDetailed(), which stamps granted=current in the
+    // same commit; using this seam in production would leave an unstamped
+    // opt-in that a later revocation epoch increment correctly refuses.
     @Deprecated(
         "test compatibility only; use setBbcConsentGrantDetailed / consentCommitAt",
         ReplaceWith("setBbcConsentGrantDetailed()"),
@@ -1763,9 +1768,26 @@ fun remoteHookPolicyStore(
             } else {
                 try {
                     synchronized(versionCommitLock) {
+                        // PR3 epoch (U1 double key): stamp granted=current in the
+                        // SAME editor/commit/lock as optin+pending. The current
+                        // read (contains-guarded; absent = 0) is inside this
+                        // critical section so a concurrent revoke cannot race a
+                        // stale snapshot into granted. A throwing/wrong-typed
+                        // getLong aborts the whole commit (no editor is built
+                        // yet) and falls into the catch below as Unknown.
+                        val currentEpoch =
+                            if (!prefs.contains(PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH)) {
+                                0L
+                            } else {
+                                prefs.getLong(PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH, 0L)
+                            }
                         prefs.edit()
                             .putBoolean(PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN, true)
                             .putBoolean(BBC_ENABLE_PENDING_PREF_KEY, true)
+                            .putLong(
+                                PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH,
+                                currentEpoch,
+                            )
                             .commit()
                     }
                 } catch (ce: CancellationException) {
@@ -1784,10 +1806,48 @@ fun remoteHookPolicyStore(
             } else {
                 try {
                     synchronized(versionCommitLock) {
-                        prefs.edit()
+                        // PR3 epoch (U1/U5): ONLY a user OFF (enabled == false)
+                        // revokes, by saturated-incrementing the current epoch
+                        // in this SAME editor/commit/lock. enabled == true
+                        // (consumer enable / resync) never touches either epoch
+                        // key, and revocation deliberately does NOT clear optIn.
+                        // The epoch read happens BEFORE any put, inside the lock:
+                        // a throwing/wrong-typed getLong aborts the whole commit
+                        // (catch below -> Unknown, nothing durable), never a
+                        // half-written runtime+pending pair without the epoch.
+                        val revokeCurrentEpoch: Long? = if (enabled) {
+                            null
+                        } else if (!prefs.contains(PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH)) {
+                            0L
+                        } else {
+                            prefs.getLong(PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH, 0L)
+                        }
+                        val editor = prefs.edit()
                             .putBoolean(PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED, enabled)
                             .putBoolean(BBC_ENABLE_PENDING_PREF_KEY, pending)
-                            .commit()
+                        if (revokeCurrentEpoch != null) {
+                            // Saturating increment (design §1.4): never wraps.
+                            // At MAX the current stays MAX and granted is forced
+                            // to MAX-1 in the same commit so granted != current
+                            // (revoked state) holds by pure equality downstream.
+                            val nextEpoch =
+                                if (revokeCurrentEpoch >= Long.MAX_VALUE) {
+                                    Long.MAX_VALUE
+                                } else {
+                                    revokeCurrentEpoch + 1L
+                                }
+                            editor.putLong(
+                                PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH,
+                                nextEpoch,
+                            )
+                            if (revokeCurrentEpoch >= Long.MAX_VALUE) {
+                                editor.putLong(
+                                    PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH,
+                                    Long.MAX_VALUE - 1L,
+                                )
+                            }
+                        }
+                        editor.commit()
                     }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -1881,6 +1941,23 @@ fun remoteHookPolicyStore(
                         return value
                     }
 
+                    // PR3 epoch keys: mirror booleanKey/stringKey, except absent
+                    // normalizes to 0L (pre-rollout installs keep 0 == 0 match).
+                    // Unlike enablePending below — whose wrong type only
+                    // downgrades resync and must NOT mask opt-in/classification —
+                    // an epoch wrong type / present-null / negative value MUST
+                    // mask the WHOLE snapshot (failClosed), because the epochs
+                    // are direct authorization inputs to resolve().
+                    fun longKey(key: String): Long {
+                        if (!copy.containsKey(key)) return 0L // definite ABSENT => 0
+                        val value = copy[key]
+                        if (value !is Long || value < 0L) {
+                            failed = true // present corrupt epoch => fail closed
+                            return 0L
+                        }
+                        return value
+                    }
+
                     // Version seqlock over the SAME copy, using the same
                     // before/after probe CONTRACT as the Hook. The code is
                     // deliberately mirrored, not shared (DOC-F11): the Hook's
@@ -1912,6 +1989,9 @@ fun remoteHookPolicyStore(
 
                     val optIn = booleanKey(PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN)
                     val migrated = booleanKey(PolicySource.POLICY_KEY_BBC_LEGACY_MIGRATED)
+                    val consentEpoch = longKey(PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH)
+                    val grantedConsentEpoch =
+                        longKey(PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH)
                     val classification = stringKey(PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION)
                         .also {
                             if (it != null && it !in PolicySource.INSTALL_CLASSIFICATION_VALUES) {
@@ -1974,6 +2054,8 @@ fun remoteHookPolicyStore(
                             coherent = true,
                             enablePending = enablePending,
                             runtime = runtime,
+                            consentEpoch = consentEpoch,
+                            grantedConsentEpoch = grantedConsentEpoch,
                         )
                     }
                 }

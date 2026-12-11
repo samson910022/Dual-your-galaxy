@@ -163,6 +163,15 @@ data class BbcConsentDurableSnapshot(
     } else {
         BbcRuntimePrefValue.UNAVAILABLE
     },
+    /**
+     * PR3 revocation epochs, from the SAME coherent copy: [consentEpoch] is the
+     * current epoch (incremented by a durable OFF), [grantedConsentEpoch] the
+     * snapshot stamped at grant time. Absent on either key reads as `0L`
+     * (pre-rollout neutral, `0 == 0` match). Appended last with defaults so
+     * every existing positional/named construction keeps compiling unchanged.
+     */
+    val consentEpoch: Long = 0L,
+    val grantedConsentEpoch: Long = 0L,
 ) {
     companion object {
         fun failClosed(): BbcConsentDurableSnapshot = BbcConsentDurableSnapshot(
@@ -173,6 +182,8 @@ data class BbcConsentDurableSnapshot(
             coherent = false,
             enablePending = null,
             runtime = BbcRuntimePrefValue.UNAVAILABLE,
+            consentEpoch = 0L,
+            grantedConsentEpoch = 0L,
         )
     }
 
@@ -186,6 +197,8 @@ data class BbcConsentDurableSnapshot(
             coherent = coherent,
             enablePending = enablePending,
             runtime = runtime,
+            consentEpoch = consentEpoch,
+            grantedConsentEpoch = grantedConsentEpoch,
         )
 
     /**
@@ -205,6 +218,8 @@ data class BbcConsentDurableSnapshot(
             enablePending = enablePending,
             runtime = runtime,
             session = session,
+            consentEpoch = consentEpoch,
+            grantedConsentEpoch = grantedConsentEpoch,
         )
 }
 
@@ -281,6 +296,14 @@ internal data class BbcConsentAuthoritativeRead(
      * always stamps it so a same-prefs higher generation cannot clear a fence.
      */
     val session: BbcConsentSessionIdentity? = null,
+    /**
+     * PR3 revocation epochs; see [BbcConsentDurableSnapshot.consentEpoch].
+     * The legacy Boolean factory above leaves both at the `0L` defaults, which
+     * keeps its old (epoch-neutral) semantics; production stamped reads always
+     * carry the durable values through `forSession`.
+     */
+    val consentEpoch: Long = 0L,
+    val grantedConsentEpoch: Long = 0L,
 )
 
 /** Authorization-only seed for a freshly built UI. Never a final value. */
@@ -961,7 +984,11 @@ internal class BbcActivationConsentHolder(
      * over every legacy fallback, an unreadable snapshot authorizes nothing,
      * and legacy classification needs BOTH a confirmed generation and the
      * durable migration marker (for EVERY legacy classification, not only
-     * PRE_UPGRADE_EXISTING).
+     * PRE_UPGRADE_EXISTING). PR3 epoch: after the FALSE short-circuit, an
+     * epoch mismatch (granted != current, or either negative) gates BOTH the
+     * TRUE->Granted and confirmed-legacy->Legacy branches to NotGranted —
+     * classification confirmation is an AND condition with epochMatch, never
+     * a bypass. An UNconfirmed legacy keeps the old keep-current semantics.
      */
     @Synchronized
     fun resolve(read: BbcConsentAuthoritativeRead) {
@@ -990,12 +1017,23 @@ internal class BbcActivationConsentHolder(
         // required for every legacy value (reserved MIGRATED/EXPLICITLY_GRANTED
         // included), exactly like the Hook gate.
         val legacy = read.classification in LEGACY_CLASSIFICATIONS && read.migrated == true
+        // PR3 epoch predicate — the same pure comparison the Hook gate applies
+        // (parity pinned by BbcAppHookParityTest). Negative values are corrupt
+        // and never match, even when equal.
+        val epochMatch = read.grantedConsentEpoch == read.consentEpoch &&
+            read.consentEpoch >= 0L && read.grantedConsentEpoch >= 0L
         val next = when {
             fenceIsCurrent -> cur.state
             // ALL-OR-NOTHING: any failed authoritative read masks the snapshot.
             !read.coherent || read.optIn == BbcOptInValue.UNAVAILABLE -> cur.state
             // Highest priority, exactly like bbcPreactivationGate's optIn == false.
             read.optIn == BbcOptInValue.FALSE -> BbcActivationConsentState.NotGranted
+            // PR3 epoch gate: a revoked (mismatched) residual opt-in or a
+            // confirmed legacy whose epoch no longer matches must re-ask.
+            read.optIn == BbcOptInValue.TRUE && !epochMatch ->
+                BbcActivationConsentState.NotGranted
+            legacy && classificationConfirmed && !epochMatch ->
+                BbcActivationConsentState.NotGranted
             read.optIn == BbcOptInValue.TRUE -> BbcActivationConsentState.Granted
             legacy && classificationConfirmed ->
                 BbcActivationConsentState.Legacy(read.legacyRuntimeEnabled)
@@ -1010,8 +1048,11 @@ internal class BbcActivationConsentHolder(
         // boolean mirrors ONLY the `optin == TRUE` branch of a COHERENT,
         // unfenced read: promotion must be derived from THIS read, never
         // inherited from cur.state or an optimistic local mMap.
+        // PR3: epochMatch is a promotion prerequisite — a revoked TRUE read
+        // must never promote its accept-time attempt (second fence behind the
+        // NotGranted resolution above, which already blocks the resync claim).
         val grantedFromThisRead = !fenceIsCurrent && read.coherent &&
-            read.optIn == BbcOptInValue.TRUE
+            read.optIn == BbcOptInValue.TRUE && epochMatch
         // R5-04: promote the app-scoped GRANT ATTEMPT only when this FRESH,
         // coherent read verifies BOTH durable optin=true and the enable-pending
         // marker, and the resolution actually authorizes. This is the case the

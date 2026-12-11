@@ -29,6 +29,8 @@ private val optinKey = PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN
 private val classKey = PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION
 private val markerKey = PolicySource.POLICY_KEY_BBC_LEGACY_MIGRATED
 private val runtimeKey = PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED
+private val epochKey = PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH
+private val grantedEpochKey = PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class BbcConsentDurabilityFenceTest {
@@ -45,6 +47,7 @@ class BbcConsentDurabilityFenceTest {
         fun contains(key: String): Boolean = local.containsKey(key)
         fun getBoolean(key: String, def: Boolean): Boolean = local[key] as? Boolean ?: def
         fun getString(key: String, def: String?): String? = local[key] as? String ?: def
+        fun getLong(key: String, def: Long): Long = local[key] as? Long ?: def
 
         fun commitBoolean(key: String, value: Boolean): Boolean {
             local[key] = value // optimistic local write happens either way
@@ -84,6 +87,10 @@ class BbcConsentDurabilityFenceTest {
             migrated = if (contains(markerKey)) getBoolean(markerKey, false) else false,
             // Authoritative contains()-based seed: no default-true fabrication.
             legacyRuntimeEnabled = if (contains(runtimeKey)) getBoolean(runtimeKey, false) else null,
+            // PR3 epochs: absent reads as 0, matching the production longKey.
+            consentEpoch = if (contains(epochKey)) getLong(epochKey, 0L) else 0L,
+            grantedConsentEpoch =
+                if (contains(grantedEpochKey)) getLong(grantedEpochKey, 0L) else 0L,
         )
     }
 
@@ -1027,5 +1034,115 @@ class BbcConsentDurabilityFenceTest {
         coordinator.submitConsentRead {}
         testScheduler.advanceUntilIdle()
         assertEquals(listOf(false, true), commits)
+    }
+
+    /**
+     * PR3: a revoke commit that returns Unknown installs the durable fence.
+     * A same-prefs resync — even one whose (polluted) epochs happen to match
+     * and would otherwise resolve Granted — must NOT clear that fence:
+     * fenceIsCurrent is evaluated before epochMatch.
+     */
+    @Test
+    fun revokeUnknownFence_blocksSamePrefsResyncGranted_evenWhenEpochsMatch() {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        val prefs = Any()
+        val session = BbcConsentSessionIdentity(1L, Any(), prefs)
+        val seq = holder.nextIntentSequence()
+        assertTrue(holder.markConsentWriteOutcome(Unknown(), seq, 1L, session = session))
+        assertEquals(BbcActivationConsentState.Unknown, holder.currentState())
+        assertSame(session, holder.currentFenceSession())
+
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.TRUE,
+                classification = null, migrated = null, legacyRuntimeEnabled = false,
+                enablePending = true,
+                consentEpoch = 1L, grantedConsentEpoch = 1L,
+                session = BbcConsentSessionIdentity(1L, Any(), prefs),
+            ),
+        )
+        assertEquals("epoch pollution must not clear a same-prefs fence",
+            BbcActivationConsentState.Unknown, holder.currentState())
+        assertSame(session, holder.currentFenceSession())
+    }
+
+    /**
+     * PR3: a revoke that DID land durably (current incremented, granted stale,
+     * optIn still true) seen from a genuinely DIFFERENT prefs instance must
+     * resolve NotGranted — never inherit the previously cached Granted.
+     */
+    @Test
+    fun differentPrefsAuthoritativeResync_epochMismatch_resolvesNotGranted() {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.TRUE,
+                classification = null, migrated = null, legacyRuntimeEnabled = true,
+                consentEpoch = 0L, grantedConsentEpoch = 0L,
+                session = BbcConsentSessionIdentity(1L, Any(), Any()),
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+
+        // Rebind to a fresh prefs instance carrying the post-revoke durable
+        // truth: residual optIn=true, current=1, granted=0 (absent snapshot).
+        holder.onServiceGenerationChanged(2L)
+        assertEquals(BbcActivationConsentState.Initializing, holder.currentState())
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 2L, optIn = BbcOptInValue.TRUE,
+                classification = null, migrated = null, legacyRuntimeEnabled = false,
+                consentEpoch = 1L, grantedConsentEpoch = 0L,
+                session = BbcConsentSessionIdentity(2L, Any(), Any()),
+            ),
+        )
+        assertEquals("authoritative epochMismatch must resolve NotGranted",
+            BbcActivationConsentState.NotGranted, holder.currentState())
+        assertNull("the stale authorization stamp must be cleared",
+            holder.captureOnAuthorization())
+    }
+
+    /**
+     * PR3: `grantedFromThisRead` requires epochMatch. An accept-time grant
+     * attempt (recorded via notePendingEnable) must NOT be promoted by a
+     * revoked TRUE read, while the matching-epoch control DOES promote —
+     * proving the setup would promote if the epoch gate were absent.
+     */
+    @Test
+    fun grantedFromThisRead_epochMismatch_doesNotPromoteGrantAttempt() {
+        val mismatched = BbcActivationConsentHolder()
+        mismatched.onServiceGenerationChanged(1L)
+        val attempt = mismatched.startConsentIntent()
+        mismatched.notePendingEnable(attempt, 1L)
+        assertEquals(0L, mismatched.effectiveGrantSequence())
+        mismatched.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.TRUE,
+                classification = null, migrated = null, legacyRuntimeEnabled = false,
+                enablePending = true,
+                consentEpoch = 1L, grantedConsentEpoch = 0L,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.NotGranted, mismatched.currentState())
+        assertEquals("a revoked read must never promote the grant attempt",
+            0L, mismatched.effectiveGrantSequence())
+
+        val matched = BbcActivationConsentHolder()
+        matched.onServiceGenerationChanged(1L)
+        val matchedAttempt = matched.startConsentIntent()
+        matched.notePendingEnable(matchedAttempt, 1L)
+        matched.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.TRUE,
+                classification = null, migrated = null, legacyRuntimeEnabled = false,
+                enablePending = true,
+                consentEpoch = 1L, grantedConsentEpoch = 1L,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Granted, matched.currentState())
+        assertEquals("control: a matching verified read promotes the attempt",
+            matchedAttempt, matched.effectiveGrantSequence())
     }
 }
