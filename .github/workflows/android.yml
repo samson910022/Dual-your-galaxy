@@ -699,7 +699,7 @@ jobs:
           # transient 504s during download do not fail the run; Phase 2 runs the
           # actual JVM tests exactly once. 下載可 retry，測試/lint 只跑一次.
           bash scripts/ci-retry-guard.sh 5 30 "Phase1 warm unit-test deps" -- ./gradlew :app:compileDebugUnitTestKotlin :core:compileDebugUnitTestKotlin :hook:compileDebugUnitTestKotlin --no-daemon
-          ./gradlew :app:testDebugUnitTest :core:testDebugUnitTest :hook:testDebugUnitTest --no-daemon
+          ./gradlew :app:testDebugUnitTest :core:testDebugUnitTest :hook:testDebugUnitTest --continue --no-daemon
       # Always keep test reports, even when the test step fails.
       - name: Upload unit test reports
         if: always()

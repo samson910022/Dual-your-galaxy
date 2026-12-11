@@ -123,6 +123,19 @@ case "$mode" in
     fi
     printf 'Dependency verification\nfailed for org.junit:junit-bom:5.9.2\n'
     exit 1 ;;
+  mixed-transient-then-verify)
+    # Interleaved-sequence model (F3 pin): attempt 1 is a transient 504
+    # (non-verification), attempts 2+ fail verification persistently. With
+    # max=5 the shared total-attempt counter reaches the verification cap
+    # (min(5,3)=3) after only 1 verification retry, so the guard must stop
+    # at 3 invocations with "1 verification retries" — not 3 invocations of
+    # pure verification giving 2 retries.
+    if [ "$attempt" -eq 1 ]; then
+      echo 'FAILURE: Received status code 504 from server: Gateway Timeout'
+      exit 1
+    fi
+    echo 'Dependency verification failed for org.junit:junit-bom:5.9.2'
+    exit 1 ;;
   http-504)
     echo 'FAILURE: Could not GET https://repo.example.com/org/junit/junit-bom/5.9.2/junit-bom-5.9.2.pom. Received status code 504 from server: Gateway Timeout'
     exit 1 ;;
@@ -514,6 +527,127 @@ else
   sed 's/^/     /' "$msg_dir/output.log"
 fi
 rm -rf "$msg_dir"
+
+# --- unsafe-root pin: GRADLE_USER_HOME=/ skips eviction but still retries ----
+# verify-then-ok must succeed (exit 0, 2 invocations) while the guard prints
+# the skipping warning for the unsafe root gradle home.
+total=$((total + 1))
+root_dir="$(mktemp -d "${TMPDIR:-/tmp}/ci-retry-guard-test.XXXXXX")"
+: > "$root_dir/invocations"
+INVOCATIONS_FILE="$root_dir/invocations" FAKE_MODE="verify-then-ok" \
+  GRADLE_USER_HOME="/" \
+  bash "$GUARD" 3 0 "test unsafe-root-gradle-home" -- "$FAKE_GRADLE" >"$root_dir/output.log" 2>&1
+root_rc=$?
+root_invocations="$(wc -l < "$root_dir/invocations" | tr -d ' ')"
+if [ "$root_rc" = "0" ] && [ "$root_invocations" = "2" ] \
+  && grep -Fq "skipping Gradle modules cache eviction for unsafe gradle home '/'" "$root_dir/output.log"; then
+  matched=$((matched + 1))
+  printf 'PASS fixture unsafe root GRADLE_USER_HOME=/ skips eviction but retries (verify-then-ok, exit 0, invocations 2)\n'
+else
+  mismatched=$((mismatched + 1))
+  printf '::error::FAIL fixture unsafe root GRADLE_USER_HOME=/ (expected exit 0 + 2 invocations + skipping warning, got exit %s + %s invocations)\n' "$root_rc" "$root_invocations"
+  sed 's/^/     /' "$root_dir/output.log"
+fi
+rm -rf "$root_dir"
+
+# --- unset pin: GRADLE_USER_HOME and HOME both unset warns but still retries -
+# Bypasses run_guard's pinned GRADLE_USER_HOME via a direct `env -u` call:
+# verify-then-ok must succeed (exit 0, 2 invocations) and print the unset
+# skipping warning.
+total=$((total + 1))
+unset_dir="$(mktemp -d "${TMPDIR:-/tmp}/ci-retry-guard-test.XXXXXX")"
+: > "$unset_dir/invocations"
+env -u GRADLE_USER_HOME -u HOME \
+  INVOCATIONS_FILE="$unset_dir/invocations" FAKE_MODE="verify-then-ok" \
+  bash "$GUARD" 3 0 "test unset-gradle-home" -- "$FAKE_GRADLE" >"$unset_dir/output.log" 2>&1
+unset_rc=$?
+unset_invocations="$(wc -l < "$unset_dir/invocations" | tr -d ' ')"
+if [ "$unset_rc" = "0" ] && [ "$unset_invocations" = "2" ] \
+  && grep -Fq 'skipping Gradle modules cache eviction: GRADLE_USER_HOME and HOME are unset' "$unset_dir/output.log"; then
+  matched=$((matched + 1))
+  printf 'PASS fixture unset GRADLE_USER_HOME and HOME warns but retries (verify-then-ok, exit 0, invocations 2)\n'
+else
+  mismatched=$((mismatched + 1))
+  printf '::error::FAIL fixture unset GRADLE_USER_HOME and HOME (expected exit 0 + 2 invocations + unset warning, got exit %s + %s invocations)\n' "$unset_rc" "$unset_invocations"
+  sed 's/^/     /' "$unset_dir/output.log"
+fi
+rm -rf "$unset_dir"
+
+# --- relative-path pin: relative GRADLE_USER_HOME is refused eviction --------
+# GUH=./rel-gradle-home (relative to the per-case temp cwd): verify-then-ok
+# must succeed (exit 0, 2 invocations) and the sentinel under the relative
+# caches/modules-2 must still exist — eviction is refused for non-absolute
+# gradle homes.
+total=$((total + 1))
+rel_dir="$(mktemp -d "${TMPDIR:-/tmp}/ci-retry-guard-test.XXXXXX")"
+mkdir -p "$rel_dir/rel-gradle-home/caches/modules-2"
+printf 'must-not-be-evicted\n' > "$rel_dir/rel-gradle-home/caches/modules-2/corrupt-sentinel"
+: > "$rel_dir/invocations"
+guard_abs="$PWD/$GUARD"
+(cd "$rel_dir" && env GRADLE_USER_HOME="./rel-gradle-home" \
+  INVOCATIONS_FILE="$rel_dir/invocations" FAKE_MODE="verify-then-ok" \
+  bash "$guard_abs" 3 0 "test relative-gradle-home" -- "$FAKE_GRADLE") >"$rel_dir/output.log" 2>&1
+rel_rc=$?
+rel_invocations="$(wc -l < "$rel_dir/invocations" | tr -d ' ')"
+if [ "$rel_rc" = "0" ] && [ "$rel_invocations" = "2" ] \
+  && [ -e "$rel_dir/rel-gradle-home/caches/modules-2/corrupt-sentinel" ] \
+  && grep -Fq "skipping Gradle modules cache eviction for unsafe gradle home './rel-gradle-home'" "$rel_dir/output.log"; then
+  matched=$((matched + 1))
+  printf 'PASS fixture relative GRADLE_USER_HOME refuses eviction but retries (verify-then-ok, exit 0, invocations 2, sentinel kept)\n'
+else
+  mismatched=$((mismatched + 1))
+  printf '::error::FAIL fixture relative GRADLE_USER_HOME (expected exit 0 + 2 invocations + sentinel kept + skipping warning, got exit %s + %s invocations, sentinel present=%s)\n' "$rel_rc" "$rel_invocations" "$([ -e "$rel_dir/rel-gradle-home/caches/modules-2/corrupt-sentinel" ] && echo yes || echo no)"
+  sed 's/^/     /' "$rel_dir/output.log"
+fi
+rm -rf "$rel_dir"
+
+# --- transient-no-evict pin: transient retries never evict the cache ---------
+# Negative pin: a transient-then-ok run (504 then success) goes through the
+# non-verification branch, so the sentinel under GRADLE_USER_HOME must still
+# exist afterwards (exit 0, 2 invocations).
+total=$((total + 1))
+transient_dir="$(mktemp -d "${TMPDIR:-/tmp}/ci-retry-guard-test.XXXXXX")"
+mkdir -p "$transient_dir/gradle-home/caches/modules-2"
+printf 'must-not-be-evicted\n' > "$transient_dir/gradle-home/caches/modules-2/corrupt-sentinel"
+: > "$transient_dir/invocations"
+INVOCATIONS_FILE="$transient_dir/invocations" FAKE_MODE="flaky-then-ok" \
+  GRADLE_USER_HOME="$transient_dir/gradle-home" \
+  bash "$GUARD" 5 0 "test transient-no-evict" -- "$FAKE_GRADLE" >"$transient_dir/output.log" 2>&1
+transient_rc=$?
+transient_invocations="$(wc -l < "$transient_dir/invocations" | tr -d ' ')"
+if [ "$transient_rc" = "0" ] && [ "$transient_invocations" = "2" ] \
+  && [ -e "$transient_dir/gradle-home/caches/modules-2/corrupt-sentinel" ]; then
+  matched=$((matched + 1))
+  printf 'PASS fixture transient failure does not evict Gradle modules cache (flaky-then-ok, exit 0, invocations 2, sentinel kept)\n'
+else
+  mismatched=$((mismatched + 1))
+  printf '::error::FAIL fixture transient no-evict (expected exit 0 + 2 invocations + sentinel kept, got exit %s + %s invocations, sentinel present=%s)\n' "$transient_rc" "$transient_invocations" "$([ -e "$transient_dir/gradle-home/caches/modules-2/corrupt-sentinel" ] && echo yes || echo no)"
+  sed 's/^/     /' "$transient_dir/output.log"
+fi
+rm -rf "$transient_dir"
+
+# --- mixed-sequence pin (F3): transient then persistent verification ---------
+# Attempt 1 is a transient 504, attempts 2+ fail verification. With max=5 the
+# verification cap counts total attempts (shared counter), so the guard stops
+# at 3 invocations after only 1 verification retry (exit 1).
+total=$((total + 1))
+mixed_dir="$(mktemp -d "${TMPDIR:-/tmp}/ci-retry-guard-test.XXXXXX")"
+: > "$mixed_dir/invocations"
+INVOCATIONS_FILE="$mixed_dir/invocations" FAKE_MODE="mixed-transient-then-verify" \
+  GRADLE_USER_HOME="$mixed_dir/gradle-home" \
+  bash "$GUARD" 5 0 "test mixed-transient-then-verify" -- "$FAKE_GRADLE" >"$mixed_dir/output.log" 2>&1
+mixed_rc=$?
+mixed_invocations="$(wc -l < "$mixed_dir/invocations" | tr -d ' ')"
+if [ "$mixed_rc" = "1" ] && [ "$mixed_invocations" = "3" ] \
+  && grep -Fq '1 verification retries' "$mixed_dir/output.log"; then
+  matched=$((matched + 1))
+  printf 'PASS fixture mixed transient-then-verification stops at shared total-attempt cap (max 5, exit 1, invocations 3, 1 verification retries)\n'
+else
+  mismatched=$((mismatched + 1))
+  printf '::error::FAIL fixture mixed transient-then-verification (expected exit 1 + 3 invocations + 1 verification retries, got exit %s + %s invocations)\n' "$mixed_rc" "$mixed_invocations"
+  sed 's/^/     /' "$mixed_dir/output.log"
+fi
+rm -rf "$mixed_dir"
 
 echo "----"
 printf 'summary: %d fixtures, %d as expected, %d mismatched\n' "$total" "$matched" "$mismatched"
