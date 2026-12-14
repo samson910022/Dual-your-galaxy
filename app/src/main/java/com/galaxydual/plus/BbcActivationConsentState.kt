@@ -462,6 +462,12 @@ private val LEGACY_CLASSIFICATIONS = setOf(
  *  - [abandonIntent] advances the outcome fence (cancel / OFF / show failure)
  *    and invalidates the pending enable for that intent: zero writes, zero
  *    state claims, and a late commit result can no longer land.
+ *  - P1-1: an ADMITTED user OFF ([markUserOffAdmitted]) revokes authorization
+ *    immediately (Granted/Legacy -> NotGranted, capture cleared) and its
+ *    sequence stays in [pendingRevokeSequence] until the durable outcome
+ *    settles ([markUserOffOutcome]) or a NEWER grant concludes; while pending
+ *    it suppresses [resolve] authorization. Cancel/back stays zero-revocation
+ *    ([abandonIntent] semantics are unchanged).
  *  - An ENABLE is recorded app-scoped at accept time. [notePendingEnable] is
  *    PRODUCTION: Main calls it to record the app-scoped GRANT ATTEMPT sequence
  *    (sequence bookkeeping only — it never writes the effect preference or
@@ -616,6 +622,16 @@ internal class BbcActivationConsentHolder(
     @Volatile
     private var verifiedGrantSequence: Long = 0L
 
+    /**
+     * App-scoped sequence of the newest ADMITTED user OFF whose durable
+     * outcome has not settled yet (-1 = none pending). Same sequence domain
+     * as [latestAbandonSequence]: preserved across service generation
+     * changes, cleared by [markUserOffOutcome] for the matching sequence or
+     * superseded by a newer concluded grant.
+     */
+    @Volatile
+    private var pendingRevokeSequence: Long = -1L
+
     /** The single generation whose resync is allowed to drive a runtime enable. */
     @Volatile
     private var resyncEnableGeneration: Long = -1L
@@ -716,6 +732,10 @@ internal class BbcActivationConsentHolder(
         val cur = fenced.get()
         return generation == cur.generation &&
             sequence > latestAbandonSequence &&
+            // P1-1: an admitted OFF revocation older than this grant must also
+            // fence it at execution time, even when the OFF caller never ran
+            // the supersede/abandon bookkeeping above.
+            sequence > pendingRevokeSequence &&
             sequence > cur.appliedIntentSequence
     }
 
@@ -787,6 +807,19 @@ internal class BbcActivationConsentHolder(
     internal fun effectiveGrantSequence(): Long =
         maxOf(confirmedGrantSequence, verifiedGrantSequence)
 
+    /** Test/telemetry seam: the unsettled admitted-OFF sequence (-1 = none). */
+    internal fun pendingRevokeSequence(): Long = pendingRevokeSequence
+
+    /**
+     * P1-1: true while an admitted OFF newer than [sequence] (and newer than
+     * every concluded grant) is still unsettled. The coordinator's internal
+     * enable paths consult this so a queued enable can never overtake a
+     * pending revocation in the pending-toggle slot.
+     */
+    internal fun hasPendingRevokeAfter(sequence: Long): Boolean =
+        pendingRevokeSequence > sequence &&
+            pendingRevokeSequence > effectiveGrantSequence()
+
     /** Test/telemetry seam: the generation owning the current (Unknown) fence. */
     internal fun currentFenceGeneration(): Long = fenced.get().fenceGeneration
 
@@ -826,6 +859,14 @@ internal class BbcActivationConsentHolder(
     @Synchronized
     fun isOnAuthorizationStillValid(session: BbcConsentSessionIdentity?): Boolean {
         if (session == null) return false
+        // H1: a pending revoke newer than every concluded grant evidence
+        // invalidates a previously captured authorization even if the state
+        // stamp has not been rewritten yet. Identical when no revoke pends.
+        if (pendingRevokeSequence >= 0L &&
+            pendingRevokeSequence > maxOf(confirmedGrantSequence, verifiedGrantSequence)
+        ) {
+            return false
+        }
         val cur = fenced.get()
         if (cur.state !is BbcActivationConsentState.Granted &&
             cur.state !is BbcActivationConsentState.Legacy
@@ -942,6 +983,10 @@ internal class BbcActivationConsentHolder(
         // dialog callback from the dead binder is stale in the app-wide domain.
         pendingEnable = null
         activeIntentSequence = 0L
+        // pendingRevokeSequence is deliberately PRESERVED: it lives in the
+        // app-scoped sequence domain (like latestAbandonSequence), so a
+        // rebind must not let a fresh read resurrect authorization while an
+        // admitted OFF is still unsettled.
         // A durable OFF is now carried by the APP-ONLY marker (cleared in the
         // same commit as runtime=false), so a rebind must NOT discard the
         // in-process OFF guard. Clearing it here was one reason both guards
@@ -1022,6 +1067,11 @@ internal class BbcActivationConsentHolder(
         // and never match, even when equal.
         val epochMatch = read.grantedConsentEpoch == read.consentEpoch &&
             read.consentEpoch >= 0L && read.grantedConsentEpoch >= 0L
+        // P1-1: an admitted-but-unsettled user OFF (newer than every concluded
+        // grant) suppresses authorization from this read until its durable
+        // outcome settles or a newer grant concludes.
+        val pendingRevokeActive = pendingRevokeSequence >= 0L &&
+            pendingRevokeSequence > effectiveGrantSequence()
         val next = when {
             fenceIsCurrent -> cur.state
             // ALL-OR-NOTHING: any failed authoritative read masks the snapshot.
@@ -1034,6 +1084,10 @@ internal class BbcActivationConsentHolder(
                 BbcActivationConsentState.NotGranted
             legacy && classificationConfirmed && !epochMatch ->
                 BbcActivationConsentState.NotGranted
+            // P1-1 pending-revoke suppression sits after the epoch branches
+            // (both yield NotGranted) and before TRUE/Legacy authorization;
+            // fence and coherence keep their higher priority above.
+            pendingRevokeActive -> BbcActivationConsentState.NotGranted
             read.optIn == BbcOptInValue.TRUE -> BbcActivationConsentState.Granted
             legacy && classificationConfirmed ->
                 BbcActivationConsentState.Legacy(read.legacyRuntimeEnabled)
@@ -1052,7 +1106,7 @@ internal class BbcActivationConsentHolder(
         // must never promote its accept-time attempt (second fence behind the
         // NotGranted resolution above, which already blocks the resync claim).
         val grantedFromThisRead = !fenceIsCurrent && read.coherent &&
-            read.optIn == BbcOptInValue.TRUE && epochMatch
+            read.optIn == BbcOptInValue.TRUE && epochMatch && !pendingRevokeActive
         // R5-04: promote the app-scoped GRANT ATTEMPT only when this FRESH,
         // coherent read verifies BOTH durable optin=true and the enable-pending
         // marker, and the resolution actually authorizes. This is the case the
@@ -1210,8 +1264,11 @@ internal class BbcActivationConsentHolder(
         if (outcome is BbcWriteOutcome.Skipped) return false
         val cur = fenced.get()
         val stale = intentSequence <= cur.appliedIntentSequence
+        // H1: a grant at/below a pending user-OFF revocation never grants,
+        // even on the current generation; it falls through to Unknown below.
         val grants = !stale && outcome is BbcWriteOutcome.Confirmed &&
-            touchedGeneration == cur.generation
+            touchedGeneration == cur.generation &&
+            intentSequence > pendingRevokeSequence
 
         // A NO-COMMIT reply (GalaxyApp's 0L sentinel) means NO edit()/commit()
         // entered: there is no optimistic local mMap to fence. Letting it fall
@@ -1281,6 +1338,8 @@ internal class BbcActivationConsentHolder(
         val fenceGeneration = if (grants) -1L else fenceForTouchedGeneration(cur, touchedGeneration)
         val fenceSession = if (grants) null else fenceSessionFor(cur, touchedGeneration, session)
         if (grants) {
+            // P1-1: a newer explicit grant supersedes a pending revoke.
+            if (intentSequence > pendingRevokeSequence) pendingRevokeSequence = -1L
             confirmedGrantSequence = intentSequence
             // A direct holder caller need not go through notePendingEnable; keep
             // the attempt domain in sync so a later verified resync can use it.
@@ -1380,5 +1439,149 @@ internal class BbcActivationConsentHolder(
                 authorizedSession = cur.authorizedSession,
             ),
         )
+    }
+
+    /**
+     * P1-1: admission-time revocation for a user OFF accepted by the
+     * coordinator. Authorization is revoked NOW (Granted/Legacy ->
+     * NotGranted, capture cleared) so the next ordinary ON in this session
+     * must re-ask consent even before the durable OFF commit drains; the
+     * sequence stays pending in [pendingRevokeSequence] to suppress
+     * [resolve] authorization until [markUserOffOutcome] settles it or a
+     * newer grant concludes. An OFF at/below every concluded grant is a
+     * no-op (a newer grant already superseded it). Distinct from
+     * [abandonIntent]: cancel/back remains zero-revocation and preserves any
+     * existing Granted/Legacy authorization and stamp.
+     */
+    @Synchronized
+    internal fun markUserOffAdmitted(intentSequence: Long) {
+        if (intentSequence <= effectiveGrantSequence()) return
+        pendingRevokeSequence = maxOf(pendingRevokeSequence, intentSequence)
+        val pending = pendingEnable
+        if (pending != null && pending.sequence <= intentSequence) pendingEnable = null
+        val cur = fenced.get()
+        when (cur.state) {
+            is BbcActivationConsentState.Granted, is BbcActivationConsentState.Legacy -> {
+                fenced.set(
+                    cur.copy(
+                        state = BbcActivationConsentState.NotGranted,
+                        authorizedSession = null,
+                    ),
+                )
+                _state.value = BbcActivationConsentState.NotGranted
+            }
+            BbcActivationConsentState.Unknown -> {
+                if (cur.authorizedSession != null) {
+                    fenced.set(cur.copy(authorizedSession = null))
+                }
+            }
+            else -> Unit // Initializing/NotGranted: pendingRevokeSequence alone fences resolve()
+        }
+    }
+
+    /**
+     * P1-1/P1-2: fold the durable outcome of an admitted user OFF.
+     *
+     * [commitEntered] is true only when an editor commit() was actually
+     * invoked for this attempt (a pre-editor failure, e.g. a throwing epoch
+     * read or absent prefs, is false and installs NO fence — mirroring the
+     * no-commit sentinel in [markConsentWriteOutcome]). [touchedSession] is
+     * the session the commit ACTUALLY addressed; a Confirmed reply from a
+     * dead session is downgraded to Unknown by the coordinator before this
+     * call, and H2 re-checks it here: a generation-mismatched Confirmed(false)
+     * is treated as Unknown with the commit entered on that dead session.
+     *
+     * @return false only for [BbcWriteOutcome.Skipped] (nothing entered; the
+     *   pending revoke deliberately stays for a superseding admission or a
+     *   newer grant to resolve). Every other outcome returns true: the
+     *   coordinator folds this BEFORE its effect-axis mark/callback, and the
+     *   effect axis remains independently sequence-fenced, so a late ack
+     *   (sequence at/below a newer concluded grant) may still report honestly
+     *   to the effect axis while authorization here is left untouched.
+     */
+    @Synchronized
+    internal fun markUserOffOutcome(
+        outcome: BbcWriteOutcome,
+        intentSequence: Long,
+        touchedSession: BbcConsentSessionIdentity?,
+        commitEntered: Boolean,
+    ): Boolean {
+        if (outcome is BbcWriteOutcome.Skipped) return false
+        // Late ack: a NEWER grant already concluded. Never clobber it; the
+        // pending revoke for THIS sequence settles as superseded.
+        if (intentSequence <= effectiveGrantSequence()) {
+            if (pendingRevokeSequence == intentSequence) pendingRevokeSequence = -1L
+            return true
+        }
+        val cur = fenced.get()
+        // H2: a Confirmed(false) only settles as Confirmed when it addressed
+        // the current session (or no session evidence exists). A reply from a
+        // dead generation is downgraded to Unknown+fence below, treating the
+        // commit as entered on that dead session; the fence helpers are
+        // monotonic, so an existing higher fence is never lowered there.
+        val staleConfirmedOff = outcome is BbcWriteOutcome.Confirmed &&
+            !outcome.value && touchedSession != null &&
+            touchedSession.generation != cur.generation
+        val effectiveOutcome = if (staleConfirmedOff) {
+            BbcWriteOutcome.Unknown
+        } else {
+            outcome
+        }
+        val effectiveCommitEntered = commitEntered || staleConfirmedOff
+        return when {
+            effectiveOutcome is BbcWriteOutcome.Confirmed && !effectiveOutcome.value -> {
+                if (pendingRevokeSequence == intentSequence) pendingRevokeSequence = -1L
+                // Never lower an existing higher fenceGeneration: preserve a
+                // fence recorded above the current generation, else clear.
+                val preserveHigherFence = cur.fenceGeneration > cur.generation
+                fenced.set(
+                    cur.copy(
+                        state = BbcActivationConsentState.NotGranted,
+                        fenceGeneration = if (preserveHigherFence) {
+                            cur.fenceGeneration
+                        } else {
+                            -1L
+                        },
+                        fenceSession = if (preserveHigherFence) cur.fenceSession else null,
+                        authorizedSession = null,
+                    ),
+                )
+                _state.value = BbcActivationConsentState.NotGranted
+                true
+            }
+            effectiveOutcome is BbcWriteOutcome.Confirmed -> {
+                // Confirmed(true) for OFF work should not occur: settle the
+                // pending revoke, make no authorization claim.
+                if (pendingRevokeSequence == intentSequence) pendingRevokeSequence = -1L
+                true
+            }
+            effectiveCommitEntered && touchedSession != null -> {
+                // The commit entered this instance and its reply is Unknown:
+                // its local mMap may be polluted, so fence exactly that
+                // instance (generation + identity), like the consent lane.
+                val touchedGeneration = touchedSession.generation
+                if (pendingRevokeSequence == intentSequence) pendingRevokeSequence = -1L
+                fenced.set(
+                    cur.copy(
+                        state = BbcActivationConsentState.Unknown,
+                        fenceGeneration = fenceForTouchedGeneration(cur, touchedGeneration),
+                        fenceSession = fenceSessionFor(cur, touchedGeneration, touchedSession),
+                        authorizedSession = null,
+                    ),
+                )
+                if (cur.state !is BbcActivationConsentState.Unknown) {
+                    _state.value = BbcActivationConsentState.Unknown
+                }
+                true
+            }
+            else -> {
+                // Unknown without commit-entry evidence (or a sessionless
+                // legacy seam): NEVER fabricate a sessionless fence (it would
+                // permanently fail closed stamped reads). The admission state
+                // stands; the pending revoke settles with this final outcome.
+                if (pendingRevokeSequence == intentSequence) pendingRevokeSequence = -1L
+                true
+            }
+        }
     }
 }

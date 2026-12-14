@@ -405,7 +405,7 @@ class BbcActivationConsentStateMachineTest {
     }
 
     @Test
-    fun legacyInit_usesRuntimeValueAndNeverAsks() = runTest {
+    fun legacyInit_usesRuntimeValue_offRevokes_nextOnAsks() = runTest {
         val holder = BbcActivationConsentHolder()
         holder.onServiceGenerationChanged(1L)
         holder.markInstallClassificationConfirmed(1L)
@@ -424,9 +424,16 @@ class BbcActivationConsentStateMachineTest {
         val h = harness(holder, newCoordinator(holder, { BbcWriteOutcome.Confirmed(true) }))
         assertEquals(true, h.lastSettledChecked)
         h.userToggle(false)
+        testScheduler.advanceUntilIdle()
+        // P1-1 pin update: a legacy OFF is now an authorization REVOCATION
+        // (admission immediately, confirmed at drain), so the next ON must
+        // ask consent exactly like a granted install's OFF — the pre-P1-1
+        // "legacy OFF then ON never asks" expectation no longer holds.
+        // Settled-legacy OFF coverage: BbcUserOffRevocationTest.r2.
         h.userToggle(true)
-        assertEquals("legacy installs never see the consent dialog", 0, h.dialogsShown.size)
-        assertEquals(listOf(false, true), h.toggleCalls)
+        assertEquals("a legacy OFF revokes authorization; the next ON must ask",
+            1, h.dialogsShown.size)
+        assertEquals(listOf(false), h.toggleCalls)
         h.dispose()
     }
 
@@ -3507,6 +3514,178 @@ class BbcActivationConsentStateMachineTest {
     }
 
     /**
+     * Resync analog of BbcUserOffRevocationTest.r11 (consumer-enable lane):
+     * the SAME pending-revoke veto, but at the resync callsite
+     * (`resyncEnableStillWanted`). The OFF is admitted via DIRECT
+     * `coordinator.submit(false)` -- no supersede/abandon bookkeeping, so
+     * `latestAbandonSequence` cannot veto -- plus a trailing direct
+     * `submit(true)` recording latest intent true. Veto-neutralization, traced
+     * against resyncEnableStillWanted at resume: runtime is FALSE (not
+     * UNAVAILABLE), the applied mark is false@0 < grant (prior setting, not a
+     * newer OFF), latestIntentProjectedValue()==true, latestAbandonSequence==0
+     * <= grant. Only `hasPendingRevokeAfter(grant)` (pending==offSeq>grant)
+     * can stop the mint. Mutant trace: deleting that line lets the resume
+     * reach the mint; `tryClaimResyncEnable` then refuses (the admitted OFF
+     * already revoked the holder to NotGranted) so no enable is admitted
+     * either way -- but the allocator advance is the discriminator, hence the
+     * `latestSequence` assertion is load-bearing, not the commits list.
+     * Placed here (not BbcUserOffRevocationTest) because the resync-owed
+     * setup is this file's session-less read() shape; the one production
+     * wiring this harness adds is `ordinaryOnAuthorizer`, which is what
+     * keeps the trailing direct ON from committing over the revocation.
+     */
+    @Test
+    fun preMintPause_resyncEnableDirectOffPendingRevokeVetoesWithoutMint() = runTest {
+        val sequence = AtomicLong(0L)
+        val holder = BbcActivationConsentHolder(sequence)
+        val runtime = BbcToggleRuntimeState(initialConfirmed = false, sequence = sequence)
+        holder.onServiceGenerationChanged(1L)
+        holder.resolve(read(1L, optIn = false))
+        val grant = holder.startConsentIntent()
+        assertTrue(holder.markConsentWriteOutcome(
+            BbcWriteOutcome.Confirmed(true), grant, 1L, consumerOwnsEnable = true,
+        ))
+        holder.onServiceGenerationChanged(2L) // new instance still owes the enable
+        holder.resolve(read(2L, optIn = BbcOptInValue.TRUE, enablePending = true))
+
+        val commits = Collections.synchronizedList(mutableListOf<Boolean>())
+        val parked = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appScope = CoroutineScope(SupervisorJob() + dispatcher)
+        coroutineContext[Job]?.invokeOnCompletion { appScope.cancel() }
+        val coordinator = BbcToggleCoordinator(
+            scope = appScope, state = runtime,
+            commit = { value -> commits.add(value); BbcWriteOutcome.Confirmed(value) },
+            io = dispatcher,
+            consentRead = { gen ->
+                read(gen, optIn = BbcOptInValue.TRUE, enablePending = true)
+            },
+            consentHolder = holder,
+            ordinaryOnAuthorizer = { holder.captureOnAuthorization() },
+        )
+        coordinator.beforeEffectSequenceMintHook = {
+            parked.complete(Unit)
+            resume.await()
+        }
+
+        coordinator.submitConsentRead {}
+        testScheduler.advanceUntilIdle()
+        assertTrue("the resync enable must be parked before its mint", parked.isCompleted)
+        assertEquals(grant, holder.latestEnableDrivenSequence())
+
+        // DIRECT submits (r11 shape): no supersede/abandon, so neither the
+        // abandon veto nor the latest-intent veto can stop the resumed
+        // resync -- only the pending revoke can.
+        val offSeq = coordinator.submit(false) {}
+        val onSeq = coordinator.submit(true) {}
+        assertTrue(offSeq > grant)
+        assertTrue(onSeq > offSeq)
+        assertTrue("direct submits must not record an abandon veto",
+            holder.latestAbandonSequence() <= grant)
+        assertEquals("the trailing direct ON must record latest intent true",
+            true, runtime.latestIntentProjectedValue())
+        assertEquals("the OFF admission must arm the pending revoke",
+            offSeq, holder.pendingRevokeSequence())
+        val latestBeforeResume = coordinator.latestSequence()
+        assertEquals(onSeq, latestBeforeResume)
+
+        resume.complete(Unit)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("the resumed resync must not mint an effect sequence",
+            latestBeforeResume, coordinator.latestSequence())
+        assertEquals("the OFF must be the only runtime commit", listOf(false), commits)
+        assertEquals("no claim may advance without an admitted enable",
+            grant, holder.latestEnableDrivenSequence())
+        assertEquals(BbcActivationConsentState.NotGranted, holder.currentState())
+    }
+
+    /**
+     * H1a: a Confirmed grant outcome at/below a pending user-OFF revocation
+     * must never grant. Setup keeps intent seq2 FRESH -- after the seq1 grant
+     * appliedIntentSequence==1, and markUserOffAdmitted(3) deliberately does
+     * not advance it -- so the stale check cannot mask the pin (a stale
+     * outcome would return false and leave NotGranted, neither of which
+     * happens here). Only `intentSequence > pendingRevokeSequence` in
+     * markConsentWriteOutcome stops the grant, routing it to the Unknown
+     * fence instead: without H1a this settles Granted with
+     * confirmedGrantSequence==2, a cleared pending revoke and a live capture.
+     */
+    @Test
+    fun grantIntentBelowPendingRevoke_neverGrantsKeepsConfirmedGrant() {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        val session = BbcConsentSessionIdentity(1L, Any(), Any())
+
+        val grantSeq = holder.startConsentIntent()
+        assertEquals(1L, grantSeq)
+        assertTrue(holder.markConsentWriteOutcome(
+            BbcWriteOutcome.Confirmed(true), grantSeq, 1L,
+            consumerOwnsEnable = true, session = session,
+        ))
+        assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+        assertEquals(1L, holder.confirmedGrantSequence())
+
+        val attemptSeq = holder.nextIntentSequence()
+        assertEquals(2L, attemptSeq)
+        holder.notePendingEnable(attemptSeq, 1L)
+        val offSeq = holder.nextIntentSequence()
+        assertEquals(3L, offSeq)
+        holder.markUserOffAdmitted(offSeq)
+        assertEquals(3L, holder.pendingRevokeSequence())
+        assertEquals(BbcActivationConsentState.NotGranted, holder.currentState())
+        assertNull(holder.captureOnAuthorization())
+
+        assertTrue(holder.markConsentWriteOutcome(
+            BbcWriteOutcome.Confirmed(true), attemptSeq, 1L,
+            consumerOwnsEnable = true, session = session,
+        ))
+        assertEquals(BbcActivationConsentState.Unknown, holder.currentState())
+        assertEquals("the confirmed grant must stay at seq1",
+            1L, holder.confirmedGrantSequence())
+        assertNull(holder.captureOnAuthorization())
+        assertEquals("a non-granting outcome must not settle the pending revoke",
+            3L, holder.pendingRevokeSequence())
+    }
+
+    /**
+     * H2: a Confirmed(false) OFF reply that touched a DEAD generation's
+     * session is downgraded to Unknown and fenced on that touched session
+     * (commit treated as entered there, even with commitEntered=false).
+     * Without H2 the Confirmed(false) branch settles NotGranted and CLEARS
+     * the fence (fenceGeneration=-1, fenceSession=null) -- the dead
+     * instance's reply would silently authorize the new generation's reads.
+     */
+    @Test
+    fun confirmedOffFromDeadGeneration_fencesUnknownOnTouchedSession() {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        val gen1Session = BbcConsentSessionIdentity(1L, Any(), Any())
+        val grantSeq = holder.startConsentIntent()
+        assertTrue(holder.markConsentWriteOutcome(
+            BbcWriteOutcome.Confirmed(true), grantSeq, 1L,
+            consumerOwnsEnable = true, session = gen1Session,
+        ))
+        assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+
+        holder.onServiceGenerationChanged(2L)
+        assertEquals(BbcActivationConsentState.Initializing, holder.currentState())
+
+        val offSeq = holder.nextIntentSequence()
+        assertTrue("the OFF outcome must outrank the concluded grant",
+            offSeq > grantSeq)
+        assertTrue(holder.markUserOffOutcome(
+            BbcWriteOutcome.Confirmed(false), offSeq,
+            touchedSession = gen1Session, commitEntered = false,
+        ))
+        assertEquals(BbcActivationConsentState.Unknown, holder.currentState())
+        assertSame("the fence must attribute the dead gen1 session",
+            gen1Session, holder.currentFenceSession())
+        assertNull(holder.captureOnAuthorization())
+    }
+
+    /**
      * F-02(1): when the consumer-owned enable displaces an older pending
      * toggle (ReplacedOlder), the displaced `onReplaced` must fire EXACTLY ONCE
      * and OUTSIDE the admission lock. The probe thread can only finish its own
@@ -3638,8 +3817,11 @@ class BbcActivationConsentStateMachineTest {
      * tap -> atomic coordinator submit), not by hand-writing an intent plus a
      * test-only explicit-sequence submit. F-05: after the Confirmed the
      * meaningful assertion is that the pending intent is CLEARED (the rendered
-     * value alone could stay false for the wrong reason); the live-projection
-     * flip back to ON proves it.
+     * value alone could stay false for the wrong reason), proven by
+     * latestIntentProjectedValue()/per-View pending both being null. The
+     * live-projection flip back to ON no longer proves it: under P1-1 the
+     * Confirmed OFF revoked holder authorization (NotGranted gate), so a
+     * later effect-axis Confirmed(true) mark alone keeps the box false.
      */
     @Test
     fun cancelThenOppositeConfirmed_clearsPendingProjection() = runTest {
@@ -3680,12 +3862,15 @@ class BbcActivationConsentStateMachineTest {
             h.currentPendingIntentChecked())
         assertEquals(0, h.toggleCalls.count { it })
 
-        // Prove the projection is live again: with the pending intent cleared,
-        // a newer Confirmed(true) must be able to flip the box back.
+        // P1-1 pin update: the Confirmed OFF also REVOKED holder authorization
+        // (NotGranted closes the config gate in the projection), so a later
+        // effect-axis Confirmed(true) mark alone can no longer flip the box
+        // back — that now requires a fresh consent grant. (Pre-P1-1 the OFF
+        // outcome never touched the holder and the mark flipped the box.)
         assertTrue(runtime.mark(BbcWriteOutcome.Confirmed(true), runtime.nextSequence()))
         testScheduler.advanceUntilIdle()
-        assertEquals("a cleared pending must let the effect axis flip the box",
-            true, h.lastSettledChecked)
+        assertEquals("revoked authorization (NotGranted) keeps the gate closed",
+            false, h.lastSettledChecked)
         h.dispose()
     }
 

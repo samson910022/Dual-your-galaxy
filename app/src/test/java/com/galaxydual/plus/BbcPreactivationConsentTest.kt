@@ -195,8 +195,11 @@ class BbcPreactivationConsentTest {
         val galaxy = prodFile("GalaxyApp.kt").readText()
         assertTrue("the owner app must own the paired opt-in + marker commit seam",
             galaxy.contains("setBbcConsentGrantDetailed()"))
+        // P1-2 pin update: GalaxyApp now calls the commitEntered-carrying
+        // detailed variant (same atomic marker-clearing commit; the legacy
+        // Detailed seam delegates to it in HookPolicyStore).
         assertTrue("runtime writes must clear the app-only marker in the same commit",
-            galaxy.contains("setBbcRuntimeAndEnablePendingDetailed(enabled, pending = false)"))
+            galaxy.contains("setBbcRuntimeAndEnablePendingCommitEntryDetailed(enabled, pending = false)"))
         assertTrue("consent I/O must share the generation-aware app serializer",
             galaxy.contains("consentCommitAt = {") && galaxy.contains("performBbcConsentWrite("))
         val coordinator = prodFile("BbcToggleCoordinator.kt").readText()

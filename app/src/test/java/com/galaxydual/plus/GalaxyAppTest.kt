@@ -294,6 +294,8 @@ class GalaxyAppTest {
         var commitOk = true
         /** Throw AFTER the optimistic local write, before the durable daemon write. */
         var throwCancellationOnCommit = false
+        /** Pre-editor getLong failure on the epoch key (no commit entered). */
+        var throwOnEpochGetLong = false
         val commits = Collections.synchronizedList(mutableListOf<Set<String>>())
 
         override fun getAll(): MutableMap<String, *> = LinkedHashMap(local)
@@ -302,7 +304,12 @@ class GalaxyAppTest {
         override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
             (local[key] as? Set<*>)?.mapNotNull { it as? String }?.toMutableSet() ?: defValues
         override fun getInt(key: String?, defValue: Int): Int = local[key] as? Int ?: defValue
-        override fun getLong(key: String?, defValue: Long): Long = local[key] as? Long ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long {
+            if (throwOnEpochGetLong && key == PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH) {
+                throw ClassCastException("epoch wrong type")
+            }
+            return local[key] as? Long ?: defValue
+        }
         override fun getFloat(key: String?, defValue: Float): Float = local[key] as? Float ?: defValue
         override fun getBoolean(key: String?, defValue: Boolean): Boolean =
             local[key] as? Boolean ?: defValue
@@ -373,6 +380,34 @@ class GalaxyAppTest {
         return method.invoke(app, capturedGeneration) as BbcConsentWriteResult
     }
 
+    /** P1-2: invoke the private runtime commit seam the coordinator drives. */
+    private fun invokeRuntimeCommit(
+        enabled: Boolean,
+        authorizer: BbcConsentSessionIdentity? = null,
+    ): BbcRuntimeWriteResult {
+        val method = GalaxyApp::class.java.getDeclaredMethod(
+            "performBbcRuntimeCommit",
+            java.lang.Boolean.TYPE,
+            BbcConsentSessionIdentity::class.java,
+        )
+        method.isAccessible = true
+        return method.invoke(app, enabled, authorizer) as BbcRuntimeWriteResult
+    }
+
+    /** Swap in a gated classification scope so bind-time work stays queued. */
+    @Suppress("UNCHECKED_CAST")
+    private fun installGateClassificationScope(): GateDispatcher {
+        val dispatcher = GateDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val scopeField = GalaxyApp::class.java.declaredFields
+            .first { it.name.startsWith("bbcClassificationScope") }
+        scopeField.isAccessible = true
+        scopeField.set(app, lazy { scope })
+        clearPendingBbcClassification()
+        resetRemotePoisonForTests()
+        return dispatcher
+    }
+
     /**
      * The enable-pending marker is an APP-ONLY durability bookkeeping key. It
      * must not change the Hook gate for any marker value — Hook code is not
@@ -393,6 +428,90 @@ class GalaxyAppTest {
             assertEquals("the app-only marker must not change Hook authorization",
                 without, BbcPreactivationHookReader.effectOpen(true, withMarker))
         }
+    }
+
+    /**
+     * P1-2: an OFF commit that ENTERED but returned false (local flush only)
+     * must propagate commitEntered=true with the touched session, so the
+     * holder can fence the polluted instance.
+     */
+    @Test
+    fun runtimeOffCommitEnteredFalse_propagatesCommitEnteredWithTouchedSession() {
+        installGateClassificationScope()
+        val prefs = DualPrefs(
+            linkedMapOf<String, Any>(
+                PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN to true,
+                PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED to true,
+                PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH to 0L,
+                PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH to 0L,
+            ),
+        )
+        prefs.commitOk = false // entered, local flush, daemon untouched
+        app.bbcClassificationPrefsProvider = { prefs }
+        app.onServiceBind(createFakeXposedService())
+        assertEquals(1L, generationCounter().get())
+
+        val result = invokeRuntimeCommit(false, null)
+        assertEquals(BbcWriteOutcome.Unknown, result.outcome)
+        assertTrue("editor.commit() was invoked, so commitEntered must be true",
+            result.commitEntered)
+        assertNotNull("the touched session must be stamped", result.touchedSession)
+        assertEquals(1L, result.touchedSession!!.generation)
+        assertEquals("daemon durable must be untouched by the failed commit",
+            0L, prefs.durable[PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH])
+        assertEquals("local mMap carries the polluted epoch bump",
+            1L, prefs.local[PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH])
+    }
+
+    /**
+     * P1-2: with no resolvable prefs no editor is ever built, so
+     * commitEntered must be false (no fence evidence).
+     */
+    @Test
+    fun runtimeCommitWithoutPrefs_propagatesCommitNotEntered() {
+        installGateClassificationScope()
+        app.bbcClassificationPrefsProvider = { null }
+        app.onServiceBind(createFakeXposedService())
+
+        val result = invokeRuntimeCommit(false, null)
+        assertEquals(BbcWriteOutcome.Unknown, result.outcome)
+        assertFalse("no commit entered without prefs", result.commitEntered)
+        assertNull(result.touchedSession)
+    }
+
+    /**
+     * P1-2/M2: a throwing epoch getLong aborts BEFORE any editor is built,
+     * so the runtime seam must report commitEntered=false (no fence
+     * evidence) while still stamping the touched session and leaving both
+     * durable and local epochs untouched.
+     */
+    @Test
+    fun runtimeOffEpochThrowBeforeEditor_commitNotEntered() {
+        installGateClassificationScope()
+        val prefs = DualPrefs(
+            linkedMapOf<String, Any>(
+                PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN to true,
+                PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED to true,
+                PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH to 0L,
+                PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH to 0L,
+            ),
+        )
+        prefs.throwOnEpochGetLong = true
+        app.bbcClassificationPrefsProvider = { prefs }
+        app.onServiceBind(createFakeXposedService())
+        assertEquals(1L, generationCounter().get())
+
+        val result = invokeRuntimeCommit(false, null)
+        assertEquals(BbcWriteOutcome.Unknown, result.outcome)
+        assertFalse("epoch read threw before editor entry, so commitEntered must be false",
+            result.commitEntered)
+        assertNotNull("the touched session must still be stamped", result.touchedSession)
+        assertEquals(1L, result.touchedSession!!.generation)
+        assertTrue("no editor commit may be entered", prefs.commits.isEmpty())
+        assertEquals(0L, prefs.durable[PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH])
+        assertEquals(0L, prefs.local[PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH])
+        assertEquals(0L, prefs.durable[PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH])
+        assertEquals(0L, prefs.local[PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH])
     }
 
     /**

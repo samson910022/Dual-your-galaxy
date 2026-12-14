@@ -190,15 +190,22 @@ class BbcToggleConcurrencyTest {
         c.onToggle(true) // ON (seq 1), gated in IO.
         testScheduler.runCurrent()
         c.onToggle(false) // OFF (seq 2)
-        c.onToggle(true) // ON (seq 3) — final intent; replaces OFF in the conflated slot.
+        c.onToggle(true) // ON (seq 3) — final intent; queues in the writes lane (OFF keeps its own slot).
         gate0.complete(Unit)
         testScheduler.advanceUntilIdle()
 
         assertEquals(true, sink.persisted) // final persisted == final intent
         assertEquals(true, c.currentLastGood())
         assertTrue("generation must advance per tap", c.currentGeneration() >= 3L)
-        // gen-1 result dropped; the OFF tap coalesced into the trailing ON commit.
-        assertTrue("bounded commits, got ${sink.commits}", sink.commits.size <= 2)
+        // P1-1 pin update: the OFF tap is a revocation and is NEVER coalesced
+        // away — it lands its own commit between the two ONs (the trailing ON
+        // then overwrites it as the final intent). Pre-P1-1 the OFF coalesced
+        // into the trailing ON and only 2 commits ran. NOTE: this framework-free
+        // harness has no consent holder/authorizer wired, so the trailing ON
+        // may overwrite; production trailing-ON suppression (ordinary ON gated
+        // after revocation, no runtime=true commit) is pinned by
+        // BbcUserOffRevocationTest.r3_rapidOffOnStalledConsumer_offLands_noOrdinaryTrueWithoutGrant.
+        assertEquals(listOf(true, false, true), sink.commits)
         assertEquals(true, sink.commits.last())
         assertEquals(3L, coordinator.latestSequence())
         c.dispose()
@@ -1891,7 +1898,9 @@ class BbcToggleConcurrencyTest {
      * consumer is held on a real latch. A SECOND submit on another thread must
      * then be unable to finish — indeed unable to allocate seq 3 — until the
      * lock is freed. After release the HIGHEST sequence's value is what reaches
-     * disk and only its callback fires.
+     * disk; the parked lower ON is fence-skipped and its callback receives the
+     * honest Skipped outcome exactly once (not coalesced away silently), while
+     * the blocker's callback also fires.
      *
      * "Cannot finish" is a bounded latch wait whose PASS condition is the
      * timeout; no wall-clock sleep is used as a pass/fail signal.
@@ -1965,18 +1974,28 @@ class BbcToggleConcurrencyTest {
             sink.releaseFirst()
             sink.awaitSecondEnded()
             withTimeout(5_000L) { while (secondCallbacks.get() == 0) yield() }
+            // M5 flake hardening: the seq-2 Skipped delivery is processed by
+            // the consumer after the seq-3 commit ends; wait for it before
+            // asserting firstCallbacks below.
+            withTimeout(5_000L) { while (firstCallbacks.get() == 0) yield() }
 
             assertEquals(2L, firstSeq.get())
             assertEquals(3L, secondSeq.get())
             assertEquals(3L, coordinator.latestSequence())
-            // seq 3 is the last value in the CONFLATED slot; the parked-but-
-            // lower seq 2 never even reached the channel.
+            // P1-1 pin update: seq 3 (user OFF) now routes through the
+            // pending-toggle slot and lands first after the blocker; the
+            // parked-but-lower seq 2 ON in the writes lane is fence-skipped
+            // and its caller receives the honest Skipped outcome exactly once
+            // (pre-P1-1 it coalesced silently inside the CONFLATED channel
+            // and never notified). A real controller drops that stale
+            // delivery via its per-intent fence.
             assertEquals("highest sequence's value must be the final disk value",
                 false, sink.persisted)
             assertEquals(listOf("start:true", "end:true", "start:false", "end:false"),
                 sink.snapshot())
             assertEquals("highest sequence's callback must fire", 1, secondCallbacks.get())
-            assertEquals("coalesced lower sequence must never notify", 0, firstCallbacks.get())
+            assertEquals("fence-skipped seq 2 receives exactly one Skipped callback",
+                1, firstCallbacks.get())
             assertEquals(1, blockerCallbacks.get())
         } finally {
             releasePark.countDown() // idempotent: no latch-blocked submit survives a failure
@@ -1989,12 +2008,15 @@ class BbcToggleConcurrencyTest {
     }
 
     /**
-     * Three atomic submits with a real latch holding seq 1's commit. Seq 2 is
-     * coalesced away; seq 3 is the newest. Asserts the NEWEST value lands on
-     * disk, its mark/UI callback fires, and the stale seq-1 Unknown callback
-     * does NOT fire. skippedWrites() is checked but is deliberately not the
-     * only signal (here it is 0 — the guarantee comes from atomic enqueue and
-     * the controller's per-intent fence, not from a pre-commit skip).
+     * Three atomic submits with a real latch holding seq 1's commit. Seq 2
+     * queues in the writes lane; seq 3 (OFF) routes through the pending-toggle
+     * slot and jumps it. Asserts the NEWEST value lands on disk, its mark/UI
+     * callback fires, and the stale seq-1 Unknown callback does NOT fire.
+     * skippedWrites() is checked but is deliberately not the only signal
+     * (P1-1 pin update: the queued seq-2 ON is fence-skipped exactly once
+     * with an honest Skipped outcome to its caller — the guarantee still
+     * comes from atomic enqueue and the controller's per-intent fence, which
+     * drops that Skipped delivery as stale at the UI layer).
      */
     @Test
     fun threeSequences_highestWinsOnDiskAndNotifies() = runBlocking {
@@ -2049,8 +2071,14 @@ class BbcToggleConcurrencyTest {
                 ),
                 statuses.snapshot(),
             )
-            assertEquals("guarantee is atomic enqueue + fences, not skipped writes",
-                0, coordinator.skippedWrites())
+            // M5 flake hardening: wait for the seq-2 fence-skip to be
+            // processed before asserting skippedWrites()==1.
+            withTimeout(5_000L) { while (coordinator.skippedWrites() == 0) yield() }
+            assertEquals(
+                "P1-1: slot-routed OFF jumps the writes lane; the queued seq-2 " +
+                    "ON is fence-skipped exactly once (honest Skipped, dropped " +
+                    "stale by the controller fence)",
+                1, coordinator.skippedWrites())
             c.dispose()
         } finally {
             sink.releaseFirst() // idempotent: no latch-blocked commit survives a failure
