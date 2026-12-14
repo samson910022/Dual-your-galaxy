@@ -30,5 +30,5 @@ android {
 // JUnit for unit tests.
 dependencies {
     implementation(libs.coroutines.core)
-    testImplementation("junit:junit:4.13.2")
+    testImplementation(libs.junit.junit)
 }
