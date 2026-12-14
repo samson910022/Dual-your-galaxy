@@ -2,9 +2,11 @@
 # Self-test for scripts/ci-retry-guard.sh — pins the bounded-retry semantics
 # of the dependency-verification signature check used by every until-gradlew
 # retry loop in CI. A persistent verification failure is retried at most
-# 2 times (3 attempts total, capped by the caller's max-attempts) and then
-# exits 1; a verification failure that clears (e.g. a transient corrupt
-# download re-verified clean) exits 0 on the retry. Every other failure may
+# 2 times (3 verification attempts, counted per-verification regardless of
+# interleaved transient failures and still capped in total by the caller's
+# max-attempts) and then exits 1; a verification failure that clears (e.g. a
+# transient corrupt download re-verified clean) exits 0 on the retry. Every
+# other failure may
 # retry up to the attempt cap and must exit 1 at the cap, unchanged.
 #
 # Signature detection is two-pass: a line-based `grep -E`, then a
@@ -37,6 +39,24 @@
 # by a dedicated fixture at the end (sentinel under a per-case
 # GRADLE_USER_HOME must be gone after a verify-then-ok run).
 #
+# Phase 2 pins the hardened Phase 1 semantics in depth: the fake records
+# sentinel presence at EACH invocation, checked runs assert exit code,
+# invocation count, sentinel vectors, and ::warning::/::error:: substrings
+# with occurrence counts. Persistent verification at caller max 5 must stop
+# at 3 attempts for every classifier mode (line modes must NOT carry the
+# SPLIT ACROSS LINES kind; split modes must), persistent ordinary failures
+# must run to max 5 without ever classifying or evicting, caller caps
+# 3/2/1 truncate the per-verification budget distinctly, and mixed
+# transient/verification sequences pin that the 2-retry verification budget
+# counts verification failures only (interleaved transient failures do not
+# consume it, but the caller total cap always applies). The eviction-skip
+# matrix pins fail-closed behaviour (symlink/lexical rejections warn, the
+# victim survives, no ::warning:: line carries a raw path, and the retry
+# still proceeds), and the effective-environment matrix pins exactly which
+# sentinel vanishes for every env-wrapping form — including unknown
+# effective-environment forms (env options) that must skip eviction
+# entirely rather than fall back to the guard's cache.
+#
 # Synthetic "gradle" commands are emitted as a bash script written to a temp
 # dir (FAKE_MODE selects the behavior, every invocation is counted in
 # INVOCATIONS_FILE). Invocation shape matches the android.yml call sites:
@@ -48,10 +68,31 @@ set -u
 cd "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
 GUARD="scripts/ci-retry-guard.sh"
+# Absolute guard path for fixtures that cd into a case dir (relative-GUH probes).
+GUARD_ABS="$PWD/scripts/ci-retry-guard.sh"
 
 if [ ! -f "$GUARD" ]; then
   echo "::error::guard script missing: $GUARD" >&2
   exit 1
+fi
+
+# Canonicalize TMPDIR (macOS: /tmp and /var are symlinks) so every case dir
+# is already in canonical form: the guard's eviction compares the lexical
+# modules-cache path against its realpath, and a symlinked TMPDIR prefix
+# would make every seeded sentinel look non-canonical and skip eviction.
+# A no-op on ubuntu CI where TMPDIR is unset or already canonical. Fallback
+# when realpath is missing or fails: physical `pwd -P` in TMPDIR; if that
+# also yields nothing, keep the original TMPDIR untouched.
+canonical_tmpdir=""
+if command -v realpath >/dev/null 2>&1; then
+  canonical_tmpdir="$(realpath -- "${TMPDIR:-/tmp}" 2>/dev/null || true)"
+fi
+if [ -z "$canonical_tmpdir" ]; then
+  canonical_tmpdir="$(cd -- "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)"
+fi
+if [ -n "$canonical_tmpdir" ]; then
+  TMPDIR="$canonical_tmpdir"
+  export TMPDIR
 fi
 
 SUITE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/ci-retry-guard-test.XXXXXX")" || {
@@ -68,6 +109,17 @@ cat > "$FAKE_GRADLE" <<'EOF'
 # line to INVOCATIONS_FILE so the suite can assert the exact attempt count.
 printf 'call\n' >> "${INVOCATIONS_FILE:?}"
 attempt="$(wc -l < "$INVOCATIONS_FILE" | tr -d ' ')"
+# Sentinel presence AT THIS INVOCATION (before any eviction the guard may do
+# between attempts): lets fixtures pin eviction-before-retry timing exactly.
+# Uses the fake's own GRADLE_USER_HOME — under `env GRADLE_USER_HOME=X fake`
+# that is X, which is the cache the guard is supposed to evict.
+if [ -n "${SENTINEL_LOG:-}" ]; then
+  if [ -n "${GRADLE_USER_HOME:-}" ] && [ -e "$GRADLE_USER_HOME/caches/modules-2/corrupt-sentinel" ]; then
+    printf 'present\n' >> "$SENTINEL_LOG"
+  else
+    printf 'absent\n' >> "$SENTINEL_LOG"
+  fi
+fi
 mode="${FAKE_MODE:?}"
 case "$mode" in
   verify-junit-bom)
@@ -141,6 +193,10 @@ case "$mode" in
     if [ "$attempt" -ge 2 ]; then
       exit 0
     fi
+    exit 1 ;;
+  silent-persistent)
+    # Prints nothing and always exits non-zero: the always-classify and
+    # evict-on-ordinary mutants must still NOT classify or evict this.
     exit 1 ;;
   ok)
     echo 'BUILD SUCCESSFUL in 1s'
@@ -222,6 +278,64 @@ case "$mode" in
     # cap. Line 2 deliberately contains no verification|metadata wording.
     printf 'checksum mismatch the response body travelled through a relay and a mirror and carried nothing repository specific whatsoever and the client merely observed a truncated stream of ordinary bytes on the wire before the mirror moved the fetch onto a different host entirely x\nwhile relaying the artifact bytes for org.example:library\n'
     exit 1 ;;
+  mixed-ttv-ok)
+    # Per-attempt classes: T,T,V,OK. The single verification failure at
+    # attempt 3 gets exactly 1 verification retry (eviction before attempt 4).
+    case "$attempt" in
+      1|2) echo 'FAILURE: Received status code 504 from server: Gateway Timeout'; exit 1 ;;
+      3) echo 'Dependency verification failed for org.junit:junit-bom:5.9.2'; exit 1 ;;
+      *) echo 'BUILD SUCCESSFUL in 1s'; exit 0 ;;
+    esac ;;
+  mixed-ttvvv)
+    # T,T,V,V,V...: verification failures at attempts 3,4,5 exhaust the
+    # 2-retry per-verification budget at the caller cap (attempt 5 of max 5).
+    if [ "$attempt" -le 2 ]; then
+      echo 'FAILURE: Received status code 504 from server: Gateway Timeout'; exit 1
+    fi
+    echo 'Dependency verification failed for org.junit:junit-bom:5.9.2'; exit 1 ;;
+  mixed-tvvv)
+    # T,V,V,V...: exhausts after 2 verification retries at attempt 4 of max 5.
+    if [ "$attempt" -eq 1 ]; then
+      echo 'FAILURE: Received status code 504 from server: Gateway Timeout'; exit 1
+    fi
+    echo 'Dependency verification failed for org.junit:junit-bom:5.9.2'; exit 1 ;;
+  mixed-vtvv)
+    # V,T,V,V...: the transient attempt 2 must not consume verification budget.
+    case "$attempt" in
+      2) echo 'FAILURE: Received status code 504 from server: Gateway Timeout'; exit 1 ;;
+      *) echo 'Dependency verification failed for org.junit:junit-bom:5.9.2'; exit 1 ;;
+    esac ;;
+  mixed-vttto)
+    # V,T,T,T,OK: one verification retry was actually taken (attempt 1 -> 2).
+    case "$attempt" in
+      1) echo 'Dependency verification failed for org.junit:junit-bom:5.9.2'; exit 1 ;;
+      2|3|4) echo 'FAILURE: Received status code 504 from server: Gateway Timeout'; exit 1 ;;
+      *) echo 'BUILD SUCCESSFUL in 1s'; exit 0 ;;
+    esac ;;
+  mixed-ttttv)
+    # T,T,T,T,V: the verification failure lands exactly on the caller cap.
+    if [ "$attempt" -le 4 ]; then
+      echo 'FAILURE: Received status code 504 from server: Gateway Timeout'; exit 1
+    fi
+    echo 'Dependency verification failed for org.junit:junit-bom:5.9.2'; exit 1 ;;
+  mixed-tv)
+    # T,V,V...: with max 2 the caller cap truncates before any V retry.
+    if [ "$attempt" -eq 1 ]; then
+      echo 'FAILURE: Received status code 504 from server: Gateway Timeout'; exit 1
+    fi
+    echo 'Dependency verification failed for org.junit:junit-bom:5.9.2'; exit 1 ;;
+  verify-percent-line)
+    # Line-mode matched-reprint % pin: the raw line carries a literal
+    # 'forged%0Aevil' token; only the escaped reprint ('forged%250Aevil')
+    # may appear in guard output beyond the streamed raw fake line.
+    echo 'Dependency verification failed forged%0Aevil'
+    exit 1 ;;
+  verify-percent-split)
+    # Multiline twin: neither line alone matches (context word 'artifact'
+    # is on line 2); the collapsed fallback match spans the %-token, so
+    # the %-escaped reprint must carry 'forged%250Aevil'.
+    printf 'checksum mismatch forged%%0Aevil\nartifact\n'
+    exit 1 ;;
   *)
     echo "fake-gradle: unknown FAKE_MODE '$mode'" >&2
     exit 99 ;;
@@ -248,6 +362,169 @@ fail() {
   fi
 }
 
+# --- checked-run harness (Phase 2) -------------------------------------------
+# run_checked retains the case dir and exposes RCASE_*/ROUT_LOG/RSENTINEL_CSV
+# for assert_* calls; finish_fixture closes exactly one counted fixture (and
+# cleans its case dir). Bespoke fixtures (eviction/EFF matrices) use new_case
+# + direct guard invocations + finish_case_run the same way, so assertions
+# never leak across fixtures. Old run_guard keeps its signature/behaviour.
+SEED_SENTINEL=0
+RCASE_DIR=""; RCASE_RC=""; RCASE_INV=""; ROUT_LOG=""; RSENTINEL_LOG=""; RSENTINEL_CSV=""; RCASE_ACTIVE=0
+fixture_failed=0
+fixture_problems=""
+
+count_substr() { # <file> <fixed-needle> -> stdout occurrence count (-a: NUL fixtures make output binary to plain grep -o)
+  local c
+  c="$(grep -F -a -o -- "$2" "$1" 2>/dev/null | wc -l | tr -d ' ')"
+  printf '%s' "${c:-0}"
+}
+assert_eq() { # <desc> <expected> <actual>
+  if [ "$2" != "$3" ]; then
+    fixture_failed=1
+    fixture_problems="${fixture_problems}[$1: expected=$2 actual=$3] "
+  fi
+}
+assert_ne() { # <desc> <not-expected> <actual>
+  if [ "$2" = "$3" ]; then
+    fixture_failed=1
+    fixture_problems="${fixture_problems}[$1: must differ from $2] "
+  fi
+}
+assert_contains() { # <desc> <file> <fixed-needle>
+  if ! grep -Fq -- "$3" "$2"; then
+    fixture_failed=1
+    fixture_problems="${fixture_problems}[$1: missing '$3'] "
+  fi
+}
+assert_not_contains() { # <desc> <file> <fixed-needle>
+  if grep -Fq -- "$3" "$2"; then
+    fixture_failed=1
+    fixture_problems="${fixture_problems}[$1: unexpected '$3'] "
+  fi
+}
+assert_count() { # <desc> <file> <fixed-needle> <expected-count>
+  assert_eq "$1" "$4" "$(count_substr "$2" "$3")"
+}
+assert_no_line_start() { # <desc> <file> <line-prefix>
+  if grep -q "^$3" "$2"; then
+    fixture_failed=1
+    fixture_problems="${fixture_problems}[$1: line-start '$3' present] "
+  fi
+}
+assert_no_warning_contains() { # <desc> <file> <fixed-needle>: no ::warning:: line carries it
+  if grep '^::warning::' "$2" | grep -Fq -- "$3"; then
+    fixture_failed=1
+    fixture_problems="${fixture_problems}[$1: ::warning:: line contains '$3'] "
+  fi
+}
+assert_exists() { # <desc> <path>
+  if [ ! -e "$2" ]; then
+    fixture_failed=1
+    fixture_problems="${fixture_problems}[$1: missing path] "
+  fi
+}
+assert_absent() { # <desc> <path> (-e; dangling links are asserted via assert_link)
+  if [ -e "$2" ]; then
+    fixture_failed=1
+    fixture_problems="${fixture_problems}[$1: path still exists] "
+  fi
+}
+assert_link() { # <desc> <path>
+  if [ ! -L "$2" ]; then
+    fixture_failed=1
+    fixture_problems="${fixture_problems}[$1: symlink missing] "
+  fi
+}
+assert_shared_paths_absent() { # <desc>: preflight gate for shared-path (GUH=/tmp, GUH=/, HOME=/) fixtures
+  # Test-only safety: those fixtures must rely on the guard skipping BEFORE
+  # any rm, and must never seed or delete shared paths. Returns 0 when every
+  # shared path is absent (caller runs the fixture); returns 1 when any
+  # exists — still marking the fixture failed loudly, and the caller must
+  # gate on this return value and skip the guard invocation entirely.
+  local shared_path present=0
+  for shared_path in /tmp/caches/modules-2 /caches/modules-2 /.gradle/caches/modules-2; do
+    if [ -e "$shared_path" ] || [ -L "$shared_path" ]; then
+      fixture_failed=1
+      present=1
+      fixture_problems="${fixture_problems}[$1: PREFLIGHT shared path $shared_path already exists; gating: guard invocation skipped for this fixture (shared path not seeded/deleted here)] "
+    fi
+  done
+  if [ "$present" -eq 1 ]; then
+    return 1
+  fi
+  return 0
+}
+
+seed_sentinel() { # <path>: create parent dirs + the corrupt-sentinel file
+  mkdir -p "$(dirname -- "$1")"
+  printf 'corrupt-download-sentinel\n' > "$1"
+}
+
+new_case() { # bespoke checked fixture: fresh case dir + standard result files
+  # Harness discipline: exactly-once counting. If a previous case was never
+  # finished, auto-finish it now (with its accumulated failed flag) before
+  # starting the next case, then reset the collector for the new case.
+  if [ "${RCASE_ACTIVE:-0}" -eq 1 ]; then
+    finish_fixture "auto-finished previous case (new_case called before finish_fixture)"
+  fi
+  fixture_failed=0
+  fixture_problems=""
+  RCASE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ci-retry-guard-test.XXXXXX")"
+  : > "$RCASE_DIR/invocations"
+  : > "$RCASE_DIR/sentinel.log"
+  ROUT_LOG="$RCASE_DIR/output.log"
+  RSENTINEL_LOG="$RCASE_DIR/sentinel.log"
+  RSENTINEL_CSV=""
+  RCASE_RC=""; RCASE_INV=""
+  RCASE_ACTIVE=1
+}
+
+finish_case_run() { # after a direct guard invocation: snapshots rc-derived data
+  RCASE_INV="$(wc -l < "$RCASE_DIR/invocations" | tr -d ' ')"
+  RSENTINEL_CSV="$(paste -sd, "$RSENTINEL_LOG")"
+}
+
+run_checked() { # <fake-mode> <max> <sleep> <label> <command...>
+  local mode="$1" max="$2" sleep_s="$3" label="$4"
+  shift 4
+  local seed="$SEED_SENTINEL"
+  SEED_SENTINEL=0
+  new_case
+  if [ "$seed" = "1" ]; then
+    seed_sentinel "$RCASE_DIR/gradle-home/caches/modules-2/corrupt-sentinel"
+  fi
+  INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="$mode" SENTINEL_LOG="$RSENTINEL_LOG" \
+    GRADLE_USER_HOME="$RCASE_DIR/gradle-home" \
+    env -u ALLOW_RELEASE_MANIFEST_MERGE bash "$GUARD" "$max" "$sleep_s" "$label" -- "$@" >"$ROUT_LOG" 2>&1
+  RCASE_RC=$?
+  finish_case_run
+}
+
+finish_fixture() { # <name> [dump-file]
+  local name="$1" dump="${2:-$ROUT_LOG}"
+  # Vacuous-pass guard: a checked fixture whose output log was never created
+  # (or is unreadable) cannot pass on grep helpers silently matching nothing.
+  # Checks $dump (the file this call actually asserts/dumps), not the global.
+  if [ ! -f "$dump" ] || [ ! -r "$dump" ]; then
+    fixture_failed=1
+    fixture_problems="${fixture_problems}[output log missing/unreadable: $dump] "
+  fi
+  if [ "$fixture_failed" -eq 0 ]; then
+    ok "$name"
+  elif [ -f "$dump" ]; then
+    fail "$name failed-checks:${fixture_problems}" "$dump"
+  else
+    fail "$name failed-checks:${fixture_problems}"
+  fi
+  fixture_failed=0
+  fixture_problems=""
+  if [ "${RCASE_ACTIVE:-0}" -eq 1 ] && [ -n "$RCASE_DIR" ] && [ -d "$RCASE_DIR" ]; then
+    rm -rf "$RCASE_DIR"
+  fi
+  RCASE_ACTIVE=0
+  RCASE_DIR=""
+}
+
 # run_guard <name> <expected-rc> <expected-invocations> <fake-mode> <guard args...>
 # Invokes the guard exactly as android.yml does, with sleep=0 for speed, and
 # asserts BOTH the exit code and the number of times the command ran.
@@ -265,7 +542,7 @@ run_guard() {
   # verification-retry cache eviction can never touch a real ~/.gradle.
   INVOCATIONS_FILE="$case_dir/invocations" FAKE_MODE="$fake_mode" \
     GRADLE_USER_HOME="$case_dir/gradle-home" \
-    env -u ALLOW_RELEASE_MANIFEST_MERGE bash "$GUARD" "$@" >"$case_dir/output.log" 2>&1
+    env -u ALLOW_RELEASE_MANIFEST_MERGE -u SENTINEL_LOG bash "$GUARD" "$@" >"$case_dir/output.log" 2>&1
   case_rc=$?
   case_invocations="$(wc -l < "$case_dir/invocations" | tr -d ' ')"
   if [ "$case_rc" = "$expected_rc" ] && [ "$case_invocations" = "$expected_invocations" ]; then
@@ -276,6 +553,12 @@ run_guard() {
   fi
   rm -rf "$case_dir"
 }
+
+# Legacy run_guard segment (a)-(h) + argument validation: rc/invocation-count
+# regression history. Superseded in depth by the Phase 2 checked matrices
+# below (persistent-V/ordinary at max 5, caller caps, mixed sequences), which
+# duplicate these scenarios with annotation/sentinel asserts; this segment is
+# retained as the original bounded-retry baseline.
 
 # --- (a) dependency-verification signatures: bounded retry, then exit 1 ------
 # Persistent verification failures retry at most 2 times (3 attempts total
@@ -354,7 +637,7 @@ run_guard 'passing command is not retried (exits 0, invocations 1)' \
   0 1 ok \
   3 0 "test ok" -- "$FAKE_GRADLE"
 
-# --- (h) `env VAR=value` wrapper passthrough (android.yml:501 call form) ------
+# --- (h) `env VAR=value` wrapper passthrough (android.yml:508 call form) ------
 # The release manifest-merge step invokes the guard as:
 #   bash scripts/ci-retry-guard.sh 5 30 <label> -- env ALLOW_RELEASE_MANIFEST_MERGE=1 ./gradlew ...
 # The `env-passthrough` fake mode requires the exported variable, so dropping
@@ -365,9 +648,15 @@ run_guard 'passing command is not retried (exits 0, invocations 1)' \
 run_guard 'env passthrough via -- env VAR=... (pass, 1 invocation)' \
   0 1 env-passthrough \
   3 0 "test env passthrough" -- env ALLOW_RELEASE_MANIFEST_MERGE=1 "$FAKE_GRADLE"
-run_guard 'env wrapper preserves verification bounded retry (exit 1, invocations 3)' \
-  1 3 verify-junit-bom \
-  3 0 "test env verification-bounded-retry" -- env ALLOW_RELEASE_MANIFEST_MERGE=1 "$FAKE_GRADLE"
+# Phase 2: moved to caller max 5 with annotation asserts (still invocations 3).
+run_checked verify-junit-bom 5 0 "test env verification-bounded-retry" env ALLOW_RELEASE_MANIFEST_MERGE=1 "$FAKE_GRADLE"
+assert_eq "rc" 1 "$RCASE_RC"
+assert_eq "invocations" 3 "$RCASE_INV"
+assert_contains "error marker" "$ROUT_LOG" '::error::'
+assert_contains "after 2 retries" "$ROUT_LOG" 'after 2 verification retries'
+assert_contains "still failing" "$ROUT_LOG" 'verification still failing'
+assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 2
+finish_fixture 'env wrapper preserves verification bounded retry at max 5 (exit 1, invocations 3, annotations)'
 run_guard 'env wrapper preserves transient retry (exit 1, 3 invocations)' \
   1 3 http-504 \
   3 0 "test env transient" -- env ALLOW_RELEASE_MANIFEST_MERGE=1 "$FAKE_GRADLE"
@@ -425,13 +714,887 @@ run_guard 'argument validation: label containing LF rejected' \
   2 0 ok \
   3 0 $'test\nlabel' -- "$FAKE_GRADLE"
 
+# --- Phase2 (2): persistent verification at caller max 5, every classifier ---
+# Each mode must stop at the per-verification cap (invocations 3, not 5) with
+# the exhaustion annotations, exactly 2 classified-retry warnings, no recovered
+# warning, and an eviction before attempts 2 and 3 (sentinel present,absent,
+# absent). Split modes must carry the SPLIT ACROSS LINES kind; line modes must
+# NOT — the latter pins that the single-line NUL fixture classified on the
+# line-based pass (its `-a`), not via the fallback.
+for pv_spec in \
+  'verify-junit-bom line' \
+  'verify-failed-verification line' \
+  'verify-metadata-checksum line' \
+  'verify-verification-metadata-prefix line' \
+  'verify-verification-metadata-space line' \
+  'verify-signature-verification line' \
+  'verify-checksum-verification-failed line' \
+  'artifactory-in-budget line' \
+  'nul-gap-singleline line' \
+  'split-signature split' \
+  'split-checksum-context split' \
+  'split-crlf-signature split' \
+  'split-signatures-many split' \
+  'nul-gap-split-signature split'
+do
+  pv_mode="${pv_spec%% *}"; pv_kind="${pv_spec##* }"
+  SEED_SENTINEL=1
+  run_checked "$pv_mode" 5 0 "test persistent-V5 $pv_mode" "$FAKE_GRADLE"
+  assert_eq "rc" 1 "$RCASE_RC"
+  assert_eq "invocations" 3 "$RCASE_INV"
+  assert_contains "error marker" "$ROUT_LOG" '::error::'
+  assert_contains "after 2 retries" "$ROUT_LOG" 'after 2 verification retries'
+  assert_contains "still failing" "$ROUT_LOG" 'verification still failing'
+  assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 2
+  assert_not_contains "no recovered warning" "$ROUT_LOG" 'verification failure recovered'
+  assert_eq "sentinel vector" 'present,absent,absent' "$RSENTINEL_CSV"
+  assert_absent "final sentinel gone" "$RCASE_DIR/gradle-home/caches/modules-2/corrupt-sentinel"
+  if [ "$pv_kind" = "split" ]; then
+    assert_contains "split kind" "$ROUT_LOG" 'SPLIT ACROSS LINES'
+  else
+    assert_not_contains "line kind has no SPLIT" "$ROUT_LOG" 'SPLIT ACROSS LINES'
+  fi
+  finish_fixture "persistent-V max5 $pv_mode ($pv_kind)"
+done
+
+# --- Phase2 (3): persistent ordinary failures at caller max 5 ----------------
+# Ordinary failures must run to the caller cap (5), must NEVER classify as
+# verification (0 classified warnings, no ::error::/still-failing line), and
+# must NEVER evict (sentinel present at every attempt and at the end). This
+# kills both always-classify and evict-on-ordinary mutants.
+for po_mode in http-504 proxy-504-checksum-no-context overbudget-split-signature connect-etimedout silent-persistent; do
+  SEED_SENTINEL=1
+  run_checked "$po_mode" 5 0 "test persistent-ordinary5 $po_mode" "$FAKE_GRADLE"
+  assert_eq "rc" 1 "$RCASE_RC"
+  assert_eq "invocations" 5 "$RCASE_INV"
+  assert_not_contains "no still-failing" "$ROUT_LOG" 'verification still failing'
+  assert_count "no classified warnings" "$ROUT_LOG" 'dependency-verification failure classified' 0
+  assert_count "no error annotations" "$ROUT_LOG" '::error::' 0
+  assert_not_contains "no recovered warning" "$ROUT_LOG" 'verification failure recovered'
+  assert_eq "sentinel vector" 'present,present,present,present,present' "$RSENTINEL_CSV"
+  assert_exists "final sentinel intact" "$RCASE_DIR/gradle-home/caches/modules-2/corrupt-sentinel"
+  finish_fixture "persistent-ordinary max5 $po_mode"
+done
+
+# --- Phase2 (4): caller caps discriminate the verification budget ------------
+SEED_SENTINEL=1
+run_checked verify-junit-bom 3 0 "test cap max3" "$FAKE_GRADLE"
+assert_eq "rc" 1 "$RCASE_RC"
+assert_eq "invocations" 3 "$RCASE_INV"
+assert_contains "error marker" "$ROUT_LOG" '::error::'
+assert_contains "after 2 retries" "$ROUT_LOG" 'after 2 verification retries'
+assert_contains "still failing" "$ROUT_LOG" 'verification still failing'
+assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 2
+assert_eq "sentinel vector" 'present,absent,absent' "$RSENTINEL_CSV"
+finish_fixture 'caller cap max3 persistent-V (invocations 3, error annotations, sentinel evicted)'
+
+SEED_SENTINEL=1
+run_checked verify-junit-bom 2 0 "test cap max2" "$FAKE_GRADLE"
+assert_eq "rc" 1 "$RCASE_RC"
+assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "after 1 retry" "$ROUT_LOG" 'after 1 verification retries'
+assert_contains "still failing" "$ROUT_LOG" 'verification still failing'
+assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 1
+assert_eq "sentinel vector" 'present,absent' "$RSENTINEL_CSV"
+assert_absent "final sentinel gone" "$RCASE_DIR/gradle-home/caches/modules-2/corrupt-sentinel"
+finish_fixture 'caller cap max2 persistent-V (invocations 2, after 1 retry, sentinel absent at a2)'
+
+SEED_SENTINEL=1
+run_checked verify-junit-bom 1 0 "test cap max1" "$FAKE_GRADLE"
+assert_eq "rc" 1 "$RCASE_RC"
+assert_eq "invocations" 1 "$RCASE_INV"
+assert_contains "after 0 retries" "$ROUT_LOG" 'after 0 verification retries'
+assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 0
+assert_eq "sentinel vector" 'present' "$RSENTINEL_CSV"
+assert_exists "final sentinel intact" "$RCASE_DIR/gradle-home/caches/modules-2/corrupt-sentinel"
+finish_fixture 'caller cap max1 persistent-V (invocations 1, after 0 retries, sentinel present)'
+
+# --- Phase2 (5): sentinel-before-retry timing --------------------------------
+for vo_mode in verify-then-ok split-verify-then-ok; do
+  SEED_SENTINEL=1
+  run_checked "$vo_mode" 3 0 "test sentinel-before-retry $vo_mode" "$FAKE_GRADLE"
+  assert_eq "rc" 0 "$RCASE_RC"
+  assert_eq "invocations" 2 "$RCASE_INV"
+  assert_eq "sentinel vector" 'present,absent' "$RSENTINEL_CSV"
+  assert_absent "final sentinel gone" "$RCASE_DIR/gradle-home/caches/modules-2/corrupt-sentinel"
+  assert_contains "recovered after 1" "$ROUT_LOG" 'verification failure recovered after 1 verification retries'
+  assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 1
+  if [ "$vo_mode" = "split-verify-then-ok" ]; then
+    assert_contains "split kind" "$ROUT_LOG" 'SPLIT ACROSS LINES'
+  fi
+  finish_fixture "sentinel-before-retry $vo_mode (present,absent; recovered after 1)"
+done
+
+# --- Phase2 (6): mixed transient/verification sequences -----------------------
+# Warning counts are asserted by the classified/recovered substrings, never
+# by counting ::warning:: lines in total.
+SEED_SENTINEL=1
+run_checked mixed-ttv-ok 5 0 "test mixed ttvok" "$FAKE_GRADLE"
+assert_eq "rc" 0 "$RCASE_RC"
+assert_eq "invocations" 4 "$RCASE_INV"
+assert_eq "sentinel vector" 'present,present,present,absent' "$RSENTINEL_CSV"
+assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 1
+assert_contains "recovered after 1" "$ROUT_LOG" 'verification failure recovered after 1 verification retries'
+assert_count "no error annotations" "$ROUT_LOG" '::error::' 0
+finish_fixture 'mixed TTVOK max5 (rc0 inv4, retryWarn1, recovered1)'
+
+SEED_SENTINEL=1
+run_checked mixed-ttvvv 5 0 "test mixed ttvvv" "$FAKE_GRADLE"
+assert_eq "rc" 1 "$RCASE_RC"
+assert_eq "invocations" 5 "$RCASE_INV"
+assert_contains "after 2 at attempt 5" "$ROUT_LOG" 'after 2 verification retries (5 attempts total'
+assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 2
+assert_not_contains "no recovered warning" "$ROUT_LOG" 'verification failure recovered'
+assert_eq "sentinel vector" 'present,present,present,absent,absent' "$RSENTINEL_CSV"
+finish_fixture 'mixed TTVVV max5 (rc1 inv5, after 2 at 5 attempts, retryWarn2)'
+
+SEED_SENTINEL=1
+run_checked mixed-tvvv 5 0 "test mixed tvvv" "$FAKE_GRADLE"
+assert_eq "rc" 1 "$RCASE_RC"
+assert_eq "invocations" 4 "$RCASE_INV"
+assert_contains "after 2 at attempt 4" "$ROUT_LOG" 'after 2 verification retries (4 attempts total'
+assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 2
+assert_eq "sentinel vector" 'present,present,absent,absent' "$RSENTINEL_CSV"
+finish_fixture 'mixed TVVV max5 (rc1 inv4, after 2, retryWarn2)'
+
+SEED_SENTINEL=1
+run_checked mixed-vtvv 5 0 "test mixed vtvv" "$FAKE_GRADLE"
+assert_eq "rc" 1 "$RCASE_RC"
+assert_eq "invocations" 4 "$RCASE_INV"
+assert_contains "after 2 at attempt 4" "$ROUT_LOG" 'after 2 verification retries (4 attempts total'
+assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 2
+assert_eq "sentinel vector" 'present,absent,absent,absent' "$RSENTINEL_CSV"
+finish_fixture 'mixed VTVV max5 (rc1 inv4, after 2, retryWarn2)'
+
+SEED_SENTINEL=1
+run_checked mixed-vttto 5 0 "test mixed vttto" "$FAKE_GRADLE"
+assert_eq "rc" 0 "$RCASE_RC"
+assert_eq "invocations" 5 "$RCASE_INV"
+assert_contains "recovered after 1" "$ROUT_LOG" 'verification failure recovered after 1 verification retries'
+assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 1
+assert_count "no error annotations" "$ROUT_LOG" '::error::' 0
+assert_eq "sentinel vector" 'present,absent,absent,absent,absent' "$RSENTINEL_CSV"
+finish_fixture 'mixed VTTTO max5 (rc0 inv5, recovered after 1, sentinel present then absent x4)'
+
+SEED_SENTINEL=1
+run_checked mixed-ttttv 5 0 "test mixed ttttv" "$FAKE_GRADLE"
+assert_eq "rc" 1 "$RCASE_RC"
+assert_eq "invocations" 5 "$RCASE_INV"
+assert_contains "after 0 at attempt 5" "$ROUT_LOG" 'after 0 verification retries (5 attempts total'
+assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 0
+assert_eq "sentinel vector" 'present,present,present,present,present' "$RSENTINEL_CSV"
+assert_exists "final sentinel intact" "$RCASE_DIR/gradle-home/caches/modules-2/corrupt-sentinel"
+finish_fixture 'mixed TTTTV max5 (terminal V at caller cap, after 0, retryWarn0)'
+
+SEED_SENTINEL=1
+run_checked mixed-tv 2 0 "test mixed tv max2" "$FAKE_GRADLE"
+assert_eq "rc" 1 "$RCASE_RC"
+assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "after 0 at attempt 2" "$ROUT_LOG" 'after 0 verification retries (2 attempts total'
+assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 0
+assert_eq "sentinel vector" 'present,present' "$RSENTINEL_CSV"
+assert_exists "final sentinel intact" "$RCASE_DIR/gradle-home/caches/modules-2/corrupt-sentinel"
+finish_fixture 'mixed TV max2 (caller cap truncates, after 0, sentinel present)'
+
+# --- Phase2 (7): eviction skip matrix ----------------------------------------
+# Fake is verify-then-ok (V,O) unless noted: rc0/inv2 proves the retry
+# proceeds even when eviction is skipped. Every seeded victim must survive,
+# a skipping warning must appear, and no ::warning:: line may carry a raw
+# victim path. GUH=/tmp, GUH=/ and HOME=/ are warning-only probes: nothing
+# is seeded at (or deleted from) any shared path — safety comes from the
+# guard rejecting the path before any rm.
+new_case
+guh="$RCASE_DIR/guh"; victim="$RCASE_DIR/victim-caches"
+mkdir -p "$guh" "$victim/modules-2"
+seed_sentinel "$victim/modules-2/corrupt-sentinel"
+ln -s "$victim" "$guh/caches"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict symlink caches" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw victim path in warnings" "$ROUT_LOG" "$victim"
+assert_exists "victim sentinel survives" "$victim/modules-2/corrupt-sentinel"
+assert_link "caches symlink remains" "$guh/caches"
+assert_eq "sentinel vector" 'present,present' "$RSENTINEL_CSV"
+finish_fixture 'evict skip: symlink caches -> victim survives'
+
+new_case
+guh="$RCASE_DIR/guh"; victim="$RCASE_DIR/victim-modules"
+mkdir -p "$guh/caches" "$victim"
+seed_sentinel "$victim/corrupt-sentinel"
+ln -s "$victim" "$guh/caches/modules-2"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict symlink modules" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw victim path in warnings" "$ROUT_LOG" "$victim"
+assert_exists "victim sentinel survives" "$victim/corrupt-sentinel"
+assert_link "modules-2 symlink remains" "$guh/caches/modules-2"
+assert_eq "sentinel vector" 'present,present' "$RSENTINEL_CSV"
+finish_fixture 'evict skip: symlink modules-2 -> victim survives'
+
+new_case
+guh="$RCASE_DIR/guh"; mkdir -p "$guh"
+ln -s "$RCASE_DIR/no-such-target" "$guh/caches"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict dangling caches" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw target path in warnings" "$ROUT_LOG" "$RCASE_DIR/no-such-target"
+assert_link "dangling caches link remains" "$guh/caches"
+finish_fixture 'evict skip: dangling symlink caches (link remains)'
+
+new_case
+guh="$RCASE_DIR/guh"; mkdir -p "$guh/caches"
+ln -s "$RCASE_DIR/no-such-target" "$guh/caches/modules-2"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict dangling modules" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw target path in warnings" "$ROUT_LOG" "$RCASE_DIR/no-such-target"
+assert_link "dangling modules-2 link remains" "$guh/caches/modules-2"
+finish_fixture 'evict skip: dangling symlink modules-2 (link remains)'
+
+new_case
+real_guh="$RCASE_DIR/real-guh"; guh="$RCASE_DIR/guh-link"
+seed_sentinel "$real_guh/caches/modules-2/corrupt-sentinel"
+ln -s "$real_guh" "$guh"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict symlink guh" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw victim path in warnings" "$ROUT_LOG" "$real_guh"
+assert_exists "victim sentinel survives" "$real_guh/caches/modules-2/corrupt-sentinel"
+assert_eq "sentinel vector" 'present,present' "$RSENTINEL_CSV"
+finish_fixture 'evict skip: symlink GUH itself survives'
+
+new_case
+mkdir -p "$RCASE_DIR/realparent"
+ln -s "$RCASE_DIR/realparent" "$RCASE_DIR/link"
+guh="$RCASE_DIR/link/guh"
+seed_sentinel "$RCASE_DIR/realparent/guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict symlink ancestor" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw victim path in warnings" "$ROUT_LOG" "$RCASE_DIR/realparent"
+assert_exists "victim sentinel survives" "$RCASE_DIR/realparent/guh/caches/modules-2/corrupt-sentinel"
+assert_eq "sentinel vector" 'present,present' "$RSENTINEL_CSV"
+finish_fixture 'evict skip: symlink ancestor above GUH survives'
+
+new_case
+seed_sentinel "$RCASE_DIR/relative/path/caches/modules-2/corrupt-sentinel"
+( cd "$RCASE_DIR" && INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="relative/path" bash "$GUARD_ABS" 3 0 "test evict relative" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1 )
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw relative path in warnings" "$ROUT_LOG" 'relative/path'
+assert_exists "seeded sentinel survives" "$RCASE_DIR/relative/path/caches/modules-2/corrupt-sentinel"
+assert_eq "sentinel vector" 'present,present' "$RSENTINEL_CSV"
+finish_fixture 'evict skip: relative GUH (seeded under cwd) survives'
+
+new_case
+guh="$RCASE_DIR/guh//inner"
+seed_sentinel "$RCASE_DIR/guh/inner/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict doubleslash" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw GUH in warnings" "$ROUT_LOG" "$RCASE_DIR/guh"
+assert_exists "seeded sentinel survives" "$RCASE_DIR/guh/inner/caches/modules-2/corrupt-sentinel"
+finish_fixture 'evict skip: GUH with // component survives'
+
+new_case
+guh="$RCASE_DIR/./guh"
+seed_sentinel "$RCASE_DIR/guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict dotcomp" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw GUH in warnings" "$ROUT_LOG" "$guh"
+assert_exists "seeded sentinel survives" "$RCASE_DIR/guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'evict skip: GUH with /./ component survives'
+
+new_case
+mkdir -p "$RCASE_DIR/sub"
+guh="$RCASE_DIR/sub/../guh"
+seed_sentinel "$RCASE_DIR/guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict dotdot" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw GUH in warnings" "$ROUT_LOG" "$guh"
+assert_exists "seeded sentinel survives" "$RCASE_DIR/guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'evict skip: GUH with /../ component survives'
+
+new_case
+guh="$RCASE_DIR/guh/"
+seed_sentinel "$RCASE_DIR/guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict trailslash" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw GUH in warnings" "$ROUT_LOG" "$RCASE_DIR/guh"
+assert_exists "seeded sentinel survives" "$RCASE_DIR/guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'evict skip: trailing-slash GUH survives'
+
+# GUH=/tmp: warning-only probe. Nothing seeded at /tmp/caches/… and the
+# guard must skip BEFORE any rm (single-component lexical rejection).
+# Shared-path preflight (test-only safety): fail loudly if any shared
+# modules cache already exists on this machine; never seed or delete it.
+new_case
+if assert_shared_paths_absent "shared-path preflight GUH=/tmp"; then
+  INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+    GRADLE_USER_HOME="/tmp" bash "$GUARD" 3 0 "test evict tmp" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+  RCASE_RC=$?; finish_case_run
+  assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+  assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+  assert_no_warning_contains "no raw GUH in warnings" "$ROUT_LOG" '/tmp'
+fi
+finish_fixture 'evict skip: GUH=/tmp warning only (no seeding, no deletion)'
+
+new_case
+if assert_shared_paths_absent "shared-path preflight GUH=/"; then
+  INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+    GRADLE_USER_HOME="/" bash "$GUARD" 3 0 "test evict root" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+  RCASE_RC=$?; finish_case_run
+  assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+  assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+  assert_no_warning_contains "no raw GUH in warnings" "$ROUT_LOG" '/'
+fi
+finish_fixture 'evict skip: GUH=/ warning only'
+
+new_case
+if assert_shared_paths_absent "shared-path preflight HOME=/"; then
+  INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+    env -u GRADLE_USER_HOME HOME=/ bash "$GUARD" 3 0 "test evict homeroot" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+  RCASE_RC=$?; finish_case_run
+  assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+  assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+fi
+finish_fixture 'evict skip: HOME=/ with GUH unset warning only'
+
+new_case
+guh="$RCASE_DIR/guh%25"
+seed_sentinel "$guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict pctpath" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw GUH in warnings" "$ROUT_LOG" "$RCASE_DIR"
+assert_exists "seeded sentinel survives" "$guh/caches/modules-2/corrupt-sentinel"
+assert_eq "sentinel vector" 'present,present' "$RSENTINEL_CSV"
+finish_fixture 'evict skip: %-in-path GUH survives'
+
+new_case
+guh="$RCASE_DIR/guh"$'\t'"inner"
+seed_sentinel "$guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict tabpath" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw GUH in warnings" "$ROUT_LOG" "$RCASE_DIR"
+assert_exists "seeded sentinel survives" "$guh/caches/modules-2/corrupt-sentinel"
+assert_eq "sentinel vector" 'present,present' "$RSENTINEL_CSV"
+finish_fixture 'evict skip: tab-in-path GUH survives'
+
+new_case
+guh="$RCASE_DIR/guh"$'\n'"inner"
+seed_sentinel "$guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict nlpath" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw GUH in warnings" "$ROUT_LOG" "$RCASE_DIR"
+assert_exists "seeded sentinel survives" "$guh/caches/modules-2/corrupt-sentinel"
+assert_eq "sentinel vector" 'present,present' "$RSENTINEL_CSV"
+finish_fixture 'evict skip: newline-in-path GUH survives'
+
+new_case
+guh="$RCASE_DIR/guh"; mkdir -p "$guh/caches"
+printf 'not-a-directory\n' > "$guh/caches/modules-2"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict notdir" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_contains "not-a-directory warning" "$ROUT_LOG" 'is not a directory'
+assert_exists "modules-2 regular file survives" "$guh/caches/modules-2"
+finish_fixture 'evict skip: modules-2 regular file survives'
+
+new_case
+mkdir -p "$RCASE_DIR"
+printf 'guh-is-a-file\n' > "$RCASE_DIR/guh-file"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guh-file" bash "$GUARD" 3 0 "test evict guhfile" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "plain no-cache line" "$ROUT_LOG" 'no modules cache to evict'
+assert_count "zero skip warnings" "$ROUT_LOG" 'skipping Gradle modules cache eviction' 0
+assert_exists "GUH file untouched" "$RCASE_DIR/guh-file"
+finish_fixture 'evict: GUH-is-a-file is plain no-cache rc0'
+
+new_case
+mkdir -p "$RCASE_DIR/guh"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guh" bash "$GUARD" 3 0 "test evict nocache" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "plain no-cache line" "$ROUT_LOG" 'no modules cache to evict'
+assert_count "zero skip warnings" "$ROUT_LOG" 'skipping Gradle modules cache eviction' 0
+finish_fixture 'evict: normal no-cache plain line, zero skip warnings'
+
+# Positive controls: unusual-but-lexical-safe paths must still evict.
+new_case
+guh="$RCASE_DIR/guh with spaces"
+seed_sentinel "$guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict spaces" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "seeded sentinel evicted" "$guh/caches/modules-2/corrupt-sentinel"
+assert_eq "sentinel vector" 'present,absent' "$RSENTINEL_CSV"
+finish_fixture 'evict positive: spaces-in-path GUH evicts'
+
+new_case
+guh="$RCASE_DIR/guh[x]"
+seed_sentinel "$guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict glob" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "seeded sentinel evicted" "$guh/caches/modules-2/corrupt-sentinel"
+assert_eq "sentinel vector" 'present,absent' "$RSENTINEL_CSV"
+finish_fixture "evict positive: glob-char 'guh[x]' GUH evicts"
+
+# Removal failure: caches dir read-only (non-root CI user) makes rm fail;
+# the retry must still recover. Do NOT assert sentinel survival (rm may
+# partially remove). Restore perms before finish_fixture cleanup. As root,
+# chmod 0555 does not block rm, so the could-not-remove warning must not be
+# asserted there — only rc0/recovery (either outcome is accepted).
+new_case
+guh="$RCASE_DIR/guh"
+seed_sentinel "$guh/caches/modules-2/corrupt-sentinel"
+chmod 0555 "$guh/caches"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$guh" bash "$GUARD" 3 0 "test evict rmfail" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+if [ "$(id -u)" -eq 0 ]; then
+  : # root: rm succeeds despite 0555; recovery asserts above are the pin
+else
+  assert_contains "could not remove warning" "$ROUT_LOG" 'could not remove'
+fi
+chmod 0755 "$guh/caches"
+finish_fixture 'evict: removal failure warns and retry recovers (chmod 555 caches)'
+
+# --- Phase2 (8): effective-environment matrix --------------------------------
+# VO fake (verify-then-ok); sentinels distinguish WHICH cache the guard
+# evicted. Guard GUH is $RCASE_DIR/guard-guh unless a case says otherwise.
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff plain" -- env "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "eff sentinel evicted" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff plain env GUH=eff: eff gone, guard intact'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff usrbin" -- /usr/bin/env "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "eff sentinel evicted" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff /usr/bin/env GUH=eff: eff gone, guard intact'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff dd" -- env -- "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "eff sentinel evicted" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff env -- GUH=eff: eff gone, guard intact'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff nested" -- env env "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "eff sentinel evicted" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff env env GUH=eff: eff gone, guard intact'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff dd nested" -- env -- env "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "eff sentinel evicted" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff env -- env GUH=eff: eff gone, guard intact'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff dd dd nested" -- env -- env -- env "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "eff sentinel evicted" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff env -- env -- env GUH=eff: eff gone, guard intact'
+
+# Unknown effective environments: ALL sentinels intact + cannot-be-determined
+# warning (never fall back). The -i/- forms pass the fake's needed vars
+# AFTER the option, as assignments, so the fake can still run. These
+# expectations (--chdir is an option, lone `-` clears like -i, -i clears)
+# assume GNU/uutils `env` semantics as on ubuntu-latest CI.
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff envi" -- env -i "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "INVOCATIONS_FILE=$RCASE_DIR/invocations" "FAKE_MODE=verify-then-ok" "SENTINEL_LOG=$RSENTINEL_LOG" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_exists "eff sentinel intact" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_contains "cannot be determined" "$ROUT_LOG" '::warning::test eff envi skipping Gradle modules cache eviction: effective Gradle environment cannot be determined'
+finish_fixture 'eff env -i GUH=eff: both intact + unknown warning'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff envu" -- env -u GRADLE_USER_HOME "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_exists "eff sentinel intact" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_contains "cannot be determined" "$ROUT_LOG" 'effective Gradle environment cannot be determined'
+finish_fixture 'eff env -u GUH: both intact + unknown warning'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff chdir" -- env "--chdir=$RCASE_DIR" "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_exists "eff sentinel intact" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_contains "cannot be determined" "$ROUT_LOG" 'effective Gradle environment cannot be determined'
+finish_fixture 'eff env --chdir GUH=eff: both intact + unknown warning'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff dash" -- env - "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "INVOCATIONS_FILE=$RCASE_DIR/invocations" "FAKE_MODE=verify-then-ok" "SENTINEL_LOG=$RSENTINEL_LOG" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_exists "eff sentinel intact" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_contains "cannot be determined" "$ROUT_LOG" 'effective Gradle environment cannot be determined'
+finish_fixture 'eff env - GUH=eff: both intact + unknown warning'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/effhome/.gradle/caches/modules-2/corrupt-sentinel"
+GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff dashhome" -- env - "HOME=$RCASE_DIR/effhome" "INVOCATIONS_FILE=$RCASE_DIR/invocations" "FAKE_MODE=verify-then-ok" "SENTINEL_LOG=$RSENTINEL_LOG" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_exists "effhome sentinel intact" "$RCASE_DIR/effhome/.gradle/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_contains "cannot be determined" "$ROUT_LOG" 'effective Gradle environment cannot be determined'
+finish_fixture 'eff env - HOME=eff: both intact + unknown warning'
+
+# Seen-but-empty resolution branches.
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/effhome/.gradle/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/guardhome/.gradle/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" HOME="$RCASE_DIR/guardhome" \
+  bash "$GUARD" 3 0 "test eff guhemptyhome" -- env "GRADLE_USER_HOME=" "HOME=$RCASE_DIR/effhome" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "effhome sentinel evicted" "$RCASE_DIR/effhome/.gradle/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "guardhome sentinel intact (seen HOME wins)" "$RCASE_DIR/guardhome/.gradle/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff seen-empty GUH= HOME=effhome: effhome gone, guard intact'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/guardhome/.gradle/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" HOME="$RCASE_DIR/guardhome" \
+  bash "$GUARD" 3 0 "test eff guhempty" -- env "GRADLE_USER_HOME=" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "guardhome sentinel evicted" "$RCASE_DIR/guardhome/.gradle/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff seen-empty GUH= alone: guardHOME/.gradle gone, guard intact'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/effhome/.gradle/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/guardhome/.gradle/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" HOME="$RCASE_DIR/guardhome" \
+  bash "$GUARD" 3 0 "test eff guhemptyhomeempty" -- env "GRADLE_USER_HOME=" "HOME=" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "effhome sentinel intact" "$RCASE_DIR/effhome/.gradle/caches/modules-2/corrupt-sentinel"
+assert_exists "guardhome sentinel intact" "$RCASE_DIR/guardhome/.gradle/caches/modules-2/corrupt-sentinel"
+assert_contains "no-home warning" "$ROUT_LOG" '::warning::test eff guhemptyhomeempty skipping Gradle modules cache eviction: no Gradle user home configured'
+finish_fixture 'eff seen-empty GUH= HOME=: all intact + no-home warning'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/effhome/.gradle/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff lastwins" -- env "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "GRADLE_USER_HOME=" "HOME=$RCASE_DIR/effhome" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "effhome sentinel evicted (last GUH empty wins)" "$RCASE_DIR/effhome/.gradle/caches/modules-2/corrupt-sentinel"
+assert_exists "eff sentinel intact (overridden)" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff last-wins GUH=eff GUH= HOME=effhome: effhome gone, eff intact'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/effhome/.gradle/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff homeprec" -- env "HOME=$RCASE_DIR/effhome" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "guard sentinel evicted (real GUH precedence)" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "effhome sentinel intact" "$RCASE_DIR/effhome/.gradle/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff env HOME=eff with guard GUH set: guard gone (precedence)'
+
+new_case
+seed_sentinel "$RCASE_DIR/effhome/.gradle/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/guardhome/.gradle/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  env -u GRADLE_USER_HOME HOME="$RCASE_DIR/guardhome" \
+  bash "$GUARD" 3 0 "test eff homenoguh" -- env "HOME=$RCASE_DIR/effhome" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "effhome sentinel evicted" "$RCASE_DIR/effhome/.gradle/caches/modules-2/corrupt-sentinel"
+assert_exists "guardhome sentinel intact (seen HOME wins)" "$RCASE_DIR/guardhome/.gradle/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff env HOME=eff with guard GUH unset: effhome gone'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff stopcmd" -- env "$FAKE_GRADLE" "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "guard sentinel evicted (scan stopped at command)" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "eff sentinel intact (assignment was a command arg)" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff stop-at-command: env <fake> GUH=eff-as-arg evicts guard only'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/envdir/env/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff guhenvval" -- env "GRADLE_USER_HOME=$RCASE_DIR/envdir/env" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "<dir>/env sentinel evicted" "$RCASE_DIR/envdir/env/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff assignment value ending /env: env GUH=<dir>/env evicted'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff fooenvval" -- env "FOO=$RCASE_DIR/envdir/env" "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "eff sentinel evicted" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff assignment FOO=<dir>/env GUH=eff: eff gone'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/envdir/env/.gradle/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff homeenvval" -- env "GRADLE_USER_HOME=" "HOME=$RCASE_DIR/envdir/env" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "<dir>/env/.gradle sentinel evicted" "$RCASE_DIR/envdir/env/.gradle/caches/modules-2/corrupt-sentinel"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff assignment env GUH= HOME=<dir>/env: <dir>/env/.gradle gone'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/relative/eff/caches/modules-2/corrupt-sentinel"
+( cd "$RCASE_DIR" && INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD_ABS" 3 0 "test eff relative" -- env "GRADLE_USER_HOME=relative/eff" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1 )
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_contains "skip warning" "$ROUT_LOG" 'skipping Gradle modules cache eviction'
+assert_no_warning_contains "no raw relative path in warnings" "$ROUT_LOG" 'relative/eff'
+assert_exists "guard sentinel intact (no fallback deletion)" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "relative eff sentinel intact" "$RCASE_DIR/relative/eff/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff unsafe relative GUH via env: skip, guard intact'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test eff bare" -- "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+# Pinned limitation: a bare assignment argv can never execute via "$@"
+# (bash treats it as the command name), so the fake never runs. Assert
+# only rc != 0 and that nothing was evicted — never an exact rc.
+assert_ne "rc nonzero" 0 "$RCASE_RC"
+assert_eq "invocations" 0 "$RCASE_INV"
+assert_exists "guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "eff sentinel intact" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+finish_fixture 'eff bare argv limitation: invocations 0, all intact, rc!=0'
+
+# --- Phase2 (9): label / digit caps / usage sanitize / matched-line % ----------
+for bad_label in 'bad%label' 'a::b' ' ::error::x'; do
+  run_checked ok 3 0 "$bad_label" "$FAKE_GRADLE"
+  assert_eq "rc" 2 "$RCASE_RC"
+  assert_eq "invocations" 0 "$RCASE_INV"
+  assert_contains "label fixed message" "$ROUT_LOG" 'must not contain control characters'
+  finish_fixture "label rejected: '$bad_label' exit2 inv0"
+done
+
+SEED_SENTINEL=1
+run_checked verify-then-ok 3 0 'a:b' "$FAKE_GRADLE"
+assert_eq "rc" 0 "$RCASE_RC"
+assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "seeded sentinel evicted (allowed label runs normally)" "$RCASE_DIR/gradle-home/caches/modules-2/corrupt-sentinel"
+finish_fixture "label 'a:b' allowed: VO rc0 inv2"
+
+run_checked ok 1000000 0 "test max 1000000" "$FAKE_GRADLE"
+assert_eq "rc" 2 "$RCASE_RC"; assert_eq "invocations" 0 "$RCASE_INV"
+assert_contains "max cap message" "$ROUT_LOG" '<max-attempts> must be at most 999999'
+finish_fixture 'max-attempts 1000000 rejected exit2 inv0'
+
+run_checked ok 0001000000 0 "test max 0001000000" "$FAKE_GRADLE"
+assert_eq "rc" 2 "$RCASE_RC"; assert_eq "invocations" 0 "$RCASE_INV"
+finish_fixture 'max-attempts 0001000000 rejected exit2 inv0 (leading zeros stripped)'
+
+run_checked ok 99999999999999999999999999 0 "test max 26digit" "$FAKE_GRADLE"
+assert_eq "rc" 2 "$RCASE_RC"; assert_eq "invocations" 0 "$RCASE_INV"
+finish_fixture 'max-attempts 26-digit rejected exit2 inv0 (before arithmetic)'
+
+run_checked ok 0000000 0 "test max allzero" "$FAKE_GRADLE"
+assert_eq "rc" 2 "$RCASE_RC"; assert_eq "invocations" 0 "$RCASE_INV"
+assert_contains "positive message" "$ROUT_LOG" '<max-attempts> must be a positive integer'
+finish_fixture 'max-attempts 0000000 rejected exit2 inv0 (all-zero is not positive)'
+
+run_checked ok $'3\n::error::forged' 0 "test newline max" "$FAKE_GRADLE"
+assert_eq "rc" 2 "$RCASE_RC"; assert_eq "invocations" 0 "$RCASE_INV"
+assert_eq "single fixed output line" 1 "$(wc -l < "$ROUT_LOG" | tr -d ' ')"
+assert_no_line_start "no forged line-start error" "$ROUT_LOG" '::error::forged'
+assert_contains "fixed positive message" "$ROUT_LOG" 'ci-retry-guard.sh: <max-attempts> must be a positive integer'
+finish_fixture 'usage newline-max: single fixed line, no forged ::error::'
+
+# Accepted caps use the immediately-succeeding fake only — NEVER a
+# persistent mode (which would loop up to the absurd cap).
+run_checked ok 999999 0 "test max 999999" "$FAKE_GRADLE"
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 1 "$RCASE_INV"
+finish_fixture 'max-attempts 999999 accepted with OK-immediately fake (inv1)'
+
+run_checked ok 0999999 0 "test max 0999999" "$FAKE_GRADLE"
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 1 "$RCASE_INV"
+finish_fixture 'max-attempts 0999999 accepted with OK-immediately fake (inv1)'
+
+run_checked ok 3 1000000 "test sleep cap" "$FAKE_GRADLE"
+assert_eq "rc" 2 "$RCASE_RC"; assert_eq "invocations" 0 "$RCASE_INV"
+assert_contains "sleep cap message" "$ROUT_LOG" '<sleep-seconds> must be at most 999999'
+finish_fixture 'sleep 1000000 rejected exit2 inv0'
+
+# 0007 acceptance without a real 7s sleep: max=1 means the transient fake's
+# first failure hits the caller cap immediately (no between-attempt sleep),
+# so rc1/inv1 (not exit2) proves the argument was accepted, fast.
+run_checked flaky-then-ok 1 0007 "test sleep 0007" "$FAKE_GRADLE"
+assert_eq "rc" 1 "$RCASE_RC"; assert_eq "invocations" 1 "$RCASE_INV"
+assert_not_contains "no sleep cap message" "$ROUT_LOG" 'must be at most 999999'
+finish_fixture 'sleep 0007 accepted (TO fake at max1, no real sleep)'
+
+run_checked flaky-then-ok 3 0000 "test sleep 0000" "$FAKE_GRADLE"
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+finish_fixture 'sleep 0000 accepted (TO fake rc0 inv2)'
+
+run_checked verify-percent-line 1 0 "test percent line" "$FAKE_GRADLE"
+assert_eq "rc" 1 "$RCASE_RC"; assert_eq "invocations" 1 "$RCASE_INV"
+assert_contains "escaped percent token" "$ROUT_LOG" 'forged%250Aevil'
+assert_no_line_start "no forged line-start error" "$ROUT_LOG" '::error::forged'
+assert_not_contains "line kind has no SPLIT" "$ROUT_LOG" 'SPLIT ACROSS LINES'
+finish_fixture 'matched-line % escape (line mode max1): forged%250Aevil, no forged line'
+
+run_checked verify-percent-split 1 0 "test percent split" "$FAKE_GRADLE"
+assert_eq "rc" 1 "$RCASE_RC"; assert_eq "invocations" 1 "$RCASE_INV"
+assert_contains "escaped percent token" "$ROUT_LOG" 'forged%250Aevil'
+assert_no_line_start "no forged line-start error" "$ROUT_LOG" '::error::forged'
+assert_contains "split kind" "$ROUT_LOG" 'SPLIT ACROSS LINES'
+finish_fixture 'matched-line % escape (multiline mode max1): forged%250Aevil, no forged line'
+
 # --- regex pin: the VERIFICATION_RE assignment line must stay exactly this -----
 # A future weakening of the script's signature regex (removed alternative,
 # loosened context requirement) changes this line and fails the fixture.
 EXPECTED_RE_LINE="VERIFICATION_RE='Dependency verification failed|verification[ -]metadata|artifacts? failed verification|failed verification:|checksum (verification|mismatch|failed|missing).{0,200}(verification|metadata|artifact)|artifact (verification|checksum) failed|signature verification (failed|failure|error|exception)|checksum verification failed'"
 ACTUAL_RE_LINE="$(grep -E '^VERIFICATION_RE=' "$GUARD" || true)"
+# Phase 2 strengthening: exactly one assignment line, and no `+=` appends
+# that could silently widen the pinned regex after the pinned line.
+ACTUAL_RE_COUNT="$(grep -c '^VERIFICATION_RE=' "$GUARD" || true)"
+ACTUAL_RE_PLUS_COUNT="$(grep -c '^VERIFICATION_RE+=' "$GUARD" || true)"
 total=$((total + 1))
-if [ "$ACTUAL_RE_LINE" = "$EXPECTED_RE_LINE" ]; then
+if [ "$ACTUAL_RE_LINE" = "$EXPECTED_RE_LINE" ] && [ "$ACTUAL_RE_COUNT" = "1" ] && [ "$ACTUAL_RE_PLUS_COUNT" = "0" ]; then
   matched=$((matched + 1))
   printf 'PASS fixture regex pin (VERIFICATION_RE literal unchanged)\n'
 else
@@ -439,6 +1602,7 @@ else
   printf '::error::FAIL fixture regex pin (VERIFICATION_RE assignment line changed)\n'
   printf '     expected: %s\n' "$EXPECTED_RE_LINE"
   printf '     actual:   %s\n' "$ACTUAL_RE_LINE"
+  printf '     counts: assign=%s plus-assign=%s (expected 1 and 0)\n' "$ACTUAL_RE_COUNT" "$ACTUAL_RE_PLUS_COUNT"
 fi
 
 # --- bound pin: the multiline-fallback reprint is capped at 3 matched: lines -
@@ -447,21 +1611,27 @@ fi
 # the final attempt (earlier verification retries must not reprint). run_guard
 # itself cannot assert this (it only checks rc + invocation count), so run the
 # guard directly and count the reprinted lines; also pin invocations == 3.
+# Phase 2: moved to caller max 5 with annotation asserts.
 total=$((total + 1))
 bound_dir="$(mktemp -d "${TMPDIR:-/tmp}/ci-retry-guard-test.XXXXXX")"
 : > "$bound_dir/invocations"
 INVOCATIONS_FILE="$bound_dir/invocations" FAKE_MODE="split-signatures-many" \
   GRADLE_USER_HOME="$bound_dir/gradle-home" \
-  bash "$GUARD" 3 0 "test split-signatures-many-bound" -- "$FAKE_GRADLE" >"$bound_dir/output.log" 2>&1
+  env -u SENTINEL_LOG bash "$GUARD" 5 0 "test split-signatures-many-bound" -- "$FAKE_GRADLE" >"$bound_dir/output.log" 2>&1
 bound_rc=$?
 bound_count="$(grep -c '^     matched: ' "$bound_dir/output.log" || true)"
 bound_invocations="$(wc -l < "$bound_dir/invocations" | tr -d ' ')"
-if [ "$bound_rc" = "1" ] && [ "$bound_count" = "3" ] && [ "$bound_invocations" = "3" ]; then
+bound_classified="$(grep -F -o -- 'dependency-verification failure classified' "$bound_dir/output.log" | wc -l | tr -d ' ')"
+if [ "$bound_rc" = "1" ] && [ "$bound_count" = "3" ] && [ "$bound_invocations" = "3" ] \
+  && grep -Fq '::error::' "$bound_dir/output.log" \
+  && grep -Fq 'after 2 verification retries' "$bound_dir/output.log" \
+  && grep -Fq 'SPLIT ACROSS LINES' "$bound_dir/output.log" \
+  && [ "$bound_classified" = "2" ]; then
   matched=$((matched + 1))
-  printf 'PASS fixture fallback reprint bounded to 3 matched: lines (split-signatures-many, invocations 3)\n'
+  printf 'PASS fixture fallback reprint bounded to 3 matched: lines (split-signatures-many at max 5, invocations 3, annotations)\n'
 else
   mismatched=$((mismatched + 1))
-  printf '::error::FAIL fixture fallback reprint bound (expected exit 1 + 3 matched: lines + 3 invocations, got exit %s + %s matched: + %s invocations)\n' "$bound_rc" "$bound_count" "$bound_invocations"
+  printf '::error::FAIL fixture fallback reprint bound (expected exit 1 + 3 matched: lines + 3 invocations + annotations, got exit %s + %s matched: + %s invocations + %s classified)\n' "$bound_rc" "$bound_count" "$bound_invocations" "$bound_classified"
   sed 's/^/     /' "$bound_dir/output.log"
 fi
 rm -rf "$bound_dir"
@@ -477,7 +1647,7 @@ printf 'corrupt-download-sentinel\n' > "$cache_dir/gradle-home/caches/modules-2/
 : > "$cache_dir/invocations"
 INVOCATIONS_FILE="$cache_dir/invocations" FAKE_MODE="verify-then-ok" \
   GRADLE_USER_HOME="$cache_dir/gradle-home" \
-  bash "$GUARD" 3 0 "test cache-eviction" -- "$FAKE_GRADLE" >"$cache_dir/output.log" 2>&1
+  env -u SENTINEL_LOG bash "$GUARD" 3 0 "test cache-eviction" -- "$FAKE_GRADLE" >"$cache_dir/output.log" 2>&1
 cache_rc=$?
 cache_invocations="$(wc -l < "$cache_dir/invocations" | tr -d ' ')"
 if [ "$cache_rc" = "0" ] && [ "$cache_invocations" = "2" ] && [ ! -e "$cache_dir/gradle-home/caches/modules-2/corrupt-sentinel" ] && [ ! -d "$cache_dir/gradle-home/caches/modules-2" ]; then
@@ -499,7 +1669,7 @@ msg_dir="$(mktemp -d "${TMPDIR:-/tmp}/ci-retry-guard-test.XXXXXX")"
 : > "$msg_dir/invocations"
 INVOCATIONS_FILE="$msg_dir/invocations" FAKE_MODE="verify-junit-bom" \
   GRADLE_USER_HOME="$msg_dir/gradle-home" \
-  bash "$GUARD" 3 0 "test verification-exhaustion-message" -- "$FAKE_GRADLE" >"$msg_dir/output.log" 2>&1
+  env -u SENTINEL_LOG bash "$GUARD" 3 0 "test verification-exhaustion-message" -- "$FAKE_GRADLE" >"$msg_dir/output.log" 2>&1
 msg_rc=$?
 msg_invocations="$(wc -l < "$msg_dir/invocations" | tr -d ' ')"
 if [ "$msg_rc" = "1" ] && [ "$msg_invocations" = "3" ] \
