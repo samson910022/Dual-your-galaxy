@@ -75,6 +75,17 @@
   （實測：孤立未引用字串觸發 `UnusedResources` 等未凍結 finding；
   `TypographyDashes` 類觸發需配合有引用的資源。）正向控制：已在 baseline
   內的訊息仍應通過（完整 lint 綠燈即此控制）。
+- 可執行 ratchet：`scripts/check-lint-baseline.py`（自測
+  `scripts/check-lint-baseline.test.sh`，於 `android.yml`／`release.yml` 的
+  CI 執行）釘選三個 module baseline 的 issue id multiset 與總數（56 項
+  baselined）、禁止 `GradleDependency`／`AndroidGradlePluginVersion` 進入
+  baseline，並釘選 `app/lint.xml` 僅 `QueryAllPackagesPermission` 一項
+  warning severity 例外（且無 element children）、兩項版本 check 各恰有
+  一個 `<ignore path="../gradle/libs.versions.toml"/>` child（無 `regexp`
+  屬性，36 項版本通知），且 `app/lint.xml` 恰含三個釘選 issue
+  （`QueryAllPackagesPermission`、`AndroidGradlePluginVersion`、
+  `GradleDependency` 各一）；任何漂移須經 review 並同步更新本文件計數，
+  不得以 wholesale-regenerate 滿足 ratchet。
 
 ## 備份規則交叉引用
 

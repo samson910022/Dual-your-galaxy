@@ -198,6 +198,14 @@ jobs:
         run: |
           set -e
           bash scripts/check-shizuku-provider.test.sh
+      # Lint-baseline ratchet self-test: pins check-lint-baseline.py so the
+      # baselines cannot silently grow, swap an issue id at the same total,
+      # re-add a path-ignored version notice, or gain a severity downgrade
+      # in app/lint.xml (docs/LINT_BASELINE.md).
+      - name: Lint baseline ratchet self-test
+        run: bash scripts/check-lint-baseline.test.sh
+      - name: Lint baseline ratchet
+        run: python3 scripts/check-lint-baseline.py --root .
       # Release-publish integrity self-test: pins verify-release-sha256sums.sh
       # (SHA256SUMS.txt verification + attachment-set equality) so the publish
       # job fails closed before any file is attached to a release.

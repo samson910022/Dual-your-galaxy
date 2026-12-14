@@ -109,6 +109,15 @@ jobs:
           bash scripts/verify-release-apk-signers.test.sh
           echo "== SHA256SUMS gate self-test =="
           bash scripts/verify-release-sha256sums.test.sh
+      # Lint-baseline ratchet (mirrors android.yml): pins
+      # check-lint-baseline.py so the baselines cannot silently grow, swap
+      # an issue id at the same total, re-add a path-ignored version
+      # notice, or gain a severity downgrade in app/lint.xml
+      # (docs/LINT_BASELINE.md).
+      - name: Lint baseline ratchet self-test
+        run: bash scripts/check-lint-baseline.test.sh
+      - name: Lint baseline ratchet
+        run: python3 scripts/check-lint-baseline.py --root .
       # H1 scope parity: scope.list <-> HookScopes/DualHook <-> manifest.
       - name: Scope parity (hook scopes)
         run: |
