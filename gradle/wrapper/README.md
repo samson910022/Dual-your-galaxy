@@ -15,4 +15,7 @@ regardless of what is preinstalled on the runner. `gradle/actions/setup-gradle`
 in CI only adds caching around the wrapper invocation; regenerate with
 `gradle wrapper --gradle-version 8.7` if the pinned version ever changes.
 Regenerating replaces the jar and both launch scripts, so update the three
-sha256 pins in scripts/verify-wrapper.sh in the same change.
+sha256 pins in scripts/verify-wrapper.sh in the same change. It also rewrites
+gradle-wrapper.properties: re-check distributionUrl, distributionSha256Sum and
+networkTimeout afterwards. See docs/ARCHITECTURE.md for why the 8.13 jar /
+8.7 distribution skew is acceptable.
