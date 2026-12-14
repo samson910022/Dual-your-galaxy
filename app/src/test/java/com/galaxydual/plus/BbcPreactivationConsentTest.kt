@@ -423,6 +423,41 @@ class BbcPreactivationConsentTest {
         }
     }
 
+    // Phase 4 (#96): the explicit-OFF epoch clause must be framed for a
+    // CONFIRMED explicit OFF (not inside the Unknown-only paragraph), and
+    // mixed App/Hook versions must not be promised anti-revival.
+    @Test
+    fun riskDetailsEpochClauseIsConfirmedOffFramedAndMixedVersionHonest() {
+        val maps = locales.associateWith(::honestCopyMap)
+        for (locale in locales) {
+            val details = maps.getValue(locale).getValue("risk_details_full")
+            if (locale == "values-en") {
+                assertTrue("en risk must frame epoch for a confirmed explicit OFF",
+                    details.contains("Separately, for a confirmed explicit OFF:"))
+                assertTrue("en risk must pin granted=next-1",
+                    details.contains("always pinning granted=next-1"))
+                assertTrue("en risk must disclose mixed-version limits",
+                    details.contains("an old Hook ignores the epoch keys") &&
+                        details.contains("runtime=false can still block (pending cache refresh)") &&
+                        details.contains("mixed versions do not guarantee revocation anti-revival"))
+                assertFalse("en risk must not positively guarantee mixed-version anti-revival",
+                    details.contains("mixed versions guarantee revocation anti-revival"))
+            } else {
+                assertTrue("$locale risk must frame epoch for a confirmed explicit OFF",
+                    details.contains("另就已確認的明確 OFF："))
+                assertTrue("$locale risk must pin granted=next-1",
+                    details.contains("恆寫 granted=next-1"))
+                assertTrue("$locale risk must disclose mixed-version limits",
+                    details.contains("舊 Hook 忽略 epoch 鍵") &&
+                        details.contains("runtime=false 仍可阻擋（待快取刷新）") &&
+                        details.contains("混搭不保證撤回防復活"))
+                assertFalse("$locale risk must not positively guarantee mixed-version anti-revival",
+                    details.contains("混搭保證撤回防復活"))
+            }
+            assertTrue("$locale risk must keep the #75 caveat", details.contains("#75"))
+        }
+    }
+
     @Test
     fun consentDialogCopyNeverClaimsCancelTurnsEffectOff() {
         val maps = locales.associateWith(::honestCopyMap)
@@ -466,8 +501,8 @@ class BbcPreactivationConsentTest {
     }
 
     // PR3 §6.3/§7.3: the Confirmed(false) revoke hint must be honest in ALL
-    // three locales — revocation is durable but takes effect only when the
-    // hook process next reads its settings; it must NOT claim injection has
+    // three locales — revocation is durable but the hook may still use cached
+    // settings until it restarts/reboots; it must NOT claim injection has
     // already stopped, and it must keep the #75 cold-start disclaimer.
     @Test
     fun consentRevokeRestartHintIsHonestInEveryLocaleAndToastOnly() {
@@ -483,8 +518,8 @@ class BbcPreactivationConsentTest {
         for (locale in locales) {
             val copy = maps.getValue(locale).getValue(key)
             if (locale == "values-en") {
-                assertTrue("en hint must carry restart semantics", copy.contains("restart"))
-                assertTrue("en hint must carry reboot semantics", copy.contains("rebooting"))
+                assertTrue("en hint must carry restart semantics", copy.contains("restarts"))
+                assertTrue("en hint must carry reboot semantics", copy.contains("reboots"))
                 assertTrue("en hint must NEGATE already-stopped",
                     copy.contains("does not mean injection has already stopped"))
                 assertTrue("en hint must keep the cold-start guard disclaimer",
@@ -526,6 +561,11 @@ class BbcPreactivationConsentTest {
         assertTrue("handler must show the revoke hint toast",
             handler.contains("R.string.settings_bbc_consent_revoke_restart_hint"))
         assertTrue("handler toast must be LENGTH_LONG", handler.contains("Toast.LENGTH_LONG"))
+        assertTrue("handler must announce the same hint for accessibility (TalkBack unverified)",
+            handler.contains("summary.announceForAccessibility(") &&
+                handler.contains("getString(R.string.settings_bbc_consent_revoke_restart_hint)"))
+        assertTrue("accessibility announce must precede the Toast",
+            handler.indexOf("announceForAccessibility") < handler.indexOf("Toast.makeText"))
         assertTrue("handler must dedupe and guard a dying Activity",
             handler.contains("!revokedToastShown && !isFinishing && !isDestroyed"))
         assertTrue("revokedToastShown must be declared once and reset at BOTH tap sites (explicit OFF + checkbox)",

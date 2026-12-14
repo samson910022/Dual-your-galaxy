@@ -2807,12 +2807,18 @@ class MainActivity : ComponentActivity() {
         // PR3 (toast-only, U3): the controller fires this only for a
         // non-stale per-intent Confirmed(false), i.e. the durable revocation
         // (runtime OFF + consent-epoch increment) has landed. The copy must
-        // NOT claim the hook has already stopped — it takes effect only when
-        // the hook process next reads its settings. The persistent summary
-        // projection is deliberately unchanged (TalkBack fallback, §6.2).
+        // NOT claim the hook has already stopped — the hook may keep using
+        // its cached settings until a restart/reboot loads a fresh cache and
+        // it re-reads them. The persistent summary projection is deliberately
+        // unchanged; this handler additionally announces the hint via the
+        // summary view (TalkBack device announcement unverified, §6.2).
         fun markConsentRevokedConfirmed() {
             if (!revokedToastShown && !isFinishing && !isDestroyed) {
                 revokedToastShown = true
+                // TalkBack device announcement unverified; the summary view is only the announcement vehicle.
+                summary.announceForAccessibility(
+                    getString(R.string.settings_bbc_consent_revoke_restart_hint),
+                )
                 Toast.makeText(
                     this@MainActivity,
                     R.string.settings_bbc_consent_revoke_restart_hint,
