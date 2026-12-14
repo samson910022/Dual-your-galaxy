@@ -215,7 +215,8 @@ dependencies {
     implementation(libs.activity.ktx)
     // Phase F4a (issue #6): JVM unit tests for the device-free parts of the
     // true channels (su argv assembly, Shizuku error mapping, capture helper).
-    // Same pinned junit:junit:4.13.2 the core module already uses (cached).
+    // Same catalog-pinned junit entry the core module already uses
+    // (libs.junit.junit).
     testImplementation(libs.junit.junit)
     // PR-32 P2-2: deterministic DualViewModel tests (dispatchers/heartbeat/
     // dedup/channel queue). Test-only, production dependencies unchanged.

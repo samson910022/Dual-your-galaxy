@@ -11,6 +11,7 @@ shizuku = "13.1.5"
 libxposedService = "102.0.0"
 # Hook compileOnly libxposed API/annotation (previously hardcoded in
 # hook/build.gradle.kts; coordinates/versions unchanged by catalog move).
+# Keep libxposedApi aligned with libxposedService (same upstream release).
 libxposedApi = "102.0.0"
 libxposedAnnotation = "1.0.0"
 # Phase F2 (issue #6): observable app state needs coroutines + lifecycle.
