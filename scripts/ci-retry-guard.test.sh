@@ -124,6 +124,15 @@ if [ -n "${SENTINEL_LOG:-}" ]; then
     printf 'absent\n' >> "$SENTINEL_LOG"
   fi
 fi
+# Rearm helper (R2-2 *_rearm* modes only): restore the sentinel at the END
+# of a failed attempt, so the next attempt's start-of-attempt record tells
+# whether the guard evicted before EVERY retry (absent) or only the first
+# (present). Called only on failed attempts in the new modes, never on success.
+rearm_sentinel() {
+  if [ -n "${SENTINEL_LOG:-}" ] && [ -n "${GRADLE_USER_HOME:-}" ]; then
+    mkdir -p "$GRADLE_USER_HOME/caches/modules-2" && : > "$GRADLE_USER_HOME/caches/modules-2/corrupt-sentinel"
+  fi
+}
 mode="${FAKE_MODE:?}"
 case "$mode" in
   verify-junit-bom)
@@ -339,6 +348,30 @@ case "$mode" in
     # is on line 2); the collapsed fallback match spans the %-token, so
     # the %-escaped reprint must carry 'forged%250Aevil'.
     printf 'checksum mismatch forged%%0Aevil\nartifact\n'
+    exit 1 ;;
+  verify-rearm-then-ok)
+    # R2-2 second-eviction pin: V,V,OK with the sentinel rearmed after each
+    # failed attempt. Attempt 3 starts absent ONLY if the guard evicted
+    # before attempt 3 too (i.e. on every verification retry, not just first).
+    if [ "$attempt" -ge 3 ]; then
+      echo 'BUILD SUCCESSFUL in 1s'
+      exit 0
+    fi
+    echo 'Dependency verification failed for org.junit:junit-bom:5.9.2'
+    rearm_sentinel
+    exit 1 ;;
+  verify-rearm-persistent)
+    # R2-2: V on every attempt, rearmed after each failure. The terminal
+    # failure at the cap is rearmed by the fake and must REMAIN (the guard
+    # does not evict when it is not retrying).
+    echo 'Dependency verification failed for org.junit:junit-bom:5.9.2'
+    rearm_sentinel
+    exit 1 ;;
+  transient-rearm-persistent)
+    # R2-2 ordinary twin: 504 on every attempt, rearmed after each failure.
+    # Any eviction on the generic path shows up as absent at the next attempt.
+    echo 'FAILURE: Received status code 504 from server: Gateway Timeout'
+    rearm_sentinel
     exit 1 ;;
   *)
     echo "fake-gradle: unknown FAKE_MODE '$mode'" >&2
@@ -1755,6 +1788,41 @@ assert_exists "A guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/c
 assert_exists "B eff sentinel intact" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
 assert_contains "cannot be determined" "$ROUT_LOG" '::warning::test r2 ddnonident skipping Gradle modules cache eviction: effective Gradle environment cannot be determined'
 finish_fixture 'R2-P3 state2 non-ident env -- X.Y=1 GUH=B: A+B intact + UNKNOWN'
+
+# --- Round2 R2-2: second-eviction pin (rearm sentinel per failed attempt) ----
+# A seed-once sentinel cannot distinguish evicting on the first verification
+# retry only from evicting on every retry; rearming after each failed attempt
+# makes each inter-attempt eviction individually observable.
+SEED_SENTINEL=1
+run_checked verify-rearm-then-ok 5 0 "test rearm then ok" "$FAKE_GRADLE"
+assert_eq "rc" 0 "$RCASE_RC"
+assert_eq "invocations" 3 "$RCASE_INV"
+assert_eq "sentinel vector" 'present,absent,absent' "$RSENTINEL_CSV"
+assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 2
+assert_contains "recovered after 2" "$ROUT_LOG" 'verification failure recovered after 2 verification retries'
+assert_absent "final sentinel absent" "$RCASE_DIR/gradle-home/caches/modules-2/corrupt-sentinel"
+finish_fixture 'R2-2 verify-rearm-then-ok max5 (rc0 inv3, evicted before attempts 2 AND 3)'
+
+SEED_SENTINEL=1
+run_checked verify-rearm-persistent 5 0 "test rearm persistent" "$FAKE_GRADLE"
+assert_eq "rc" 1 "$RCASE_RC"
+assert_eq "invocations" 3 "$RCASE_INV"
+assert_eq "sentinel vector" 'present,absent,absent' "$RSENTINEL_CSV"
+assert_contains "after 2 retries" "$ROUT_LOG" 'after 2 verification retries'
+assert_count "retry warnings" "$ROUT_LOG" 'dependency-verification failure classified' 2
+assert_exists "final sentinel present (no eviction at exhaustion)" "$RCASE_DIR/gradle-home/caches/modules-2/corrupt-sentinel"
+finish_fixture 'R2-2 verify-rearm-persistent max5 (rc1 inv3, terminal rearm remains)'
+
+SEED_SENTINEL=1
+run_checked transient-rearm-persistent 5 0 "test rearm transient" "$FAKE_GRADLE"
+assert_eq "rc" 1 "$RCASE_RC"
+assert_eq "invocations" 5 "$RCASE_INV"
+assert_eq "sentinel vector" 'present,present,present,present,present' "$RSENTINEL_CSV"
+assert_count "no classified warnings" "$ROUT_LOG" 'dependency-verification failure classified' 0
+assert_not_contains "no still-failing" "$ROUT_LOG" 'verification still failing'
+assert_count "no error annotations" "$ROUT_LOG" '::error::' 0
+assert_exists "final sentinel present" "$RCASE_DIR/gradle-home/caches/modules-2/corrupt-sentinel"
+finish_fixture 'R2-2 transient-rearm-persistent max5 (rc1 inv5, never evicted)'
 
 # --- Phase2 (9): label / digit caps / usage sanitize / matched-line % ----------
 for bad_label in 'bad%label' 'a::b' ' ::error::x'; do
