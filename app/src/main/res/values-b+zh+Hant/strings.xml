@@ -40,7 +40,6 @@
     <string name="system_toggle_cd_shown">系統應用目前顯示中，點兩下隱藏（只切換顯示，不卸載任何分身）</string>
     <string name="action_select_visible">全選可見</string>
     <plurals name="select_visible_cd">
-        <item quantity="one">全選目前可見前 %1$d 筆（只勾選，不寫入分身；超出請用搜尋縮小範圍）</item>
         <item quantity="other">全選目前可見前 %1$d 筆（只勾選，不寫入分身；超出請用搜尋縮小範圍）</item>
     </plurals>
     <string name="action_clear_selection">清除勾選</string>
@@ -83,7 +82,6 @@
     <string name="policy_editor_hint_format">共 %1$d 筆 · 已勾選 %2$d</string>
     <string name="policy_editor_write_draft_format">寫入政策草稿（%1$d）</string>
     <plurals name="policy_editor_counter">
-        <item quantity="one">目前 %1$d 個包名</item>
         <item quantity="other">目前 %1$d 個包名</item>
     </plurals>
     <!-- Phase E 孤兒條目 UI：catalog 缺失 ticks 區段＋一鍵移除。R11：孤兒計數仍「在政策草稿中」，
@@ -97,7 +95,6 @@
     <string name="pre_clear_uninstall_verify_truncated_suffix_format">…（僅顯示前 %1$d 項，共 %2$d 項）</string>
     <string name="policy_write_title">確認寫入白名單政策草稿</string>
     <plurals name="policy_write_message">
-        <item quantity="one">將把以下 %1$d 個包名寫入白名單政策草稿（dual_policy；勾選≠安裝，可隨時清除）。注意：hook 以輪詢設計讀取此草稿（無即時推送）：60 秒僅為 hook 行程本地快取 TTL；到期重讀的是同一個永久快取的 RemotePreferences 實例，底層 mMap 可能仍陳舊。不保證 60s 內或下一次 poll 看到新集合；重啟 hook 行程後才保證讀到新值（無即時推送）；非空草稿可能放寬白名單——效果未經實機驗證，不保證生效；清除草稿後，因本地快取／sticky（最長 30 分鐘）可能沿用舊集合，不保證立即停止放寬；重啟 hook 行程後才保證重讀到空集合，已放寬的項目不會自動還原。\n須勾選下方確認框才會啟用「確認寫入」。</item>
         <item quantity="other">將把以下 %1$d 個包名寫入白名單政策草稿（dual_policy；勾選≠安裝，可隨時清除）。注意：hook 以輪詢設計讀取此草稿（無即時推送）：60 秒僅為 hook 行程本地快取 TTL；到期重讀的是同一個永久快取的 RemotePreferences 實例，底層 mMap 可能仍陳舊。不保證 60s 內或下一次 poll 看到新集合；重啟 hook 行程後才保證讀到新值（無即時推送）；非空草稿可能放寬白名單——效果未經實機驗證，不保證生效；清除草稿後，因本地快取／sticky（最長 30 分鐘）可能沿用舊集合，不保證立即停止放寬；重啟 hook 行程後才保證重讀到空集合，已放寬的項目不會自動還原。\n須勾選下方確認框才會啟用「確認寫入」。</item>
     </plurals>
     <string name="policy_write_acknowledge">我已確認上述包名為要放寬白名單的對象。</string>
@@ -160,8 +157,6 @@
     <string name="pre_clear_uninstall_verify_failed">卸載後重探無法完成（%1$s），殘留未知。\n\n「驗證成功，繼續清除」已禁用；如確定要清除請選「仍要清除（自擔風險）」，或取消後重試。</string>
     <string name="pre_clear_verify_proceed">驗證成功，繼續清除</string>
     <string name="pre_clear_force_proceed">仍要清除（自擔風險）</string>
-    <string name="pre_clear_editor_try_anyway">仍然繼續（零項目，VM 將拒絕寫入）</string>
-    <string name="pre_clear_editor_keep_unticked">保持未勾選（此步不會清除政策）</string>
     <!-- Phase C（A 案：編輯器禁清到底）：空集不警告、導引去 Main 清除。三語系同鍵。 -->
     <string name="policy_editor_empty_guide_title">無法在編輯器清空政策</string>
     <string name="policy_editor_empty_guide_message">編輯器不允許將政策清到底（空集）。如需清除全部政策，請返回主畫面使用「清除草稿」——清除／空政策曾於 11-18 伴隨 Samsung 自動刪除分身及其資料（觸發機制未證實），請先確認雙開分身已關閉。11-20/11-21 於非空政策下亦發生冷啟動刪除，非空不保證安全；刪除後資料無法復原。</string>
@@ -170,26 +165,21 @@
     <!-- Stage D：blind-clear 確認逾時（arm 超過 5 分鐘，需重 arm；CHANNEL 口徑）。 -->
     <string name="policy_blind_clear_expired">清除確認已逾時（超過5分鐘），請重新清除以確認；建議先重新整理</string>
     <plurals name="policy_dropped">
-        <item quantity="one">已捨去 %1$d 項不符合寫入條件的項目（不在來源清單或格式無效）</item>
         <item quantity="other">已捨去 %1$d 項不符合寫入條件的項目（不在來源清單或格式無效）</item>
     </plurals>
     <!-- R11：孤兒計數（點擊「一鍵移除」前仍在政策草稿中，不得稱「已捨去」）。 -->
     <plurals name="policy_orphan_pending">
-        <item quantity="one">有 %1$d 項勾選不在來源清單（仍在政策草稿中，須點「一鍵移除」才會移除）</item>
         <item quantity="other">有 %1$d 項勾選不在來源清單（仍在政策草稿中，須點「一鍵移除」才會移除）</item>
     </plurals>
     <!-- R11：confirm 對話框中的孤兒後綴為未來式（尚未寫入，不得稱「已捨去」）。 -->
     <plurals name="policy_dropped_future">
-        <item quantity="one">將捨去 %1$d 項不符合寫入條件的項目（不在來源清單或格式無效）</item>
         <item quantity="other">將捨去 %1$d 項不符合寫入條件的項目（不在來源清單或格式無效）</item>
     </plurals>
     <plurals name="policy_written">
-        <item quantity="one">已寫入政策草稿 %1$d 項（勾選≠安裝，可隨時清除）</item>
         <item quantity="other">已寫入政策草稿 %1$d 項（勾選≠安裝，可隨時清除）</item>
     </plurals>
     <!-- Phase 5 dialog/a11y：包名預覽截斷、清單摘要、忙碌後綴、取消拒絕 toast、寫入中播報。 -->
     <plurals name="policy_write_preview_more">
-        <item quantity="one">…等共 %1$d 項，僅顯示前 %2$d 項</item>
         <item quantity="other">…等共 %1$d 項，僅顯示前 %2$d 項</item>
     </plurals>
     <string name="policy_write_list_cd">政策包名列表，共 %1$d 項</string>
@@ -220,11 +210,9 @@
     <string name="policy_corrupt_repair_failed">修復損壞的政策草稿失敗，仍為損壞狀態；建議重試或檢查服務連線</string>
     <string name="policy_corrupt_repair_timeout">修復損壞政策逾時，結果未知，正在核對，請勿重試</string>
     <plurals name="batch_create">
-        <item quantity="one">建立 %1$d 個分身</item>
         <item quantity="other">建立 %1$d 個分身</item>
     </plurals>
     <plurals name="batch_create_cd">
-        <item quantity="one">批次建立 %1$d 個分身（對已勾選逐項執行；勾選本身不等於卸載；需二次確認）</item>
         <item quantity="other">批次建立 %1$d 個分身（對已勾選逐項執行；勾選本身不等於卸載；需二次確認）</item>
     </plurals>
     <string name="catalog_load_failed">來源清單載入失敗，已保留舊列表（請點「重新連線並更新」重試）</string>
@@ -243,7 +231,6 @@
     <string name="batch_approval_mismatch_selection">批次請求已過期：勾選或目標已變更，請重新確認</string>
     <string name="batch_approval_mismatch_pin">批次請求已過期：目標已變更，已清空舊勾選，請重新確認（user %1$s → %2$s）</string>
     <plurals name="batch_selected_count">
-        <item quantity="one">已選 %1$d 項</item>
         <item quantity="other">已選 %1$d 項</item>
     </plurals>
     <!-- Stage1：批次建立兩步確認（沿用 remove ack 模式：世代＋勾選＋目標摘要＋風險）。 -->
@@ -277,7 +264,6 @@
     <string name="source_empty_nomatch">應用清單：無符合項目</string>
     <string name="source_row">%1$s\n%2$s</string>
     <plurals name="source_truncated">
-        <item quantity="one">…等共 %1$d 筆，僅顯示前 %2$d 筆，全選可見只選前 %2$d 筆（請用搜尋縮小範圍）</item>
         <item quantity="other">…等共 %1$d 筆，僅顯示前 %2$d 筆，全選可見只選前 %2$d 筆（請用搜尋縮小範圍）</item>
     </plurals>
     <string name="privilege_line">權限：%1$s（實際通道 %2$s・%3$s；本次路由 %4$s・本次探測[%5$s]%6$s・%7$s）</string>

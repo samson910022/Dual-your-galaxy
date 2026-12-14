@@ -1,6 +1,7 @@
 // MIT License - Original code by Galaxy-Dual-app-Plus contributors. No GPL content.
 package com.galaxydual.hook
 
+import android.annotation.SuppressLint
 import android.content.SharedPreferences
 import android.util.Log
 import io.github.libxposed.api.XposedInterface
@@ -1899,6 +1900,11 @@ class DualHook : XposedModule() {
     // every app process. Memoized Method only — currentApplication() is
     // re-invoked per probe so an early null never sticks. Kept ONLY as the
     // fallback for a missing/non-Context BBC callee argument (F-06).
+    // PrivateApi 定向抑制：hook 反射存取 @hide ActivityThread，本質所需（見上說明）。
+    // @delegate use-site target 為必要：SuppressLint 必須附在 property delegate／
+    // backing field 上，AGP lint 才會在此 lazy property 尊重此抑制；Kotlin／AGP
+    // 升級後須重驗此意圖內的 hidden-API 反射抑制仍生效（見 docs/LINT_BASELINE.md）。
+    @delegate:SuppressLint("PrivateApi")
     private val activityThreadCurrentApplication: java.lang.reflect.Method? by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         try {
             Class.forName("android.app.ActivityThread").getMethod("currentApplication")

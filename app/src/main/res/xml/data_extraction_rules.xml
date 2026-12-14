@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MIT License - Original code by Galaxy-Dual-app-Plus contributors. No GPL content. -->
+<!--
+  DataExtractionRules (lint baseline PR #97)： 此檔為 Android 12+ (API 31+) 的
+  data-extraction-rules。框架會對下列九個「獨立網域」個別進行一次遍歷
+  (root/file/database/sharedpref/external 及對應的 device_root/device_file/
+  device_database/device_sharedpref)；只 exclude root 並不會自動覆蓋
+  file/database/sharedpref，必須逐一列出。path="." 代表各網域的根目錄，框架
+  據此剪掉 (prune) 該子樹，並非保證任何 OEM/機型都「一律停用」。
+
+  allowBackup="false" 仍是主要 (PRIMARY) 控制手段；本檔一經宣告即為 API 31+
+  cloud/D2D 的規則來源（fullBackupContent 被忽略），其中 device-transfer 區段
+  另針對官方備註之 OEM D2D 路徑提供縱深防禦，在該路徑上 allowBackup="false"
+  可能被忽略。此為靜態語意宣告，未經裝置實機驗證 (NOT device-verified)，
+  不得宣稱「一律停用」，不同 OEM 行為可能不同。
+
+  targetSdk 31+ 時 fullBackupContent 對 D2D 被忽略，故此處 device-transfer
+  區段是 D2D 路徑的權威規則；API <=30 讀 @xml/backup_rules (fullBackupContent)。
+  Android 16 QPR2 起官方另提供 cross-platform-transfer 模式（須指定
+  platform="ios" 及 bundleId／teamId 等參數；官方該模式段落未以 targetSdk
+  達特定版本為適用條件）。本 app 目前無對應 iOS app、未配置該模式，刻意只保留
+  cloud-backup 與 device-transfer 兩節。新 OS 發布、新增跨平台轉移需求或日後
+  targetSdk 更新時，須重新評估是否新增 cross-platform-transfer 區段並同步
+  更新釘選測試。
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
+    </device-transfer>
+</data-extraction-rules>

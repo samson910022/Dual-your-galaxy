@@ -19,8 +19,13 @@
     <!-- Shizuku shell channel (independent of LSPosed marker; hook signal never enters routing). -->
     <uses-permission android:name="moe.shizuku.manager.permission.APIV2" />
 
-    <!-- allowBackup=false：無備份需求，排除 dual_selection (SharedPreferences) 上雲；
-         選取僅本機持久化，重裝即失效符合 fail-closed。 -->
+    <!-- allowBackup=false 保留：無備份需求，dual_selection (SharedPreferences) 等資料
+         僅本機持久化，重裝即失效符合 fail-closed。
+         兩份規則檔 (@xml/data_extraction_rules、@xml/backup_rules) 明確列出九個備份
+         網域的 exclude，僅表達 fail-closed 宣告意圖 (靜態語意)，未經裝置實機驗證；
+         OEM D2D 在 allowBackup="false" 下是否仍被停用，各地區/版本未驗證，不保證
+         行為一致。API 31+ 由 data_extraction_rules 負責 (D2D 權威)，API <=30 由
+         fullBackupContent 負責。 -->
     <!-- Do NOT add android:sharedUserId: uid-equality gate (ShizukuCmdGateway.isAllowedCaller) would admit sibling packages; redesign gate first. ShizukuProvider is not a trust boundary for GalaxyExecService. -->
     <application
         android:name=".GalaxyApp"
@@ -28,6 +33,8 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="Dual your Galaxy"
         android:supportsRtl="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:allowBackup="false">
         <activity
             android:name=".MainActivity"

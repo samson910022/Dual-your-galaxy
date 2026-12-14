@@ -25,21 +25,17 @@
     <color name="oneui_canvas">#080B10</color>
     <color name="oneui_surface">#101319</color>
     <color name="oneui_surface_container_lowest">#0B0E13</color>
-    <color name="oneui_surface_container_low">#191C21</color>
     <color name="oneui_surface_container">#121721</color>
     <color name="oneui_surface_container_high">#1B2230</color>
-    <color name="oneui_surface_container_highest">#242C3D</color>
 
     <color name="oneui_primary">#0381FE</color>
     <color name="oneui_primary_tint">#AAC7FF</color>
     <color name="oneui_primary_container">#418FFF</color>
-    <color name="oneui_on_primary">#FFFFFF</color>
     <color name="oneui_on_primary_container">#002958</color>
 
     <color name="oneui_secondary">#10B981</color>
     <color name="oneui_secondary_tint">#4EDEA3</color>
     <color name="oneui_secondary_container">#2610B981</color>
-    <color name="oneui_on_secondary">#003824</color>
 
     <color name="oneui_warning">#F59E0B</color>
     <!-- Phase C: night warning container. #F59E0B on #2A1F0D = 7.52 (AA).

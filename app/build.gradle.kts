@@ -191,6 +191,38 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    // Lint baseline (chore/lint-baseline): the baseline freezes pre-existing
+    // findings; warningsAsErrors promotes every UNBASELINED finding to an
+    // error, so new findings AND findings whose message changed fail lint.
+    // Baseline matching is exact id+message(+path): version-catalog notices
+    // (messages embed externally recommended versions) are handled narrowly
+    // for :app in app/lint.xml only (core/hook currently produce none)
+    // -- see docs/LINT_BASELINE.md; never re-add them to
+    // a baseline or regenerate wholesale. On AGP 8.5.2, `lint` runs only the
+    // default (debug) variant (lintDebug incl. debugAndroidTest/debugUnitTest
+    // analyses); lintRelease is NOT covered. Do not set abortOnError=false,
+    // do not disable checks globally, and add no severity exceptions beyond
+    // the single QueryAllPackagesPermission one in app/lint.xml.
+    lint {
+        baseline = file("lint-baseline.xml")
+        warningsAsErrors = true
+    }
+}
+
+// BackupRulesStructureTest reads these src/main files directly at runtime;
+// without declaring them, XML/strings-only changes can leave
+// testDebugUnitTest UP-TO-DATE/FROM-CACHE false-green. Scope is
+// intentionally only these five files (other source-reading tests are a
+// separate follow-up).
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    inputs.files(
+        file("src/main/AndroidManifest.xml"),
+        file("src/main/res/xml/data_extraction_rules.xml"),
+        file("src/main/res/xml/backup_rules.xml"),
+        file("src/main/res/values/strings.xml"),
+        file("src/main/res/values-b+zh+Hant/strings.xml"),
+    )
 }
 
 // App depends on core for privilege routing and parsing.
