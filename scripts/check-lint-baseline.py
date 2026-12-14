@@ -77,15 +77,15 @@ from pathlib import Path
 # forms such as &quot; and a literal &#8211; in messages are the decoded
 # strings). UPDATE RULE: change these pins only via --print-identities in a
 # reviewed PR that lists the diff and also updates the counts in
-# docs/LINT_BASELINE.md (56 baselined + 36 path-ignored). Never regenerate
+# docs/LINT_BASELINE.md (51 baselined + 36 path-ignored). Never regenerate
 # baselines to satisfy this script without review; never add
 # GradleDependency/AndroidGradlePluginVersion here. --print-identities
 # recomputes pins FROM the reviewed baselines under --root. A pin update
 # must also update the self-test's pinned substrings that embed pin values
 # (the errorLine hash prefix arm `(prefix …)` and the pass arms' count
-# substring `(app 51, core 1, hook 4`).
-# Verified against the real files: app 23 identities/51 total, core 1/1,
-# hook 3/4 (56 total).
+# substring `(app 50, core 0, hook 1`).
+# Verified against the real files: app 22 identities/50 total, core 0/0,
+# hook 1/1 (51 total).
 # ---------------------------------------------------------------------------
 PINNED_IDENTITIES = {
     "app": Counter({
@@ -111,22 +111,18 @@ PINNED_IDENTITIES = {
         ('TypographyOther', 'Replace (c) with copyright symbol © (&#169;) ?', 'src/main/res/values-en/strings.xml'): 1,
         ('TypographyOther', 'Replace (c) with copyright symbol © (&#169;) ?', 'src/main/res/values/strings.xml'): 1,
         ('UnusedResources', 'The resource `R.string.pre_clear_uninstall_verify_truncated_suffix_format` appears to be unused', 'src/main/res/values/strings.xml'): 1,
-        ('UseTomlInstead', 'Use the existing version catalog reference (`libs.junit.junit`) instead', 'build.gradle.kts'): 1,
     }),
     "core": Counter({
-        ('UseTomlInstead', 'Use the existing version catalog reference (`libs.junit.junit`) instead', 'build.gradle.kts'): 1,
     }),
     "hook": Counter({
         ('ObsoleteLintCustomCheck', 'Lint found an issue registry (`io.github.libxposed.lint.LibXposedIssueRegistry`) which requires a newer API level. That means that the custom lint checks are intended for a newer lint version; please upgrade.', '$GRADLE_USER_HOME/transformed/api-102.0.0/jars/lint.jar'): 1,
-        ('UseTomlInstead', 'Use the existing version catalog reference (`libs.junit.junit`) instead', 'build.gradle.kts'): 1,
-        ('UseTomlInstead', 'Use version catalog instead', 'build.gradle.kts'): 2,
     }),
 }
 
 PINNED_ERRORLINE_HASHES = {
-    "app": 'b0aee74d472a2a44345869bc8e7ec885c32690769fb6c17f66e81fd57267e2f8',
-    "core": '17580a1f078a23334e1c2dea6c45db318557ec7c3a454102b5cf731ffdb3a9e8',
-    "hook": 'ed00e87fd1d68626e9415a14214dd625e5131fd74610de28e89fef0448d20d4f',
+    "app": '1d459bb833abd6222b770973aa2fd4a926506dce737a1c2dca7acda946e93a98',
+    "core": 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    "hook": '44cf355ed62d7c2a18d55aaa9a4bca526ad4649af6d24223c08a05d32d371680',
 }
 
 TRANSFORM_HASH_RE = re.compile(

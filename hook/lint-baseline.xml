@@ -8,37 +8,4 @@
             file="$GRADLE_USER_HOME/caches/transforms-4/c44e8ed1f0a3fc239ee1cb7c4b5e2435/transformed/api-102.0.0/jars/lint.jar"/>
     </issue>
 
-    <issue
-        id="UseTomlInstead"
-        message="Use version catalog instead"
-        errorLine1="    compileOnly(&quot;io.github.libxposed:api:102.0.0&quot;)"
-        errorLine2="                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="build.gradle.kts"
-            line="40"
-            column="17"/>
-    </issue>
-
-    <issue
-        id="UseTomlInstead"
-        message="Use version catalog instead"
-        errorLine1="    compileOnly(&quot;io.github.libxposed:annotation:1.0.0&quot;)"
-        errorLine2="                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="build.gradle.kts"
-            line="42"
-            column="17"/>
-    </issue>
-
-    <issue
-        id="UseTomlInstead"
-        message="Use the existing version catalog reference (`libs.junit.junit`) instead"
-        errorLine1="    testImplementation(&quot;junit:junit:4.13.2&quot;)"
-        errorLine2="                       ~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="build.gradle.kts"
-            line="45"
-            column="24"/>
-    </issue>
-
 </issues>

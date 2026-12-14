@@ -527,15 +527,4 @@
             file="src/main/res/mipmap-xxxhdpi/ic_launcher_round.png"/>
     </issue>
 
-    <issue
-        id="UseTomlInstead"
-        message="Use the existing version catalog reference (`libs.junit.junit`) instead"
-        errorLine1="    testImplementation(&quot;junit:junit:4.13.2&quot;)"
-        errorLine2="                       ~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="build.gradle.kts"
-            line="225"
-            column="24"/>
-    </issue>
-
 </issues>

@@ -14,12 +14,16 @@
 
 ## 計數口徑
 
-- 處理既存 findings 共 **92** 項：56 項 baseline 條目（app 51，含 1 項
-  warning 分級的 `QueryAllPackagesPermission`；core 1；hook 4）＋ 36 項版本通知
-  在 `app/lint.xml` 窄範圍 ignore（見下節）＝ 92（原始 112 − PR #97 已修 20）。
-- app 報告中的「0 errors, 0 warnings (50 errors, 1 warning filtered by baseline …)」
+- 處理既存 findings 原始共 **112** 項：PR #97 已修 **20** 項 ＋ main catalog
+  PR #100（已合併入本 branch）已修 `UseTomlInstead` **5** 項（app 1、core 1、
+  hook 3；junit／libxposed 改走 version catalog 後不再觸發，故其 baseline
+  條目已移除）＋ **51** 項 baseline 條目（app 50，含 1 項 warning 分級的
+  `QueryAllPackagesPermission`；core 0；hook 1）＋ 36 項版本通知
+  在 `app/lint.xml` 窄範圍 ignore（見下節）＝ 112。
+- app 報告中的「0 errors, 0 warnings (49 errors, 1 warning filtered by baseline …)」
   只表示沒有未凍結的 finding 存活，**不等於全部已修**；在 baseline 內者仍是
-  未修的既存問題。
+  未修的既存問題。合併 main 後的 filtered 呈現核實為：app 49 errors＋1 warning、
+  core 0、hook 1 error 被 baseline 過濾。
 
 ## 版本 metadata 波動（36 項）
 
@@ -33,7 +37,7 @@
   （不帶全域停用設定，detectors 在其他路徑仍啟用）。移除全域停用設定後重新
   驗證：`./gradlew :app:lintDebug` 仍成功，HTML 報告不再把此二類列入
   「Disabled Checks」，且版本目錄通知仍被抑制（app 為
-  `0 errors, 0 warnings (50 errors, 1 warning filtered by baseline …)`）；此結果
+  `0 errors, 0 warnings (49 errors, 1 warning filtered by baseline …)`）；此結果
   正面證明該路徑範圍與版本目錄相符。**不是已修復**，是窄範圍忽略。
 - 規則：永不把這 36 項加回 baseline、永不 wholesale-regenerate baseline。
   這兩類通知不由任何閘門浮現，只有在刻意進行 toolchain／catalog 升級檢視
@@ -66,10 +70,11 @@
   wholesale-regenerate 來掩蓋。
 - 若確有必要 regeneration，必須在 PR 列出新舊差異與理由。
 - 新 finding 先修；只有在同一變更附 reviewed 理由時才可加入 baseline。
-- 已延後項目（toolchain 升級、Typography 文案、`UseTomlInstead` 的 catalog
-  統一、上游 libxposed、`PluralsCandidate` (15)、`IconLauncherShape` (4)、
-  `ObsoleteSdkInt` (1)、`UnusedResources` (1) 等）列為 follow-up；
-  「在 baseline 內」≠「已修」。
+- 已延後項目（toolchain 升級、Typography 文案、上游 libxposed、
+  `PluralsCandidate` (15)、`IconLauncherShape` (4)、`ObsoleteSdkInt` (1)、
+  `UnusedResources` (1) 等）列為 follow-up；「在 baseline 內」≠「已修」。
+  `UseTomlInstead` 不再列為延後或 baselined 項目：其 5 項已由 main catalog
+  PR #100（已合併入本 branch）經 catalog routing 解決，baseline 條目隨之移除。
 - 手動探針：暫時在 `values` 新增一個未列入 baseline 的新字串資源 →
   `./gradlew :app:lintDebug` 必須非零結束 → 移除探針並確認該檔無 diff。
   （實測：孤立未引用字串觸發 `UnusedResources` 等未凍結 finding；
@@ -80,8 +85,8 @@
   CI 執行）採兩層式釘選，釘選值直接寫在 checker 內：
   - Layer A（身分釘選）：三個 module baseline 的每項以
     `(id, message, 正規化後的 location 檔案路徑)` 為身分，逐 module 的身分
-    multiset 與總數須與釘選一致（合計 56 項 baselined：app 51、core 1、
-    hook 4）。同 id 但 message 或檔案被換掉（same-id replacement）也會
+    multiset 與總數須與釘選一致（合計 51 項 baselined：app 50、core 0、
+    hook 1）。同 id 但 message 或檔案被換掉（same-id replacement）也會
     失敗，不再只比對 id 計數。檔案路徑正規化：`\` 改為 `/`、去除開頭
     `./`，且 Gradle transforms 目錄下的 hash 段被收斂：
     `$GRADLE_USER_HOME/caches/transforms-4/<hash>/transformed/<artifact>/…`
@@ -120,7 +125,7 @@
     under `--root`），而非印出 checker 內嵌的舊釘選。釘選更新必須同時
     更新 self-test 中內嵌釘選值的 pinned substrings（`errorLine1` 雜湊
     prefix 的 arm `(prefix …)` 與 pass arms 的計數 substring
-    `(app 51, core 1, hook 4`）。
+    `(app 50, core 0, hook 1`）。
 
 ## 備份規則交叉引用
 

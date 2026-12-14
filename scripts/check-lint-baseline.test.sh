@@ -424,7 +424,7 @@ run_arm() {
 # 1. PASS: the real repo root satisfies the pinned ratchet.
 run_arm "pass-real-repo" "." 0 "PASS: lint baseline ratchet holds"
 
-# 2. FAIL: count growth (one extra UnusedResources entry -> 52 in app).
+# 2. FAIL: count growth (one extra UnusedResources entry -> 51 in app).
 r="$SUITE_TMP/fail-count-growth"
 make_copy "$r"
 add_issue "$r/app/lint-baseline.xml" "UnusedResources" "ratchet self-test extra entry" "src/main/res/values/strings.xml" "    ratchet self-test extra entry"
@@ -484,11 +484,11 @@ make_copy "$r"
 remove_issue_attr "$r/app/lint.xml" "QueryAllPackagesPermission" "severity"
 run_arm "fail-query-severity-removed" "$r" 1 "app/lint.xml severity pin violated" "expected exactly 1 issue with a severity attribute"
 
-# 12. FAIL: the app baseline shrinks by one entry (51 -> 50).
+# 12. FAIL: the app baseline shrinks by one entry (50 -> 49).
 r="$SUITE_TMP/fail-shrink"
 make_copy "$r"
 remove_first_issue "$r/app/lint-baseline.xml"
-run_arm "fail-shrink" "$r" 1 "app lint baseline mismatch" "actual total 50"
+run_arm "fail-shrink" "$r" 1 "app lint baseline mismatch" "actual total 49"
 
 # 13. FAIL: same-id message replacement (sole UnusedResources, new R.string).
 r="$SUITE_TMP/fail-same-id-message-replace"
@@ -506,22 +506,29 @@ run_arm "fail-same-id-file-replace" "$r" 1 "app lint baseline mismatch" "('Unuse
 r="$SUITE_TMP/fail-same-id-errorline-replace"
 make_copy "$r"
 change_first_errorline1 "$r/app/lint-baseline.xml" "TypographyDashes" "    ratchet self-test replaced error line"
-run_arm "fail-same-id-errorline-replace" "$r" 1 "app lint baseline errorLine1 hash mismatch" "(prefix b0aee74d472a)"
+run_arm "fail-same-id-errorline-replace" "$r" 1 "app lint baseline errorLine1 hash mismatch" "(prefix 1d459bb833ab)"
 
 # 16. PASS: pure line/column drift is not pinned (all line/column +999).
+# core is now empty (0 entries) and hook's sole entry carries no
+# line/column, so drift those baselines only where such attributes exist;
+# the fail-closed helper stays unchanged for files that do have them.
 r="$SUITE_TMP/pass-line-drift"
 make_copy "$r"
 drift_line_column "$r/app/lint-baseline.xml"
-drift_line_column "$r/core/lint-baseline.xml"
-drift_line_column "$r/hook/lint-baseline.xml"
-run_arm "pass-line-drift" "$r" 0 "PASS: lint baseline ratchet holds" "(app 51, core 1, hook 4"
+if grep -q 'line=' "$r/core/lint-baseline.xml"; then
+  drift_line_column "$r/core/lint-baseline.xml"
+fi
+if grep -q 'line=' "$r/hook/lint-baseline.xml"; then
+  drift_line_column "$r/hook/lint-baseline.xml"
+fi
+run_arm "pass-line-drift" "$r" 0 "PASS: lint baseline ratchet holds" "(app 50, core 0, hook 1"
 
 # 17. PASS: pure transform-hash segment drift is normalized away.
 r="$SUITE_TMP/pass-transform-hash-drift"
 make_copy "$r"
 drift_transform_hash "$r/app/lint-baseline.xml" "ObsoleteLintCustomCheck"
 drift_transform_hash "$r/hook/lint-baseline.xml" "ObsoleteLintCustomCheck"
-run_arm "pass-transform-hash-drift" "$r" 0 "PASS: lint baseline ratchet holds" "(app 51, core 1, hook 4"
+run_arm "pass-transform-hash-drift" "$r" 0 "PASS: lint baseline ratchet holds" "(app 50, core 0, hook 1"
 
 # Print-mode checks: --print-identities recomputes pins from --root.
 print_total=0
