@@ -106,7 +106,8 @@ val privilege: Privilege = when {
 > independently pinned via `distributionSha256Sum` (official 8.7-bin checksum),
 > so the skew affects only wrapper bootstrap, not the 8.7 toolchain. Follow-up
 > (not done): swap the committed jar for the official Gradle 8.7 wrapper jar to
-> remove the version skew.
+> remove the version skew (this would require updating the sha256 pins in
+> scripts/verify-wrapper.sh; all three if the wrapper is regenerated).
 >
 > Device + SDK 矩陣（release gate 實證口徑：JVM／emulator 綠燈不等於 S24 裝置驗收）：
 >
