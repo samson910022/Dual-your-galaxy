@@ -77,15 +77,50 @@
   內的訊息仍應通過（完整 lint 綠燈即此控制）。
 - 可執行 ratchet：`scripts/check-lint-baseline.py`（自測
   `scripts/check-lint-baseline.test.sh`，於 `android.yml`／`release.yml` 的
-  CI 執行）釘選三個 module baseline 的 issue id multiset 與總數（56 項
-  baselined）、禁止 `GradleDependency`／`AndroidGradlePluginVersion` 進入
-  baseline，並釘選 `app/lint.xml` 僅 `QueryAllPackagesPermission` 一項
-  warning severity 例外（且無 element children）、兩項版本 check 各恰有
-  一個 `<ignore path="../gradle/libs.versions.toml"/>` child（無 `regexp`
-  屬性，36 項版本通知），且 `app/lint.xml` 恰含三個釘選 issue
-  （`QueryAllPackagesPermission`、`AndroidGradlePluginVersion`、
-  `GradleDependency` 各一）；任何漂移須經 review 並同步更新本文件計數，
-  不得以 wholesale-regenerate 滿足 ratchet。
+  CI 執行）採兩層式釘選，釘選值直接寫在 checker 內：
+  - Layer A（身分釘選）：三個 module baseline 的每項以
+    `(id, message, 正規化後的 location 檔案路徑)` 為身分，逐 module 的身分
+    multiset 與總數須與釘選一致（合計 56 項 baselined：app 51、core 1、
+    hook 4）。同 id 但 message 或檔案被換掉（same-id replacement）也會
+    失敗，不再只比對 id 計數。檔案路徑正規化：`\` 改為 `/`、去除開頭
+    `./`，且 Gradle transforms 目錄下的 hash 段被收斂：
+    `$GRADLE_USER_HOME/caches/transforms-4/<hash>/transformed/<artifact>/…`
+    正規化為 `$GRADLE_USER_HOME/transformed/<artifact>/…`（artifact 段如
+    `service-102.0.0`／`api-102.0.0` 仍保留區分）。缺 id、缺 message
+    （含空字串 message）、location 缺失／重複或檔案為空一律 fail-closed。
+  - Layer B（`errorLine1` 區分）：逐 module 釘選一個 sha256 雜湊，內容為
+    多重展開排序後的 canonical lines
+    `id + "\0" + message + "\0" + 正規化檔案 + "\0" + (errorLine1 或空字串).strip()`
+    以 `"\n"` 連接並以 utf-8 編碼；無 `errorLine1` 的項目該欄位為空。
+    用此區分同（Layer A）身分多重項目中單一項目的 `errorLine1` 被新內容
+    替換（replacement of one entry's errorLine1）；純粹在同身分項目間
+    置換既有 `errorLine1` 值的 permutation 必然通過排序後的 multiset，
+    不宣稱可被抓到。雜湊不符時錯誤訊息會列出該 module 與
+    expected／actual 雜湊（prefix）。
+  - 受釘選欄位：id、message、location 檔案、errorLine1 去除前後空白之內容；line/column 純漂移與 transform-hash 段不釘選
+    （`line`／`column` 純漂移、單純 transform-hash 段更換皆可通過；
+    `errorLine2` 亦不釘選）。禁止 `GradleDependency`／
+    `AndroidGradlePluginVersion` 進入 baseline（先於一般身分差異明確
+    檢查），並釘選 `app/lint.xml` 僅 `QueryAllPackagesPermission` 一項
+    warning severity 例外（且無 element children）、兩項版本 check 各恰有
+    一個 `<ignore path="../gradle/libs.versions.toml"/>` child（無 `regexp`
+    屬性，36 項版本通知），且 `app/lint.xml` 恰含三個釘選 issue
+    （`QueryAllPackagesPermission`、`AndroidGradlePluginVersion`、
+    `GradleDependency` 各一）。
+  - 釘選更新流程：受釘選欄位漂移須經 review 並同步更新本文件計數，
+    不得以 wholesale-regenerate 滿足 ratchet（即不得為了讓 checker 通過
+    就直接重產 baseline 掩蓋）。AGP 升級若改變 message 字句，lint 與
+    ratchet 都會大聲失敗（fail loud）；此時僅可在 reviewed PR 中以
+    `python3 scripts/check-lint-baseline.py --print-identities --root <dir>`
+    從已 review 的更新後 baseline checkout 重算（recompute）新釘選，
+    將其輸出貼入 checker、逐項列出差異（diff）並說明理由，經 review
+    後才更新 checker 內的 Layer A／Layer B 釘選（CI 不傳
+    `--print-identities`）。`--print-identities` 現在係從 `--root` 下的
+    baseline 重算釘選（recomputes pins FROM the reviewed baselines
+    under `--root`），而非印出 checker 內嵌的舊釘選。釘選更新必須同時
+    更新 self-test 中內嵌釘選值的 pinned substrings（`errorLine1` 雜湊
+    prefix 的 arm `(prefix …)` 與 pass arms 的計數 substring
+    `(app 51, core 1, hook 4`）。
 
 ## 備份規則交叉引用
 
