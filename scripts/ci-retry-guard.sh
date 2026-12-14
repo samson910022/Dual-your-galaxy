@@ -90,7 +90,8 @@ MAX_ATTEMPTS="$1"; SLEEP_SECONDS="$2"; LABEL="$3"; shift 3
 # The label is interpolated into ::warning::/::error:: annotations, so reject
 # control characters, '%' (which could break annotation escapes), and '::'
 # anywhere in the label (which could forge an annotation qualifier).
-case "$LABEL" in *::*|*[[:cntrl:]]*|*%*) echo "ci-retry-guard.sh: <label> must not contain control characters, '%', or '::'" >&2; exit 2;; esac
+case "$LABEL" in *::*|*%*) echo "ci-retry-guard.sh: <label> must not contain control characters, '%', or '::'" >&2; exit 2;; esac
+if ( LC_ALL=C; case "$LABEL" in *[[:cntrl:]]*) exit 0;; esac; exit 1 ); then echo "ci-retry-guard.sh: <label> must not contain control characters, '%', or '::'" >&2; exit 2; fi
 if [ "${1:-}" = "--" ]; then
   shift
 fi
@@ -126,9 +127,37 @@ fi
 # label itself rejects '%' above.
 VERIFICATION_RE='Dependency verification failed|verification[ -]metadata|artifacts? failed verification|failed verification:|checksum (verification|mismatch|failed|missing).{0,200}(verification|metadata|artifact)|artifact (verification|checksum) failed|signature verification (failed|failure|error|exception)|checksum verification failed'
 
+# Resolve trusted helper binaries once (no PATH fallback for rm).
+_REALPATH_BIN=""
+if [ -f /usr/bin/realpath ] && [ -x /usr/bin/realpath ]; then
+  _REALPATH_BIN=/usr/bin/realpath
+elif [ -f /bin/realpath ] && [ -x /bin/realpath ]; then
+  _REALPATH_BIN=/bin/realpath
+fi
+
+RM_BIN=""
+if [ -f /bin/rm ] && [ -x /bin/rm ]; then
+  RM_BIN=/bin/rm
+elif [ -f /usr/bin/rm ] && [ -x /usr/bin/rm ]; then
+  RM_BIN=/usr/bin/rm
+fi
+
 LOG=$(mktemp "${TMPDIR:-/tmp}/ci-retry-guard.XXXXXX.log")
 [ -n "$LOG" ] || { echo "ci-retry-guard.sh: mktemp failed" >&2; exit 2; }
-trap 'rm -f "$LOG"' EXIT
+
+cleanup_guard_log() {
+  if [ -n "${RM_BIN:-}" ]; then
+    "$RM_BIN" -f "$LOG"
+  elif [ -x /bin/rm ]; then
+    /bin/rm -f "$LOG"
+  elif [ -x /usr/bin/rm ]; then
+    /usr/bin/rm -f "$LOG"
+  fi
+}
+trap cleanup_guard_log EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # Per-verification budget: verification-classified failures get at most 2
 # retries (3 verification attempts), counted independently of interleaved
@@ -339,10 +368,14 @@ evict_gradle_modules_cache() {
       return 1 ;;
   esac
   case "$gradle_home" in
-    *[[:cntrl:]]*|*%*|*//*|*/)
+    *%*|*//*|*/)
       echo "::warning::$LABEL skipping Gradle modules cache eviction: unsafe Gradle user home path"
       return 1 ;;
   esac
+  if ( LC_ALL=C; case "$gradle_home" in *[[:cntrl:]]*) exit 0;; esac; exit 1 ); then
+    echo "::warning::$LABEL skipping Gradle modules cache eviction: unsafe Gradle user home path"
+    return 1
+  fi
   # Pure-bash lexical walk (portable, no arrays): count components and reject
   # empty, '.' or '..' components; fewer than 2 components is unsafe.
   rest="${gradle_home#/}"
@@ -379,9 +412,9 @@ evict_gradle_modules_cache() {
   done
   # Optional canonical cross-check, only when realpath exists. If realpath is
   # unavailable, the lexical + symlink walk above is the floor.
-  if command -v realpath >/dev/null 2>&1; then
+  if [ -n "${_REALPATH_BIN:-}" ]; then
     if [ -e "$modules_cache" ]; then
-      canonical="$(realpath "$modules_cache" 2>/dev/null || true)"
+      canonical="$("$_REALPATH_BIN" "$modules_cache" 2>/dev/null || true)"
       if [ "$canonical" != "$modules_cache" ]; then
         echo "::warning::$LABEL skipping Gradle modules cache eviction: Gradle modules cache path does not match its canonical path"
         return 1
@@ -399,8 +432,12 @@ evict_gradle_modules_cache() {
   fi
   # Path is lexical-safe here (no control chars, no '%'), so this plain line
   # is single-line safe; annotations above never carry the raw path.
+  if [ -z "${RM_BIN:-}" ]; then
+    echo "::warning::$LABEL skipping Gradle modules cache eviction: rm unavailable"
+    return 1
+  fi
   echo "$LABEL: removing possibly corrupt Gradle modules cache before verification retry: $modules_cache"
-  if rm -rf -- "$modules_cache"; then
+  if "$RM_BIN" -rf -- "$modules_cache"; then
     return 0
   fi
   echo "::warning::$LABEL could not remove Gradle modules cache before verification retry; retrying anyway"
