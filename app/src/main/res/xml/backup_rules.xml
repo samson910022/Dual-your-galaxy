@@ -1,15 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- MIT License - Original code by Galaxy-Dual-app-Plus contributors. No GPL content. -->
 <!--
-  API <31 對應規則 (AndroidManifest android:fullBackupContent): 與
-  data_extraction_rules.xml 同一 fail-closed 意圖 — exclude 全部資料根
-  (root/device_root/external),對應 allowBackup="false" 語意,行為不變。
-  官方要求 targetSdk 31+ 仍須為 Android 11- 另給一組 backup rules;
-  lint DataExtractionRules 在僅設 dataExtractionRules 且 minSdk=29 時即
-  依此提示 (實測訊息要求同時設 fullBackupContent)。
+  API <=30 的 fullBackupContent (@xml/backup_rules)，與 data_extraction_rules.xml
+  採同一 fail-closed 宣告意圖：九個備份網域全部明確 exclude。allowBackup="false"
+  仍是主要控制手段；九條 exclude 涵蓋 root/file/database/sharedpref/external 及
+  device_root/device_file/device_database/device_sharedpref。此為靜態語意宣告，
+  未經裝置實機驗證 (NOT device-verified)，不宣稱不同 OEM 版本行為一致。
+  官方要求 targetSdk 31+ 仍須為 Android 11- 另給一組 backup rules (lint
+  DataExtractionRules 在僅設 dataExtractionRules 且 minSdk=29 時即提示同時設
+  fullBackupContent)。
 -->
 <full-backup-content>
     <exclude domain="root" path="." />
-    <exclude domain="device_root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
     <exclude domain="external" path="." />
+    <exclude domain="device_root" path="." />
+    <exclude domain="device_file" path="." />
+    <exclude domain="device_database" path="." />
+    <exclude domain="device_sharedpref" path="." />
 </full-backup-content>

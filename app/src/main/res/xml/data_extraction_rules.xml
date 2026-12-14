@@ -1,26 +1,46 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- MIT License - Original code by Galaxy-Dual-app-Plus contributors. No GPL content. -->
 <!--
-  DataExtractionRules 遷移 (lint baseline PR): 本檔對應 AndroidManifest 既有
-  android:allowBackup="false" 的宣告語意 (無備份需求、dual_selection 等資料僅本機
-  持久化、fail-closed)。官方定義 false 為「不執行任何備份/還原,停用 cloud backup
-  與 device-to-device (D2D) transfer」。因此 cloud-backup 與 device-transfer 兩節
-  均 exclude 全部資料根 (root/device_root/external,其下涵蓋 file/database/
-  sharedpref 等);只留空節點不算停用 (缺規則時該模式預設全量備份),必須明確 exclude。
-  註: API 31+ 部分 OEM 曾忽略 allowBackup="false" 對 D2D 的停用 (官方備註),本規則
-  使 D2D 在 API 31+ 一律停用,即落實上述 fail-closed 宣告意圖;cloud 端行為不變。
-  API <31 不讀本檔,由 @xml/backup_rules (fullBackupContent,同樣 exclude 全部)
-  與保留的 allowBackup="false" 負責,行為不變。
+  DataExtractionRules (lint baseline PR #97)： 此檔為 Android 12+ (API 31+) 的
+  data-extraction-rules。框架會對下列九個「獨立網域」個別進行一次遍歷
+  (root/file/database/sharedpref/external 及對應的 device_root/device_file/
+  device_database/device_sharedpref)；只 exclude root 並不會自動覆蓋
+  file/database/sharedpref，必須逐一列出。path="." 代表各網域的根目錄，框架
+  據此剪掉 (prune) 該子樹，並非保證任何 OEM/機型都「一律停用」。
+
+  allowBackup="false" 仍是主要 (PRIMARY) 控制手段；本檔一經宣告即為 API 31+
+  cloud/D2D 的規則來源（fullBackupContent 被忽略），其中 device-transfer 區段
+  另針對官方備註之 OEM D2D 路徑提供縱深防禦，在該路徑上 allowBackup="false"
+  可能被忽略。此為靜態語意宣告，未經裝置實機驗證 (NOT device-verified)，
+  不得宣稱「一律停用」，不同 OEM 行為可能不同。
+
+  targetSdk 31+ 時 fullBackupContent 對 D2D 被忽略，故此處 device-transfer
+  區段是 D2D 路徑的權威規則；API <=30 讀 @xml/backup_rules (fullBackupContent)。
+  Android 16 QPR2+ 的 cross-platform-transfer 目前未納入 (targetSdk=34)，
+  日後提高 targetSdk 時必須重新評估並補上對應區段。本檔刻意只保留
+  cloud-backup 與 device-transfer 兩節，不新增 cross-platform-transfer。
 -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="root" path="." />
-        <exclude domain="device_root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
         <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
     </cloud-backup>
     <device-transfer>
         <exclude domain="root" path="." />
-        <exclude domain="device_root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
         <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
     </device-transfer>
 </data-extraction-rules>
