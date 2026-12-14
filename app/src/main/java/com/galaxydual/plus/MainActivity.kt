@@ -714,11 +714,12 @@ class MainActivity : ComponentActivity() {
         riskDialogSlot.clear { it.dismiss() }
         // PR5 Phase B2 (#80)：pre-activation opt-in 對話框 handle 同樣 best-effort 釋放
         // （單一 handle 失敗不阻斷後續 cleanup）。
-        try {
-            bbcPreactivationDialog?.dismiss()
-        } catch (_: Exception) {
-            // Best effort: the window is going away anyway.
-        }
+        // PR2 / F-4：銷毀時走 silent 路徑——listener 先摘除再 dismiss，讓 teardown
+        // 不觸發任何 consent callback，此為與其他 call site 一致的 defense-in-depth
+        // （裸 dismiss() 本就不會 fire OnCancelListener，dismiss 與 cancel 不同；
+        // 不以 callback 自己的 isFinishing/isDestroyed guard 當唯一防線）。
+        // helper 已 best-effort 吞例外並 identity-clear handle，後續置空屬 belt-and-braces。
+        dismissBbcConsentDialogSilently()
         bbcPreactivationDialog = null
         // PR #74 R2 N05：終止 BBC 開關係統的單一 consumer，避免它在 Activity
         // 銷毀後仍回呼 onRestored/onFailed（舊 CheckBox / Toast 已無效）。

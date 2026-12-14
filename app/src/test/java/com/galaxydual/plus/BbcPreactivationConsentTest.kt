@@ -119,10 +119,42 @@ class BbcPreactivationConsentTest {
         assertTrue("must declare a tracked handle",
             main.contains("private var bbcPreactivationDialog: AlertDialog? = null"))
         val onDestroy = block(main, "override fun onDestroy()")
-        assertTrue("onDestroy must dismiss the consent dialog",
+        // PR2 / F-4: onDestroy must take the silent path (listeners detached
+        // before dismiss) as defense-in-depth: a bare dismiss() never fired
+        // onCancel, but detaching first guarantees teardown cannot route
+        // through the onCancel restore even if the dismissal mode changes.
+        assertTrue("onDestroy must silently dismiss the consent dialog",
+            onDestroy.contains("dismissBbcConsentDialogSilently()"))
+        assertFalse("onDestroy must not bare-dismiss the consent dialog (F-4)",
             onDestroy.contains("bbcPreactivationDialog?.dismiss()"))
         assertTrue("onDestroy must clear the consent handle",
             onDestroy.contains("bbcPreactivationDialog = null"))
+        val silentIdx = onDestroy.indexOf("dismissBbcConsentDialogSilently()")
+        val nullIdx = onDestroy.indexOf("bbcPreactivationDialog = null")
+        assertTrue("onDestroy must silently dismiss BEFORE nulling the handle " +
+            "(nulling first would no-op the helper and leak the dialog)",
+            silentIdx >= 0 && nullIdx >= 0 && silentIdx < nullIdx)
+    }
+
+    // PR2 / F-A2-1 方案 (i): pin the ORDER inside the silent-dismiss helper —
+    // both listeners must be detached BEFORE dismiss() runs, otherwise a
+    // teardown dismiss could still fire onCancel -> cancelPreactivationOptIn.
+    // This locks source order only; it is not device-behaviour evidence.
+    @Test
+    fun silentDismiss_detachesListenersBeforeDismiss() {
+        val helper = block(main, "private fun dismissBbcConsentDialogSilently(")
+        val cancelDetach = helper.indexOf("dlg.setOnCancelListener(null)")
+        val dismissDetach = helper.indexOf("dlg.setOnDismissListener(null)")
+        val dismiss = helper.indexOf("dlg.dismiss()")
+        assertTrue("helper must detach the cancel listener", cancelDetach >= 0)
+        assertTrue("helper must detach the dismiss listener", dismissDetach >= 0)
+        assertTrue("helper must dismiss the dialog", dismiss >= 0)
+        assertTrue("cancel listener must be detached BEFORE dismiss",
+            cancelDetach < dismiss)
+        assertTrue("dismiss listener must be detached BEFORE dismiss",
+            dismissDetach < dismiss)
+        assertTrue("helper must clear its own handle",
+            helper.contains("if (bbcPreactivationDialog === dlg) bbcPreactivationDialog = null"))
     }
 
     @Test
