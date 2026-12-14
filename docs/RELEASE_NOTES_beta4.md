@@ -33,7 +33,7 @@ opt-in 只校正「生效前取得同意」的時機，**不是**資料安全保
 
 - **PR #90（#80）：BBC pre-activation opt-in（見上方 breaking change）**——新安裝首次 ON 才取得同意、既有安裝經 owner App bind 分類＋一次性 migrated marker 遷移（未 `Confirmed` 即維持 OFF，草稿值不變）、明確 opt-out 仍最高優先、讀取失敗 fail-closed。
 - **PR #86：DEX `class_defs` 精確驗證**——release gate 改以 DEX `class_defs` 表實際定義驗證目標類別，不再以 descriptor 字串出現與否判定，避免僅有字串／type 參照的假陽性（no descriptor-string false positives）。此為 JVM／CI 閘門，非裝置驗證。
-- **PR #88：身分／選取 fence（#66／#68／#69／#70）**——listing 後 serial drift（#66）、同 id 新 serial 的選取重建（#68）、單筆 `VerifyUnknown`：FRESH inventory 降為 STALE；STALE 降為 UNKNOWN；UNKNOWN 維持 UNKNOWN（freshness；`queryTime` 依 `toStaleOrUnknown` 更新），不升級為 STALE（#69）、clear-selection 的 generation fence（#70）。
+- **PR #88：身分／選取 fence（#66／#68／#69／#70）**——listing 後 serial drift（#66）、同 id 新 serial 的選取重建（#68）、單筆 `VerifyUnknown`：原 inventory 為 FRESH 時，經 FRESH-guarded `toStaleOrUnknown` 僅降為 STALE（`queryTimeMs` 等其餘欄位保留原值）；原為 STALE 或 UNKNOWN 時不呼叫該 helper，原 inventory snapshot 原樣保留、不升級新鮮度（#69）、clear-selection 的 generation fence（#70）。
 - **PR #89：fail-closed 持久化／warning retry／consent 生命週期（#76／#77／#78／#81）**——`PolicyTxCoordinator` ticket fence、程序內 risk-ack 狀態不再讀取可能被污染的 `mMap`、repair-hint 的 durabilityUnknown、BBC sequence 的 mint-before-enqueue。
 - **PR #91：文件誠實性／provenance 校正**——僅文件，無行為變更。
 
