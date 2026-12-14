@@ -1768,27 +1768,36 @@ fun remoteHookPolicyStore(
             } else {
                 try {
                     synchronized(versionCommitLock) {
-                        // PR3 epoch (U1 double key): stamp granted=current in the
-                        // SAME editor/commit/lock as optin+pending. The current
+                        // PR3 epoch (U1 double key): certify BOTH epoch keys
+                        // (current=current, granted=current) in the SAME
+                        // editor/commit/lock as optin+pending. The current
                         // read (contains-guarded; absent = 0) is inside this
                         // critical section so a concurrent revoke cannot race a
-                        // stale snapshot into granted. A throwing/wrong-typed
-                        // getLong aborts the whole commit (no editor is built
-                        // yet) and falls into the catch below as Unknown.
+                        // stale snapshot into granted. A negative current, or a
+                        // throwing/wrong-typed getLong, aborts BEFORE any editor
+                        // is built (Unknown/false, zero writes).
                         val currentEpoch =
                             if (!prefs.contains(PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH)) {
                                 0L
                             } else {
                                 prefs.getLong(PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH, 0L)
                             }
-                        prefs.edit()
-                            .putBoolean(PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN, true)
-                            .putBoolean(BBC_ENABLE_PENDING_PREF_KEY, true)
-                            .putLong(
-                                PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH,
-                                currentEpoch,
-                            )
-                            .commit()
+                        if (currentEpoch < 0L) {
+                            false
+                        } else {
+                            prefs.edit()
+                                .putBoolean(PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN, true)
+                                .putBoolean(BBC_ENABLE_PENDING_PREF_KEY, true)
+                                .putLong(
+                                    PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH,
+                                    currentEpoch,
+                                )
+                                .putLong(
+                                    PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH,
+                                    currentEpoch,
+                                )
+                                .commit()
+                        }
                     }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -1807,8 +1816,10 @@ fun remoteHookPolicyStore(
                 try {
                     synchronized(versionCommitLock) {
                         // PR3 epoch (U1/U5): ONLY a user OFF (enabled == false)
-                        // revokes, by saturated-incrementing the current epoch
-                        // in this SAME editor/commit/lock. enabled == true
+                        // revokes, in this SAME editor/commit/lock: current
+                        // advances (negative -> 0, else saturated +1) and granted
+                        // is ALWAYS pinned to next-1 (see below), so no stale or
+                        // inconsistent pair can resurface as matching. enabled=true
                         // (consumer enable / resync) never touches either epoch
                         // key, and revocation deliberately does NOT clear optIn.
                         // The epoch read happens BEFORE any put, inside the lock:
@@ -1826,26 +1837,24 @@ fun remoteHookPolicyStore(
                             .putBoolean(PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED, enabled)
                             .putBoolean(BBC_ENABLE_PENDING_PREF_KEY, pending)
                         if (revokeCurrentEpoch != null) {
-                            // Saturating increment (design §1.4): never wraps.
-                            // At MAX the current stays MAX and granted is forced
-                            // to MAX-1 in the same commit so granted != current
-                            // (revoked state) holds by pure equality downstream.
-                            val nextEpoch =
-                                if (revokeCurrentEpoch >= Long.MAX_VALUE) {
-                                    Long.MAX_VALUE
-                                } else {
-                                    revokeCurrentEpoch + 1L
-                                }
+                            // Never wraps; a negative current resets to 0.
+                            // granted=next-1 ALWAYS: -1 masks the snapshot
+                            // fail-closed (a later grant heals to 0/0), and for
+                            // next>=1 granted != current by construction —
+                            // including at MAX saturation (MAX / MAX-1).
+                            val nextEpoch = when {
+                                revokeCurrentEpoch < 0L -> 0L
+                                revokeCurrentEpoch >= Long.MAX_VALUE -> Long.MAX_VALUE
+                                else -> revokeCurrentEpoch + 1L
+                            }
                             editor.putLong(
                                 PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH,
                                 nextEpoch,
                             )
-                            if (revokeCurrentEpoch >= Long.MAX_VALUE) {
-                                editor.putLong(
-                                    PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH,
-                                    Long.MAX_VALUE - 1L,
-                                )
-                            }
+                            editor.putLong(
+                                PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH,
+                                nextEpoch - 1L,
+                            )
                         }
                         editor.commit()
                     }

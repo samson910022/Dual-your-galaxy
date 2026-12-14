@@ -10,6 +10,7 @@
 package com.galaxydual.plus
 
 import android.content.SharedPreferences
+import com.galaxydual.hook.BbcPreactivationHookReader
 import com.galaxydual.hook.PolicySource
 import kotlinx.coroutines.CancellationException
 import org.junit.Assert.assertEquals
@@ -176,8 +177,8 @@ class HookPolicyStorePreactivationTest {
         assertEquals("never apply(): the grant must be durable before its callback",
             0, prefs.applyCalls)
         assertEquals(
-            "opt-in, app-only marker AND granted-epoch stamp in the SAME commit",
-            listOf(OPTIN_KEY, BBC_ENABLE_PENDING_PREF_KEY, GRANTED_EPOCH_KEY),
+            "opt-in, app-only marker AND BOTH epoch keys in the SAME commit",
+            listOf(OPTIN_KEY, BBC_ENABLE_PENDING_PREF_KEY, EPOCH_KEY, GRANTED_EPOCH_KEY),
             prefs.writtenKeys,
         )
         assertEquals(true, prefs.data[OPTIN_KEY])
@@ -205,11 +206,12 @@ class HookPolicyStorePreactivationTest {
         assertEquals(1, prefs.commitCalls)
         assertEquals(0, prefs.applyCalls)
         assertEquals(
-            "runtime OFF, marker clear AND epoch increment in the SAME commit",
+            "runtime OFF, marker clear AND BOTH epoch keys in the SAME commit",
             listOf(
                 PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED,
                 BBC_ENABLE_PENDING_PREF_KEY,
                 EPOCH_KEY,
+                GRANTED_EPOCH_KEY,
             ),
             prefs.writtenKeys,
         )
@@ -218,7 +220,7 @@ class HookPolicyStorePreactivationTest {
         assertEquals("the opt-in grant is untouched by a runtime OFF", true, prefs.data[OPTIN_KEY])
         assertEquals("OFF must saturated-increment current in the same commit",
             5L, prefs.data[EPOCH_KEY])
-        assertEquals("OFF must not rewrite the granted snapshot (U5: optIn kept)",
+        assertEquals("OFF pins granted to nextEpoch-1 (=4 here; optIn kept)",
             4L, prefs.data[GRANTED_EPOCH_KEY])
     }
 
@@ -340,6 +342,366 @@ class HookPolicyStorePreactivationTest {
         assertEquals("current saturates at MAX (no wrap)", Long.MAX_VALUE, prefs.data[EPOCH_KEY])
         assertEquals("granted is forced to MAX-1 so revoked state holds",
             Long.MAX_VALUE - 1L, prefs.data[GRANTED_EPOCH_KEY])
+    }
+
+    // --- PR #96 P2-1: negative / inconsistent epoch pairs must fail closed ---
+
+    @Test
+    fun grantWithNegativeCurrent_abortsUnknownAndWritesNothing() {
+        // Optin ABSENT variant: a negative current must abort BEFORE any editor.
+        val absent = OptinPrefs()
+        absent.data[EPOCH_KEY] = -1L
+        absent.data[GRANTED_EPOCH_KEY] = 3L
+        absent.data[BBC_ENABLE_PENDING_PREF_KEY] = false
+        assertTrue(
+            remoteHookPolicyStore { absent }.setBbcConsentGrantDetailed() is BbcWriteOutcome.Unknown,
+        )
+        assertEquals("no commit may be entered for a negative current epoch", 0, absent.commitCalls)
+        assertTrue("no key may be put for a negative current epoch", absent.writtenKeys.isEmpty())
+        assertFalse("optin must stay absent", absent.data.containsKey(OPTIN_KEY))
+        assertEquals(false, absent.data[BBC_ENABLE_PENDING_PREF_KEY])
+        assertEquals(3L, absent.data[GRANTED_EPOCH_KEY])
+        assertEquals(-1L, absent.data[EPOCH_KEY])
+
+        // Optin TRUE variant: pre-existing values likewise stay untouched.
+        val granted = OptinPrefs()
+        granted.data[OPTIN_KEY] = true
+        granted.data[EPOCH_KEY] = -1L
+        granted.data[BBC_ENABLE_PENDING_PREF_KEY] = false
+        assertTrue(
+            remoteHookPolicyStore { granted }.setBbcConsentGrantDetailed() is BbcWriteOutcome.Unknown,
+        )
+        assertEquals(0, granted.commitCalls)
+        assertTrue(granted.writtenKeys.isEmpty())
+        assertEquals(true, granted.data[OPTIN_KEY])
+        assertEquals(false, granted.data[BBC_ENABLE_PENDING_PREF_KEY])
+        assertFalse("granted must stay absent", granted.data.containsKey(GRANTED_EPOCH_KEY))
+        assertEquals(-1L, granted.data[EPOCH_KEY])
+    }
+
+    @Test
+    fun grantWritesBothEpochKeysSameCommit() {
+        // Preset current=5: the grant certifies BOTH epoch keys in one commit.
+        val prefs = OptinPrefs()
+        prefs.data[EPOCH_KEY] = 5L
+        prefs.data[GRANTED_EPOCH_KEY] = 2L
+        val store = remoteHookPolicyStore { prefs }
+
+        assertEquals(BbcWriteOutcome.Confirmed(true), store.setBbcConsentGrantDetailed())
+        assertEquals(1, prefs.commitCalls)
+        assertEquals(
+            listOf(OPTIN_KEY, BBC_ENABLE_PENDING_PREF_KEY, EPOCH_KEY, GRANTED_EPOCH_KEY),
+            prefs.writtenKeys,
+        )
+        assertEquals(5L, prefs.data[EPOCH_KEY])
+        assertEquals(5L, prefs.data[GRANTED_EPOCH_KEY])
+        val snap = remoteHookPolicyStore { prefs }.readBbcConsentAuthoritative()
+        assertTrue(snap.coherent)
+        assertEquals(BbcOptInValue.TRUE, snap.optIn)
+        assertEquals(5L, snap.consentEpoch)
+        assertEquals(5L, snap.grantedConsentEpoch)
+        assertTrue(BbcPreactivationHookReader.effectOpen(true, prefs))
+
+        // Absent current normalizes to 0 and is now durably written as 0 too.
+        val fresh = OptinPrefs()
+        assertEquals(
+            BbcWriteOutcome.Confirmed(true),
+            remoteHookPolicyStore { fresh }.setBbcConsentGrantDetailed(),
+        )
+        assertEquals(1, fresh.commitCalls)
+        assertEquals(
+            listOf(OPTIN_KEY, BBC_ENABLE_PENDING_PREF_KEY, EPOCH_KEY, GRANTED_EPOCH_KEY),
+            fresh.writtenKeys,
+        )
+        assertEquals(0L, fresh.data[EPOCH_KEY])
+        assertEquals(0L, fresh.data[GRANTED_EPOCH_KEY])
+    }
+
+    @Test
+    fun grantHealsNegativeGranted() {
+        val prefs = OptinPrefs()
+        prefs.data[OPTIN_KEY] = true
+        prefs.data[EPOCH_KEY] = 5L
+        prefs.data[GRANTED_EPOCH_KEY] = -3L
+        prefs.data[BBC_ENABLE_PENDING_PREF_KEY] = false
+        // Pre-grant the corrupt granted epoch masks the whole snapshot.
+        assertFalse(remoteHookPolicyStore { prefs }.readBbcConsentAuthoritative().coherent)
+
+        assertEquals(
+            BbcWriteOutcome.Confirmed(true),
+            remoteHookPolicyStore { prefs }.setBbcConsentGrantDetailed(),
+        )
+        assertEquals(
+            listOf(OPTIN_KEY, BBC_ENABLE_PENDING_PREF_KEY, EPOCH_KEY, GRANTED_EPOCH_KEY),
+            prefs.writtenKeys,
+        )
+        assertEquals(5L, prefs.data[EPOCH_KEY])
+        assertEquals("grant overwrites a negative granted epoch", 5L, prefs.data[GRANTED_EPOCH_KEY])
+        val snap = remoteHookPolicyStore { prefs }.readBbcConsentAuthoritative()
+        assertTrue(snap.coherent)
+        assertEquals(5L, snap.consentEpoch)
+        assertEquals(5L, snap.grantedConsentEpoch)
+        assertTrue(BbcPreactivationHookReader.effectOpen(true, prefs))
+    }
+
+    @Test
+    fun offWithNegativeCurrent_neverRestoresMatchingPair() {
+        // Loop -1 and -3 (granted ABSENT, optin=true): -1 alone cannot tell a
+        // reset-to-0 from the old +1 climb (both yield current=0, granted=-1);
+        // -3 distinguishes them (reset -> (0,-1); +1 climb -> (-2,-3)).
+        for (startCurrent in listOf(-1L, -3L)) {
+            val prefs = OptinPrefs()
+            prefs.data[OPTIN_KEY] = true
+            prefs.data[PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED] = true
+            prefs.data[BBC_ENABLE_PENDING_PREF_KEY] = true
+            prefs.data[EPOCH_KEY] = startCurrent
+            // granted ABSENT (reader default 0): the old OFF wrote 0/0 and resurrected.
+            val store = remoteHookPolicyStore { prefs }
+
+            assertEquals(
+                BbcWriteOutcome.Confirmed(false),
+                store.setBbcRuntimeAndEnablePendingDetailed(false),
+            )
+            // Pair/gate asserts BEFORE writtenKeys: a wrong pair is the primary
+            // diagnostic (the key list is identical for reset and +1-climb mutants).
+            assertEquals("negative current $startCurrent revokes to 0, not a +1 climb to ${startCurrent + 1L}",
+                0L, prefs.data[EPOCH_KEY])
+            assertEquals("granted is pinned to next-1 = -1, masking the snapshot (startCurrent=$startCurrent)",
+                -1L, prefs.data[GRANTED_EPOCH_KEY])
+            val afterOff = remoteHookPolicyStore { prefs }.readBbcConsentAuthoritative()
+            assertFalse("fresh app reader must fail closed on (0,-1) (startCurrent=$startCurrent)",
+                afterOff.coherent)
+            assertEquals(BbcOptInValue.UNAVAILABLE, afterOff.optIn)
+            assertFalse("hook gate must fail closed on (0,-1) (startCurrent=$startCurrent)",
+                BbcPreactivationHookReader.effectOpen(true, prefs))
+            assertEquals(
+                listOf(
+                    PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED,
+                    BBC_ENABLE_PENDING_PREF_KEY,
+                    EPOCH_KEY,
+                    GRANTED_EPOCH_KEY,
+                ),
+                prefs.writtenKeys,
+            )
+
+            // A runtime=true write never touches the epochs: still not authorized.
+            assertEquals(
+                BbcWriteOutcome.Confirmed(true),
+                store.setBbcRuntimeAndEnablePendingDetailed(true),
+            )
+            assertEquals(0L, prefs.data[EPOCH_KEY])
+            assertEquals(-1L, prefs.data[GRANTED_EPOCH_KEY])
+            assertFalse(remoteHookPolicyStore { prefs }.readBbcConsentAuthoritative().coherent)
+            assertFalse(BbcPreactivationHookReader.effectOpen(true, prefs))
+
+            // Two-step recovery: the explicit grant now reads a valid current=0.
+            assertEquals(BbcWriteOutcome.Confirmed(true), store.setBbcConsentGrantDetailed())
+            assertEquals(0L, prefs.data[EPOCH_KEY])
+            assertEquals(0L, prefs.data[GRANTED_EPOCH_KEY])
+            val afterGrant = remoteHookPolicyStore { prefs }.readBbcConsentAuthoritative()
+            assertTrue(afterGrant.coherent)
+            assertEquals(BbcOptInValue.TRUE, afterGrant.optIn)
+            assertEquals(0L, afterGrant.consentEpoch)
+            assertEquals(0L, afterGrant.grantedConsentEpoch)
+            assertTrue(BbcPreactivationHookReader.effectOpen(true, prefs))
+        }
+
+        // Legacy mirror: residual PRE_UPGRADE + marker, negative current, granted absent.
+        // The legacy OFF seam routes through the same writer and must not revive it.
+        val legacy = OptinPrefs()
+        legacy.data[PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION] =
+            PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING
+        legacy.data[PolicySource.POLICY_KEY_BBC_LEGACY_MIGRATED] = true
+        legacy.data[PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED] = true
+        legacy.data[EPOCH_KEY] = -1L
+        val legacyStore = remoteHookPolicyStore { legacy }
+
+        assertEquals(
+            BbcWriteOutcome.Confirmed(false),
+            legacyStore.setBbcInjectionEnabledDetailed(false),
+        )
+        assertEquals(0L, legacy.data[EPOCH_KEY])
+        assertEquals(-1L, legacy.data[GRANTED_EPOCH_KEY])
+        assertFalse(remoteHookPolicyStore { legacy }.readBbcConsentAuthoritative().coherent)
+        assertFalse("legacy residual must not resurrect via (0,absent)",
+            BbcPreactivationHookReader.effectOpen(true, legacy))
+
+        assertEquals(
+            BbcWriteOutcome.Confirmed(true),
+            legacyStore.setBbcInjectionEnabledDetailed(true),
+        )
+        assertEquals(0L, legacy.data[EPOCH_KEY])
+        assertEquals(-1L, legacy.data[GRANTED_EPOCH_KEY])
+        assertFalse(BbcPreactivationHookReader.effectOpen(true, legacy))
+
+        assertEquals(BbcWriteOutcome.Confirmed(true), legacyStore.setBbcConsentGrantDetailed())
+        assertEquals(0L, legacy.data[EPOCH_KEY])
+        assertEquals(0L, legacy.data[GRANTED_EPOCH_KEY])
+        assertTrue(remoteHookPolicyStore { legacy }.readBbcConsentAuthoritative().coherent)
+        assertTrue(BbcPreactivationHookReader.effectOpen(true, legacy))
+    }
+
+    @Test
+    fun offWithAbsentEpochKeys_legacyInstall_revokesTo1_0_neverResurrects() {
+        // Legacy install with NO epoch keys durably written: a reader defaults
+        // both to 0 (matching), so the legacy classification opens the gate.
+        // OFF must still write BOTH epoch keys (absent current normalizes to 0,
+        // next=1, granted=0 -> (1,0)); skipping the epoch writes when current
+        // is absent would leave absent/absent == (0,0) and resurrect the gate.
+        val prefs = OptinPrefs()
+        prefs.data[PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION] =
+            PolicySource.INSTALL_CLASSIFICATION_PRE_UPGRADE_EXISTING
+        prefs.data[PolicySource.POLICY_KEY_BBC_LEGACY_MIGRATED] = true
+        prefs.data[PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED] = true
+        // optin ABSENT and NO epoch keys.
+        assertFalse(prefs.data.containsKey(OPTIN_KEY))
+        assertFalse(prefs.data.containsKey(EPOCH_KEY))
+        assertFalse(prefs.data.containsKey(GRANTED_EPOCH_KEY))
+        // Positive control: the legacy gate is open BEFORE the OFF.
+        assertTrue("positive control: legacy gate must be open before OFF",
+            BbcPreactivationHookReader.effectOpen(true, prefs))
+        val store = remoteHookPolicyStore { prefs }
+
+        assertEquals(
+            BbcWriteOutcome.Confirmed(false),
+            store.setBbcInjectionEnabledDetailed(false),
+        )
+        // Pair/gate asserts BEFORE writtenKeys (primary diagnostic first).
+        assertEquals("absent current normalizes to 0, so OFF advances to 1",
+            1L, prefs.data[EPOCH_KEY])
+        assertEquals("granted is pinned to next-1 = 0", 0L, prefs.data[GRANTED_EPOCH_KEY])
+        assertFalse("hook gate must be closed on (1,0) after OFF",
+            BbcPreactivationHookReader.effectOpen(true, prefs))
+        assertEquals(
+            listOf(
+                PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED,
+                BBC_ENABLE_PENDING_PREF_KEY,
+                EPOCH_KEY,
+                GRANTED_EPOCH_KEY,
+            ),
+            prefs.writtenKeys,
+        )
+
+        // An enabled=true write never touches the epochs: pair unchanged, still closed.
+        assertEquals(
+            BbcWriteOutcome.Confirmed(true),
+            store.setBbcInjectionEnabledDetailed(true),
+        )
+        assertEquals(1L, prefs.data[EPOCH_KEY])
+        assertEquals(0L, prefs.data[GRANTED_EPOCH_KEY])
+        assertFalse("enabled=true must not resurrect the revoked legacy gate",
+            BbcPreactivationHookReader.effectOpen(true, prefs))
+
+        // Explicit grant certifies the current epoch: (1,1), gate opens.
+        assertEquals(BbcWriteOutcome.Confirmed(true), store.setBbcConsentGrantDetailed())
+        assertEquals(1L, prefs.data[EPOCH_KEY])
+        assertEquals(1L, prefs.data[GRANTED_EPOCH_KEY])
+        assertTrue("grant must heal (1,0) to (1,1) and open the gate",
+            BbcPreactivationHookReader.effectOpen(true, prefs))
+    }
+
+    @Test
+    fun offWithInconsistentPositivePair_neverResurrects() {
+        // (0,1) resurrected to (1,1) and (0,2) to (2,2) under the old writer.
+        // The fixed writer pins granted=next-1: (1,0) -> (2,1) -> (3,2).
+        for (startGranted in listOf(1L, 2L)) {
+            val prefs = OptinPrefs()
+            prefs.data[OPTIN_KEY] = true
+            prefs.data[PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED] = true
+            prefs.data[BBC_ENABLE_PENDING_PREF_KEY] = true
+            prefs.data[EPOCH_KEY] = 0L
+            prefs.data[GRANTED_EPOCH_KEY] = startGranted
+            val store = remoteHookPolicyStore { prefs }
+
+            val expectedPairs = listOf(1L to 0L, 2L to 1L, 3L to 2L)
+            for ((expectedCurrent, expectedGranted) in expectedPairs) {
+                prefs.writtenKeys.clear()
+                assertEquals(
+                    BbcWriteOutcome.Confirmed(false),
+                    store.setBbcRuntimeAndEnablePendingDetailed(false),
+                )
+                // Pair/gate asserts BEFORE writtenKeys (primary diagnostic first).
+                assertEquals(expectedCurrent, prefs.data[EPOCH_KEY])
+                assertEquals(expectedGranted, prefs.data[GRANTED_EPOCH_KEY])
+                assertTrue(
+                    "repeated OFFs must never reach equality (startGranted=$startGranted)",
+                    prefs.data[EPOCH_KEY] != prefs.data[GRANTED_EPOCH_KEY],
+                )
+                assertFalse(BbcPreactivationHookReader.effectOpen(true, prefs))
+                assertEquals(
+                    listOf(
+                        PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED,
+                        BBC_ENABLE_PENDING_PREF_KEY,
+                        EPOCH_KEY,
+                        GRANTED_EPOCH_KEY,
+                    ),
+                    prefs.writtenKeys,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun offAtMaxMinusOne_thenGrantAtMax_thenOff_cycle() {
+        val prefs = OptinPrefs()
+        prefs.data[OPTIN_KEY] = true
+        prefs.data[PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED] = true
+        prefs.data[EPOCH_KEY] = Long.MAX_VALUE - 1L
+        prefs.data[GRANTED_EPOCH_KEY] = Long.MAX_VALUE - 1L
+        val store = remoteHookPolicyStore { prefs }
+
+        // OFF@MAX-1 -> (MAX, MAX-1), revoked by mismatch.
+        prefs.writtenKeys.clear()
+        assertEquals(
+            BbcWriteOutcome.Confirmed(false),
+            store.setBbcRuntimeAndEnablePendingDetailed(false),
+        )
+        assertEquals(
+            listOf(
+                PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED,
+                BBC_ENABLE_PENDING_PREF_KEY,
+                EPOCH_KEY,
+                GRANTED_EPOCH_KEY,
+            ),
+            prefs.writtenKeys,
+        )
+        assertEquals(Long.MAX_VALUE, prefs.data[EPOCH_KEY])
+        assertEquals(Long.MAX_VALUE - 1L, prefs.data[GRANTED_EPOCH_KEY])
+        assertFalse(BbcPreactivationHookReader.effectOpen(true, prefs))
+
+        // Grant at MAX -> (MAX, MAX), certifying BOTH keys.
+        prefs.writtenKeys.clear()
+        assertEquals(BbcWriteOutcome.Confirmed(true), store.setBbcConsentGrantDetailed())
+        assertEquals(
+            listOf(OPTIN_KEY, BBC_ENABLE_PENDING_PREF_KEY, EPOCH_KEY, GRANTED_EPOCH_KEY),
+            prefs.writtenKeys,
+        )
+        assertEquals(Long.MAX_VALUE, prefs.data[EPOCH_KEY])
+        assertEquals(Long.MAX_VALUE, prefs.data[GRANTED_EPOCH_KEY])
+        assertTrue(BbcPreactivationHookReader.effectOpen(true, prefs))
+
+        // OFF at saturation -> (MAX, MAX-1) again, revoked.
+        prefs.writtenKeys.clear()
+        assertEquals(
+            BbcWriteOutcome.Confirmed(false),
+            store.setBbcRuntimeAndEnablePendingDetailed(false),
+        )
+        assertEquals(
+            listOf(
+                PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED,
+                BBC_ENABLE_PENDING_PREF_KEY,
+                EPOCH_KEY,
+                GRANTED_EPOCH_KEY,
+            ),
+            prefs.writtenKeys,
+        )
+        assertEquals(Long.MAX_VALUE, prefs.data[EPOCH_KEY])
+        assertEquals(Long.MAX_VALUE - 1L, prefs.data[GRANTED_EPOCH_KEY])
+        assertFalse(BbcPreactivationHookReader.effectOpen(true, prefs))
+        val snap = remoteHookPolicyStore { prefs }.readBbcConsentAuthoritative()
+        assertTrue(snap.coherent)
+        assertEquals(Long.MAX_VALUE, snap.consentEpoch)
+        assertEquals(Long.MAX_VALUE - 1L, snap.grantedConsentEpoch)
     }
 
     @Test
