@@ -11,6 +11,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 // T4: deterministic regression tests for the handoff-retry busy-worker /
 // budget-exhausted case (H1 busy-worker accounting, H2 retry fail-fast, H3
@@ -56,6 +57,10 @@ class PolicyRefreshGateBusyWorkerTest {
     // floor capped at timeoutMs), so busy calls are bounded by the budget
     // rather than by a rejection count. Busy calls below are pinned by the
     // exception type + elapsed bound, not by counting submit attempts.
+    // Append (deterministic floor pins): the stepping-clock counting tests
+    // at the end of this file DO pin the floor by submit count, injecting
+    // handoffFloorNowNanos so floor-clock elapsed is exact while the real
+    // deadline backstop stays untouched.
 
     @Test
     fun zeroSubmitSuccessSurfacesBusyWorkerAndTripsBreaker() {
@@ -221,6 +226,127 @@ class PolicyRefreshGateBusyWorkerTest {
             )
             assertEquals("thin-get must not count as a reader timeout", before, gate.consecutiveTimeouts.get())
             assertFalse(gate.isStuck())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    // Deterministic floor pin: with a stepping floor clock (+20us per sample,
+    // one sample per rejection) and a budget (2000ms) far above the 2ms
+    // floor, the floor must fire on exactly the 101st rejection (samples
+    // 0, 20us, ..., 2_000_000ns) — not the real deadline, and not earlier.
+    // Removing the floor check sends submits to the 2000ms deadline (~10^4);
+    // enlarging the floor to 20ms sends them to 1001.
+    @Test(timeout = 10_000)
+    fun rejectingExecutorFailsFastAtSteppingFloor101() {
+        val executor = CountingRejectingExecutor()
+        try {
+            val clock = AtomicLong(0L)
+            val gate = PolicyRefreshGate(
+                executor = executor,
+                handoffFloorNowNanos = { clock.getAndAdd(20_000L) },
+                maxConsecutiveTimeouts = 3,
+            )
+            val dropsBefore = gate.droppedRefreshCount.get()
+            val t0 = System.nanoTime()
+            assertThrows(PolicyRefreshBusyWorkerException::class.java) {
+                gate.readBoundedOrThrow({ setOf("x") }, timeoutMs = 2_000)
+            }
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertEquals(101L, executor.submits.get())
+            assertEquals(101L * 20_000L, clock.get())
+            assertEquals(dropsBefore + 1, gate.droppedRefreshCount.get())
+            assertEquals(1L, gate.consecutiveTimeouts.get())
+            assertEquals(1, gate.outstandingPermitsAvailable())
+            assertTrue(
+                "floor must fire under the 2000ms budget (submit-count pin above is primary), elapsed=$elapsedMs",
+                elapsedMs < 1_900L,
+            )
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    // Frozen floor clock backstop: diff is identically 0, so only the real
+    // deadline can end the loop. Portable pin: external elapsed >= 180ms
+    // (deadline is start+200ms; t0 is sampled before the gate call, ~20ms
+    // margin) — termination at >=180ms can only be the deadline backstop;
+    // removing it hangs and the @Test timeout fails. A submits>101 pin would
+    // false-fail where park granularity is coarse, so the submit assert is
+    // dropped in favor of the elapsed lower bound.
+    @Test(timeout = 5_000)
+    fun frozenFloorClockBoundedByRealDeadline() {
+        val executor = CountingRejectingExecutor()
+        try {
+            val gate = PolicyRefreshGate(
+                executor = executor,
+                handoffFloorNowNanos = { 0L },
+                maxConsecutiveTimeouts = 3,
+            )
+            val dropsBefore = gate.droppedRefreshCount.get()
+            val t0 = System.nanoTime()
+            assertThrows(PolicyRefreshBusyWorkerException::class.java) {
+                gate.readBoundedOrThrow({ setOf("x") }, timeoutMs = 200)
+            }
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue(
+                "elapsed must stay <= budget + slack, elapsed=$elapsedMs",
+                elapsedMs <= 200 + 1_000,
+            )
+            assertTrue(
+                "frozen floor must terminate via the real deadline (>=180ms of the 200ms budget), elapsed=$elapsedMs",
+                elapsedMs >= 180L,
+            )
+            assertEquals(dropsBefore + 1, gate.droppedRefreshCount.get())
+            assertEquals(1, gate.outstandingPermitsAvailable())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    // Negative-start stepping clock: System.nanoTime() may be negative
+    // (arbitrary origin) and the injected-clock contract is monotonic, not
+    // non-negative. The first sample (-5ms) must stick as the floor origin;
+    // a <0 sentinel re-arms every rejection while negative and fires at the
+    // 351st rejection instead of the 101st.
+    @Test(timeout = 10_000)
+    fun negativeStartSteppingClockFailsFastAtFloor101() {
+        val executor = CountingRejectingExecutor()
+        try {
+            val clock = AtomicLong(-5_000_000L)
+            val gate = PolicyRefreshGate(
+                executor = executor,
+                handoffFloorNowNanos = { clock.getAndAdd(20_000L) },
+                maxConsecutiveTimeouts = 3,
+            )
+            assertThrows(PolicyRefreshBusyWorkerException::class.java) {
+                gate.readBoundedOrThrow({ setOf("x") }, timeoutMs = 2_000)
+            }
+            assertEquals(101L, executor.submits.get())
+            assertEquals(1, gate.outstandingPermitsAvailable())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    // Boundary: first sample is exactly -1 (the old sentinel value). Samples
+    // run -1, 19999, ... and the diff reaches 2_000_000 at the 101st
+    // rejection only if the first sample sticks as the origin.
+    @Test(timeout = 10_000)
+    fun negativeOneBoundaryStartFailsFastAtFloor101() {
+        val executor = CountingRejectingExecutor()
+        try {
+            val clock = AtomicLong(-1L)
+            val gate = PolicyRefreshGate(
+                executor = executor,
+                handoffFloorNowNanos = { clock.getAndAdd(20_000L) },
+                maxConsecutiveTimeouts = 3,
+            )
+            assertThrows(PolicyRefreshBusyWorkerException::class.java) {
+                gate.readBoundedOrThrow({ setOf("x") }, timeoutMs = 2_000)
+            }
+            assertEquals(101L, executor.submits.get())
+            assertEquals(1, gate.outstandingPermitsAvailable())
         } finally {
             executor.shutdownNow()
         }

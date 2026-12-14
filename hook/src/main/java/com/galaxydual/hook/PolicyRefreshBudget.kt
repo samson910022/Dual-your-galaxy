@@ -299,9 +299,14 @@ class PolicyRefreshGate(
     // breaker nowMs above (ms, frozen by many tests): that clock must never
     // govern the handoff window. Production default is the same monotonic
     // System.nanoTime the floor always used, so production behavior is
-    // unchanged; an injected clock must be monotonic, and the loop's real-time
+    // unchanged; an injected clock must be monotonic (negative start values
+    // are allowed), must be non-blocking/prompt (a blocking lambda delays the
+    // deadline check, which is sampled after it), and — if one lambda/clock
+    // state is shared across gates — must be thread-safe. The loop's real-time
     // deadline backstop (raw System.nanoTime, untouched) still bounds every
-    // call by timeoutMs even if an injected floor clock froze.
+    // call to within one handoff round past timeoutMs even if an injected
+    // floor clock froze (deadline re-checked each round; a round entered just
+    // before the deadline may do one more submit/sample).
     private val handoffFloorNowNanos: () -> Long = { System.nanoTime() },
     private val maxConsecutiveTimeouts: Int = PolicyRefreshBudget.MAX_CONSECUTIVE_TIMEOUTS,
     private val stuckOpenMs: Long = PolicyRefreshBudget.STUCK_OPEN_MS,
@@ -384,13 +389,14 @@ class PolicyRefreshGate(
         const val GET_TIMEOUT_FLOOR_MS = 5L
         // H2 fail-fast time floor: a healthy serial-reuse handoff succeeds
         // within a few 20µs rounds (the retry exists for a ~1% race window),
-        // so rejections that keep occurring across a real-time window wider
-        // than the scheduler can stretch one round to are conclusive evidence
-        // of a busy worker. We fail fast only once MIN_ELAPSED_BEFORE_FAILFAST_MS
-        // have elapsed since the FIRST rejection in the call AND rejections
-        // keep occurring, instead of after a fixed rejection count: a count is
+        // so rejections that keep occurring across a monotonic-clock window
+        // wider than the scheduler can stretch one round to are conclusive
+        // evidence of a busy worker. We fail fast only once
+        // MIN_ELAPSED_BEFORE_FAILFAST_MS have elapsed on the floor clock
+        // since the FIRST rejection in the call AND rejections keep occurring,
+        // instead of after a fixed rejection count: a count is
         // machine-speed-dependent (20µs parks stretch arbitrarily on a loaded
-        // box), while a wall-clock floor is not. Chosen as 2ms (not 1ms): 1ms
+        // box), while a monotonic-clock floor is not. Chosen as 2ms (not 1ms): 1ms
         // is within one scheduler slice of the few-20µs/100µs healthy-race
         // envelope on a loaded CI box, so a healthy retry could trip the floor
         // spuriously; 2ms sits an order of magnitude past the healthy race
@@ -894,25 +900,29 @@ class PolicyRefreshGate(
     // preserved and a genuinely stuck worker still fails inside the budget
     // (same as a normal read timeout). No blind loops (every iteration
     // re-checks a real-time nanoTime deadline), no fixed sleeps (only a 20us
-    // cooperative park between attempts; total wait never exceeds
-    // timeoutMs), no extra threads (the at-most-one guard is still held, one
+    // cooperative park between attempts; total wait exceeds timeoutMs by at
+    // most one handoff round), no extra threads (the at-most-one guard is still held, one
     // worker max). Only RejectedExecutionException retries; any other submit
     // failure fails fast. Clock split: the deadline backstop and the
     // remaining-budget sample use raw System.nanoTime; ONLY the fail-fast
-    // floor elapsed uses handoffFloorNowNanos (production default: the same
-    // raw System.nanoTime). Never the injectable nowMs breaker clock (frozen
-    // breaker test clocks must not govern the floor), and because the real
-    // deadline backstop is untouched, even a frozen injected floor clock
-    // cannot make this loop outlive timeoutMs.
-    // H2 fail-fast time floor (replaces the old fixed 6-rejection bound): a
-    // healthy serial-reuse handoff succeeds within a few 20µs rounds (the
-    // retry exists for a ~1% race window), so rejections that keep occurring
-    // across >= MIN_ELAPSED_BEFORE_FAILFAST_MS of real time since the first
+    // floor elapsed uses handoffFloorNowNanos (production default:
+    // System.nanoTime, sampled independently of the deadline sample). Never
+    // the injectable nowMs breaker clock (frozen breaker test clocks must not
+    // govern the floor), and because the real deadline backstop is untouched,
+    // even a frozen injected floor clock cannot make this loop run more than
+    // one handoff round past timeoutMs.
+    // H2 fail-fast floor-clock elapsed (replaces the old fixed 6-rejection
+    // bound; production default clock is real monotonic System.nanoTime, but
+    // an injected clock governs the floor): a healthy serial-reuse handoff
+    // succeeds within a few 20µs rounds (the retry exists for a ~1% race
+    // window), so rejections that keep occurring across >=
+    // MIN_ELAPSED_BEFORE_FAILFAST_MS of floor-clock elapsed since the first
     // rejection in the call are conclusive evidence of a busy worker. Fail
     // fast instead of parking until the deadline; the effective floor is
-    // capped at timeoutMs so tiny budgets behave as before, and total
-    // per-call deadline stays <= timeoutMs (the loop's deadline re-check
-    // remains as the backstop). See companion object for the value rationale.
+    // capped at timeoutMs so tiny budgets behave as before, and the per-call
+    // deadline is enforced within one handoff round past timeoutMs (the loop
+    // re-checks it each round; a round entered just before the deadline may
+    // do one more submit/sample). See companion object for the value rationale.
 
     private fun submitHandoffRetry(
         reader: () -> Set<String>?,
@@ -941,7 +951,12 @@ class PolicyRefreshGate(
             Long.MAX_VALUE
         }
         var submitSucceeded = false
-        var firstRejectionNanos = -1L
+        // Boolean seen-flag, not a -1 sentinel: System.nanoTime() has an
+        // arbitrary origin and may be negative, and the injected-clock
+        // contract is monotonic (not non-negative) — a negative first sample
+        // must still stick, or the floor would never fire.
+        var firstRejectionSeen = false
+        var firstRejectionNanos = 0L
         // Effective floor for this call: capped at timeoutMs so a tiny budget
         // is unchanged (min(timeoutMs, FLOOR)); the deadlineNanos re-check
         // below stays as the backstop.
@@ -979,16 +994,16 @@ class PolicyRefreshGate(
                 return HandoffResult(f, null, remainingMs, submitSucceeded = true)
             } catch (re: RejectedExecutionException) {
                 // H1/H2: every attempt has rejected so far. Fail fast once the
-                // real-time floor has elapsed since the first rejection in this
+                // floor-clock elapsed has reached the floor since the first rejection in this
                 // call (consecutive rejections keep occurring — the catch arm is
                 // only reached via another rejection) instead of burning the
                 // whole budget. (The deadline check below would catch it too,
                 // just later — and backstops tiny capped budgets.)
-                // Floor elapsed comes from handoffFloorNowNanos (in production
-                // the same System.nanoTime sampled just below for the real
-                // deadline backstop); the deadline check itself stays on raw
-                // System.nanoTime so it keeps bounding the loop in real time
-                // regardless of any injected floor clock.
+                // Floor elapsed comes from handoffFloorNowNanos, sampled here
+                // independently of the raw System.nanoTime sampled just below
+                // for the real deadline backstop; the deadline check itself
+                // stays on raw System.nanoTime so it keeps bounding the loop
+                // in real time regardless of any injected floor clock.
                 val floorNowNanos: Long = try {
                     handoffFloorNowNanos()
                 } catch (_: Throwable) {
@@ -999,7 +1014,10 @@ class PolicyRefreshGate(
                 } catch (_: Throwable) {
                     return HandoffResult(null, re, 0L, submitSucceeded)
                 }
-                if (firstRejectionNanos < 0L) firstRejectionNanos = floorNowNanos
+                if (!firstRejectionSeen) {
+                    firstRejectionNanos = floorNowNanos
+                    firstRejectionSeen = true
+                }
                 if (floorNowNanos - firstRejectionNanos >= failFastFloorNanos) {
                     return HandoffResult(null, re, 0L, submitSucceeded)
                 }
