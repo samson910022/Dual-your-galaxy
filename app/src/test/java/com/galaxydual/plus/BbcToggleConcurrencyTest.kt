@@ -39,9 +39,14 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import java.io.File
 import java.util.Collections
+import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
@@ -2371,5 +2376,132 @@ class BbcToggleConcurrencyTest {
         assertTrue(commits.isEmpty())
         assertEquals("a rejected submit must not burn an allocator sequence",
             0L, coordinator.latestSequence())
+    }
+
+    // --- PR2 / C F-3: concurrent onToggle must never lose a generation ------
+    //
+    // onToggle's generation increment used to be a bare volatile read-modify-
+    // write protected only by a "taps come from Main" comment. Two threads
+    // tapping at once can read the same generation, so two intents end up
+    // sharing one fence token and a lost increment makes the final generation
+    // smaller than the number of taps. The coordinator's own sequence lane is
+    // already atomic (#81), so latestSequence() is the control assertion: it
+    // must equal the tap count both before and after the fix, while the
+    // controller generation only matches once onToggle is serialized.
+    //
+    // This test claims ONLY: (i) generation == totalTaps under concurrent
+    // onToggle (the F-3 regression: lost increments), (ii) coordinator
+    // latestSequence == totalTaps as control, and (iii) the conflation
+    // precondition: the consumer is paused during the taps (StandardTest-
+    // Dispatcher, no advanceUntilIdle until workers have joined), so the
+    // CONFLATED writes lane keeps only the newest intent and exactly one
+    // (newest) commit executes.
+    //
+    // It does NOT prove stale-result fencing: no older outcome is ever
+    // delivered while paused, so deleting the controller fence would still
+    // yield exactly one Unknown here. Deterministic fence authority is the
+    // gated tests rapidToggle_staleFailureDoesNotClobberLastGood and
+    // rapidToggle_generationRejectsStaleSuccess.
+    //
+    // Pre-fix failure was probabilistic (barrier-aligned racing of the
+    // volatile RMW window; single-core runners may serialize and pass pre-fix).
+    @Test
+    fun concurrentOnToggle_generationEqualsTapCount() = runTest {
+        val sink = Sink(initial = false)
+        sink.resultAt = { false } // every executed commit is Unknown
+        val coordinator = testCoordinator(sink)
+        val c = testController(coordinator, initial = false, sink = sink)
+
+        val threadCount = 2
+        // Barrier-aligned rounds: both threads are released together at the
+        // top of every round, so their generation increments genuinely race
+        // thousands of times instead of settling into a lock-step alternation
+        // where each increment lands inside the other thread's submit.
+        val rounds = 50_000
+        val tapsPerRound = 2
+        val totalTaps = threadCount * rounds * tapsPerRound
+        val startBarrier = CyclicBarrier(threadCount)
+        val errors = Collections.synchronizedList(mutableListOf<Throwable>())
+        val workerCounter = AtomicInteger(0)
+        val pool = Executors.newFixedThreadPool(threadCount) { r ->
+            Thread(r).apply {
+                isDaemon = true
+                name = "toggle-stress-worker-${workerCounter.getAndIncrement()}"
+            }
+        }
+        try {
+            val futures: List<Future<*>> = (0 until threadCount).map { t ->
+                pool.submit(Callable<Unit> {
+                    try {
+                        repeat(rounds) { round ->
+                            startBarrier.await(30, TimeUnit.SECONDS)
+                            repeat(tapsPerRound) { i ->
+                                c.onToggle((round * tapsPerRound + i + t) % 2 == 0)
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        errors.add(e)
+                    }
+                    Unit
+                })
+            }
+            // One overall deadline for both futures. On timeout/other failure
+            // the assertTrue below throws before advanceUntilIdle(), so the
+            // scheduler is never advanced while workers may still be live;
+            // finally{} then interrupts the pool and disposes the controller.
+            val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+            var workersFinished = true
+            for (future in futures) {
+                val remainingNanos = deadlineNanos - System.nanoTime()
+                if (remainingNanos <= 0L) {
+                    workersFinished = false
+                    break
+                }
+                try {
+                    future.get(remainingNanos, TimeUnit.NANOSECONDS)
+                } catch (_: TimeoutException) {
+                    workersFinished = false
+                } catch (e: ExecutionException) {
+                    errors.add(e.cause ?: e)
+                    workersFinished = false
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    workersFinished = false
+                }
+            }
+            val errSnapshot = synchronized(errors) { errors.toList() }
+            assertTrue("workers must finish within deadline, errors=$errSnapshot",
+                workersFinished && futures.all { it.isDone } && errSnapshot.isEmpty())
+
+            assertEquals("coordinator sequences are atomic (control assertion)",
+                totalTaps.toLong(), coordinator.latestSequence())
+            assertEquals("every onToggle must advance the generation exactly once",
+                totalTaps.toLong(), c.currentGeneration())
+
+            testScheduler.advanceUntilIdle()
+            // commit() runs only on the consumer during advanceUntilIdle(),
+            // i.e. on the test thread after workers have joined, so reading
+            // the plain list here is safe. This pins only the conflation
+            // precondition (iii), not stale fencing (see header).
+            assertEquals("paused consumer executes exactly the newest conflated intent",
+                1, sink.commits.size)
+            assertEquals("only the newest (sole executed) intent's Unknown may pass the fence",
+                1, sink.unknown)
+            assertEquals("onUnknown owns Unknown reporting; onFailed must stay unused",
+                0, sink.failures)
+        } finally {
+            pool.shutdownNow()
+            // Ignoring the awaitTermination result is bounded-safe here: on
+            // the happy path the futures-done assert above already proved
+            // the workers finished; on a failure path the daemon workers are
+            // interrupted at the barrier, run at most one further round of
+            // taps, and post-dispose onToggle calls no-op.
+            try {
+                pool.awaitTermination(5, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            c.dispose()
+        }
     }
 }
