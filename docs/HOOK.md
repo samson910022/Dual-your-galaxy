@@ -5,6 +5,8 @@
 > 全部自創 MIT 程式碼，僅思路參考第三方（見 `docs/CREDITS.md`），無抄襲 OnePlus / GPL hook 碼。
 > 本文件所述 log 均為 best-effort：記錄可能失敗或不可取得，缺少日誌不等於事件未發生。
 
+> **版本範圍註記（2026-12-11 補錄；2026-12-15 修訂英文錨）**：本文多處「本版本（beta.3）」係 beta.3（annotated tag → `fc579de3`）當時的錨點，僅描述該版的歷史狀態；現行 beta.4（commit `44aef0bc`，versionCode 5）同為 **experimental／DEVICE-UNVERIFIED**，尚無版本綁定的正向實機證據，beta.3 的 run／provenance 數字不得當作 beta.4 的驗收（beta.4 provenance 見 `docs/ACCEPTANCE.md` §1.3）。本文其餘 experimental／UNMEASURED／opt-out 非防護用語，對 beta.4 同樣成立。(English Summary current-version references below are anchored to beta.4; beta.4 is likewise experimental / not device-verified on this version **(beta.4)**.)
+
 ## 1. Hook 原理
 
 ### 1.1 目標：只放寬「白名單查詢」，不碰安裝 / 移除路徑
@@ -157,6 +159,65 @@ JVM 的 `DeoptimizeContractTest` 使用 fake 操作，只驗證無框架依賴�
 `HookInstaller` 編排（順序、同一方法、結果及錯誤處理），**不驗證**
 `DualHook` 的 framework adapter、LSPosed 執行行為或 ART 內聯效果。
 caller-inline fixture 尚未建立，相關裝置驗證尚未完成；驗收待辦見下。
+
+#### 靜態證據盤點（Tab S7，daagent 3.3.00.0 + framework/services，2026-12-12）
+
+以下僅為 dex 靜態 invoke 盤點結果（2026-12-12 調查期間，以靜態反組譯/人工檢視方式
+檢視從 Tab S7 裝置拉取的 DAAgent 3.3.00.0 `classes.dex`、framework.jar 5 個 dex、
+services.jar 3 個 dex）。**可追溯性限制**：本 repo/PR 內未保存原始 dex/smali
+產物、hash manifest 或可重跑的指令逐字稿；本小節列出的計數/描述子為當時檢視紀錄，
+本次 review 未從 repo 內容獨立重跑驗證。**靜態 invoke 存在 ≠ ART 未內聯**：
+dexopt/JIT 仍可能已把 callee 本體內聯進下列任一 caller；是否發生內聯、哪一層
+持有內聯副本、caller-deopt 是否有效，執行期 counter 實驗**尚未執行**，本小節不
+宣稱 ART 內聯已被證明或排除。三條調用鏈分述如下（證據等級依各 dex 內可直接數到
+的 invoke／定義分級；跨 jar 的落點結合屬較低一級的靜態推論）：
+
+1. **daagent 內 BBC callee 的兩個直接靜態 caller**：目標為
+   `PmWrapper.getPossibleDualAppPackages(Context)`（定義在外部 BBC library、
+   不在本 APK 內）。
+   - `DualAppActivity#getAvailableApps()：ArrayList` 以 `invoke-static` 直接呼叫
+     目標（UI 可用清單主路徑）；
+   - `DAUtility#getWhiteListPkgs(Z)：ArrayList` 以 `invoke-static` 直接呼叫目標，
+     但僅在參數 `true` 分支（`false` 分支改呼叫 `DualAppDBHelper` 的近名方法
+     `getAllInstalledWhitelistedPackages`，與本目標不同、不得混同）。其已知靜態
+     上游為 `SaWrapper.sendStatusLogForAllDualApps`（日誌路徑，以常數 `true`／`false`
+     各呼叫一次）。
+   - `DualAppActivity#updateDualAppList` **不**直接呼叫目標，僅經
+     `invoke-direct` 呼叫 `getAvailableApps`，屬 2-hop 傳遞候選；其 deopt 價值
+     取決於執行期是否為雙層內聯，靜態無法證明。
+2. **白名單查詢經 Binder Stub 分派**：framework `classes5.dex` 內
+   `ISemDualAppManager$Stub.onTransact`（交易碼 3 分支）對
+   `getAllWhitelistedPackages()：String[]` 有一處 `invoke-virtual`（method ref
+   歸屬型別為 `$Stub`、receiver 為 `this`；交易碼常數與 Proxy 端 `transact` 碼
+   三方互證）。該 invoke 於跨 jar 靜態結合下推斷對應 services 端子類
+   `DualAppManagerService` 的覆寫（非 framework 單檔可證，亦非執行期證據）。
+   客戶端 `SemDualAppManager.getAllWhitelistedPackages` 為同簽名 `()String[]`
+   的 PUBLIC STATIC wrapper，經 `invoke-interface` 呼叫介面方法（本地路徑落
+   本地覆寫、跨進程經 Proxy），同進程時 `SemDualAppManager.isWhitelistedPackage`
+   還可經 wrapper 間接抵達（2-hop）。framework 報告將 `onTransact` 列為 Binder
+   路徑首要候選（L1）、客戶端兩層列為僅本地路徑的條件候選（L2／L3）、Proxy 列
+   陰性對照層、Default 空實作排除——皆為靜態排序，不是填入清單的依據。
+3. **services 內部未見直接 invoke 參照**：`DualAppManagerService#getAllWhitelistedPackages()：String[]`
+   定義於 services.jar `classes.dex`（PUBLIC virtual、空表回 `null`）。依當時對
+   services 3 個 dex 的靜態反組譯檢視，在所檢視 dex 範圍內未找到指向該具體
+   method descriptor 的直接 invoke 參照（計數 0；對照：同類別其他 whitelist
+   方法共 22 處 invoke、近名 `getAllInstalledWhitelistedPackages()：List` 為 0
+   處）。此處範圍僅限所檢視 dex 中對該具體 method descriptor 的直接 invoke
+   參照，不宣稱已窮盡所有 opcode／超型別分派路徑，也不排除經介面/父型別分派、
+   反射或其他路徑；不得外推為裝置上沒有 caller、不得解讀為 dead code。
+
+處置（Stage A，2026-12-12 static inventory）：`DualHook.knownCallersFor()` **維持回空**——Binder
+路徑 L1 候選（`ISemDualAppManager$Stub.onTransact`）雖已由靜態證據定位，但在
+執行期 counter 實驗證明該層持有內聯副本且 deopt 後計數恢復前，不填入任何方法。
+`BbcInjector` 另將 `DAUtility#getWhiteListPkgs(boolean)` 記入 `BBC_CALLER_SPECS`
+（discovery inventory，供 `resolveCallers()` 按 spec 解析；找不到即記 log 略過）；
+但 production deopt wiring 使用 `BBC_PRODUCTION_DEOPT_SPECS`（僅保留原
+`DualAppActivity` 兩個 zero-arg 候選），DAUtility **不**在 production 中 deopt，
+待 per-ROM runtime counter 證據提升後才納入。其依據僅為上述第 1 條的**靜態
+呼叫關係**（該 dex 內直接 invoke），不是 ART 內聯證據。本小節不改變上文任何
+誠實表述：反內聯效果仍未經實機驗證、`deoptimize()` 回 `false` 不解讀為 no-op
+或「本來就不需要」、caller-inline fixture 仍未建立，執行期實驗（分路徑／分層
+counter-only 對照）仍屬待辦，須在授權裝置時段另行執行後方可升級任何結論。
 
 #### Caller-side 研究註記（issue #10 Stage1，不改行為）
 - callee-only best-effort 維持現狀：真正的反內聯修正需要 **(a)** 按支援
@@ -392,10 +453,10 @@ JVM 單元測試全綠（`testDebugUnitTest`）**不構成開啟 `NON_EMPTY_POLI
 >
 > ① **11-17 歷史授權（pre-unification 舊閘）**：owner 依 11-17 兩裝置證據授權 BBC 清單注入效應（commit `71920f95`）；**該 commit 的常數是 `NON_EMPTY_POLICY_EFFECTIVE_GATE: Boolean = true`（舊閘）；當時尚未有 `BBC_AVAILABLE_APPS_INJECTION` 常數，不得把現行 BBC 專用開關直接歸給此 commit**。BBC 效應開關到 unified tree 才拆分命名（見 ②／TAB7 Addendum B）。raw log 私有、本 PR 未獨立稽核（E-17-P-S23-BBC1–BBC5／E-17-P-S7-LIST）。
 > ② **11-18 unified build**：僅 BBC1–BBC3 reader 接線部分重驗正向紀錄；BBC4／BBC5 UNVERIFIED、BBC6 破壞性 fail；共享 `dual_policy/extra_whitelist_packages`→`EffectivePolicyCache` 輪詢讀者，**不構成全項目重驗**（E-18-U-S23-BBC1–BBC6）。效應面拆為 BBC-only `BBC_AVAILABLE_APPS_INJECTION=true`、Stage-1 `NON_EMPTY_POLICY_EFFECTIVE_GATE` 重新封緘 `false`（TAB7 Addendum B）。
-> ③ **目前 beta.3／PR #90 後續 source（2026-11-24）**：BBC effect experimental／本版本未實機驗證、無 tested-byte provenance（E-B3-HEAD；詳 `docs/ACCEPTANCE.md` §1／§6.0）；PR #90 commits 的 JVM／CI 驗證不構成裝置驗收，opt-in／consent 語意見 §1.4。
+> ③ **beta.3／PR #90 後續 source（2026-11-24）**：BBC effect experimental／本版本未實機驗證、無 tested-byte provenance（E-B3-HEAD；詳 `docs/ACCEPTANCE.md` §1／§6.0）；PR #90 commits 的 JVM／CI 驗證不構成裝置驗收，opt-in／consent 語意見 §1.4。現行 beta.4（`docs/ACCEPTANCE.md` §1.3／`44aef0bc`）同為 experimental／未實機驗證、無 tested-byte provenance（見 E-B4-RELEASE）。
 > ④ **round-7b 維護者決策**：M1/M2 為合併門檻、P0 以 experimental limitation 接受揭露、H01–H04/#75 為 follow-ups——**不是安全宣稱、不重啟 P0 為合併門檻**。
 >
-> **unified/current Stage-1 閘** `NON_EMPTY_POLICY_EFFECTIVE_GATE` **自 11-18 重新封緘 `false` 後未曾翻轉、維持封緘 `false`**（現行 beta.3 同此）；11-17 pre-unification 舊閘（commit `71920f95`）曾為 `true`，與 unified/current Stage-1 不是同一閘，不得據以宣稱『未曾翻轉』。
+> **unified/current Stage-1 閘** `NON_EMPTY_POLICY_EFFECTIVE_GATE` **自 11-18 重新封緘 `false` 後未曾翻轉、維持封緘 `false`**（beta.3 當時與現行 beta.4 同此）；11-17 pre-unification 舊閘（commit `71920f95`）曾為 `true`，與 unified/current Stage-1 不是同一閘，不得據以宣稱『未曾翻轉』。
 
 > provenance 摘要：本節裝置證據僅代表 pre-unification build 之 BBC 合併行為（BBC jar 於兩裝置逐字等價，見 §1.3a）；unified build 的 BBC 注入效應由 `PolicySource.BBC_AVAILABLE_APPS_INJECTION` 治理，reader 接線部分重驗（2026-11-18，BBC1–BBC3 正向紀錄；BBC4（`pm path` 17:56 本機 log，未入 repo）／BBC5（17:22:20 啟動，無並存 `ps`）皆 UNVERIFIED（本 PR 未獨立稽核）；Samsung BBC6 刪除分身後 SSAID 拒絕；恢復 = 裝置重啟 + Samsung 原生 toggle-on（見 BBC6_SSAID_INCIDENT.md）；BBC6=系統自動卸載；`BBC-HOOK merged +1 packages (total 7, pid=…)` 重現）。詳 `docs/ACCEPTANCE.md` §6。
 
@@ -578,7 +639,7 @@ Marker 實測現況（S24 [S24 已驗證]，root 讀取；五層之 marker 歷�
 
 ## English Summary
 
-- **BBC injector (historical old-build evidence only — device-verified 2026-11-17 pre-unification; partially re-verified 2026-11-18 on the unified build (BBC1–BBC3 only; current beta.3 experimental / not device-verified on this version) — BBC4（`pm path` 17:56 本機 log，未入 repo）／BBC5（17:22:20 啟動，無並存 `ps`）皆 UNVERIFIED（本 PR 未獨立稽核）；BBC6 後 SSAID 拒絕；恢復=重啟+Samsung toggle-on（見 BBC6_SSAID_INCIDENT.md）; BBC6 destroys the dual app)**: `PmWrapper#getPossibleDualAppPackages(Context)` is the
+- **BBC injector (historical old-build evidence only — device-verified 2026-11-17 pre-unification; partially re-verified 2026-11-18 on the unified build (BBC1–BBC3 only; current beta.4 (commit `44aef0bc`) experimental / not device-verified on this version) — BBC4（`pm path` 17:56 本機 log，未入 repo）／BBC5（17:22:20 啟動，無並存 `ps`）皆 UNVERIFIED（本 PR 未獨立稽核）；BBC6 後 SSAID 拒絕；恢復=重啟+Samsung toggle-on（見 BBC6_SSAID_INCIDENT.md）; BBC6 destroys the dual app)**: `PmWrapper#getPossibleDualAppPackages(Context)` is the
   single source of Samsung's Dual Messenger "available apps" rows (both `DualAppActivity`
   render path and `DAUtility.getWhiteListPkgs(true)`); alike BBC jars ship in One UI 5
   (Tab S7, One UI 5.0 / Android 13, DAAgent 3.3.00.0) and One UI 9 (S23 Ultra, One UI 9 /
@@ -605,7 +666,7 @@ Marker 實測現況（S24 [S24 已驗證]，root 讀取；五層之 marker 歷�
   `BBC-HOOK merge added 0 packages (policy=3: …)` (Firefox/Bard already in Samsung's runtime
   whitelist → no-op); Firefox listed with toggles visible; merge no-op; `s4_gate_true_bbc.log`.
   Unified build shares the same BBC algorithm (BBC jar byte-equivalent on both devices) but the
-  reader path changed — evidence did not carry over automatically; re-verification = Stage 8.3 (historical old build, partial re-verification (BBC1–BBC3) 2026-11-18; experimental / not device-verified on this version (beta.3) — BBC1–BBC3 positive records only; BBC4（`pm path` 17:56 本機 log，未入 repo）／BBC5（17:22:20 啟動，無並存 `ps`）皆 UNVERIFIED（本 PR 未獨立稽核）；BBC6 後 SSAID 拒絕；恢復=重啟+Samsung toggle-on（見 BBC6_SSAID_INCIDENT.md）; BBC6 destroyed the dual app (see BBC6_SSAID_INCIDENT.md))
+  reader path changed — evidence did not carry over automatically; re-verification = Stage 8.3 (historical old build, partial re-verification (BBC1–BBC3) 2026-11-18; experimental / not device-verified on this version (beta.4; commit `44aef0bc`) — BBC1–BBC3 positive records only; BBC4（`pm path` 17:56 本機 log，未入 repo）／BBC5（17:22:20 啟動，無並存 `ps`）皆 UNVERIFIED（本 PR 未獨立稽核）；BBC6 後 SSAID 拒絕；恢復=重啟+Samsung toggle-on（見 BBC6_SSAID_INCIDENT.md）; BBC6 destroyed the dual app (see BBC6_SSAID_INCIDENT.md))
   (S23 Ultra, partial re-verify (BBC1–BBC3)). See `docs/ACCEPTANCE.md` §6.0 (unique evidence matrix).
   Runtime whitelist is device-persisted and not byte-for-byte identical to the 19-entry framework
   fallback constant.
@@ -629,7 +690,7 @@ Marker 實測現況（S24 [S24 已驗證]，root 讀取；五層之 marker 歷�
 - **Stage-1 gate SEALED (unified tree)** — 〔see §1.4; `NON_EMPTY_POLICY_EFFECTIVE_GATE` stays sealed `false`
   forever until a future spec on Samsung stages; the BBC effect switch `BBC_AVAILABLE_APPS_INJECTION=true` shipped
   on the strength of two devices' 2026-11-17 empty-vs-nonempty A/B evidence plus explicit user authorization
-  (pre-unification build; unified build partially re-verified 2026-11-18 (BBC1–BBC3 only; old build; experimental / not device-verified on this version (beta.3)) — BBC4（`pm path` 17:56 本機 log，未入 repo）／BBC5（17:22:20 啟動，無並存 `ps`）皆 UNVERIFIED（本 PR 未獨立稽核）；BBC6 後 SSAID 拒絕；恢復=重啟+Samsung toggle-on（見 BBC6_SSAID_INCIDENT.md）; BBC6 destroys the dual app). A code-level kill switch is kept:
+  (pre-unification build; unified build partially re-verified 2026-11-18 (BBC1–BBC3 only; old build; experimental / not device-verified on this version (beta.4; commit `44aef0bc`)) — BBC4（`pm path` 17:56 本機 log，未入 repo）／BBC5（17:22:20 啟動，無並存 `ps`）皆 UNVERIFIED（本 PR 未獨立稽核）；BBC6 後 SSAID 拒絕；恢復=重啟+Samsung toggle-on（見 BBC6_SSAID_INCIDENT.md）; BBC6 destroys the dual app). A code-level kill switch is kept:
   set the BBC const back to `false` to make the BBC callback return object bit-identical to
   Samsung's original object (this refers only to the returned object, not to unchanged device
   behavior — cold-start deletion see `BBC_COLDSTART_DELETE_INCIDENT.md`). A runtime opt-out was
@@ -660,7 +721,7 @@ Marker 實測現況（S24 [S24 已驗證]，root 讀取；五層之 marker 歷�
   non-scope processes get `detach()`.
 - **JVM tests prove pure decision/selection logic only** (not on-device class presence,
   signatures/return types, hook installation, callback interception, or that eligible overloads
-  are hit on Samsung DAAgent/LSPosed). The BBC effect seam was device-verified on the 2026-11-17 (pre-unification) and 2026-11-18 builds only; it is experimental / not device-verified on this version (beta.3);
+  are hit on Samsung DAAgent/LSPosed). The BBC effect seam was device-verified on the 2026-11-17 (pre-unification) and 2026-11-18 builds only; it is experimental / not device-verified on this version (beta.4; commit `44aef0bc`);
   the Stage-1 gate stays sealed: a code-level gate (`PolicySource.NON_EMPTY_POLICY_EFFECTIVE_GATE`, default `false`) keeps
   `effective(...)` fail-closed (returns empty when closed) — this is a code gate, not device verification, and Stage 1 defaults remain unchanged;
   the fail-closed gate seam remains unit-tested.

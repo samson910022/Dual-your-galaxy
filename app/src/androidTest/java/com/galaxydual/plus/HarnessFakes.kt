@@ -192,6 +192,8 @@ fun newHarnessViewModel(
     gw: FakeHarnessGateway,
     preference: ChannelPreference = ChannelPreference.AUTO,
     selectionStore: SelectionStore? = null,
+    hookPolicyStore: HookPolicyStore? = null,
+    currentUserId: () -> Int = { -1 },
 ): DualViewModel =
     DualViewModel(
         repo = DualRepository(gw),
@@ -210,6 +212,8 @@ fun newHarnessViewModel(
         hookDirectReads = { listOf(MarkerRead.Readable(null), MarkerRead.Readable(null)) },
         hookDiagnosticGateways = { emptyList() },
         selectionStore = selectionStore,
+        hookPolicyStore = hookPolicyStore,
+        currentUserId = currentUserId,
     )
 
 fun awaitHarnessReady(vm: DualViewModel, timeoutMs: Long = 15_000L) {
