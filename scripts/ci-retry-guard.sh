@@ -15,7 +15,9 @@
 # persistent verification failures exhausts on attempt 4 after 2 verification
 # retries. Before each verification retry the guard tries to evict the Gradle
 # modules cache (see the eviction safety contract below); a skipped eviction
-# warns but never blocks the retry. A truncated/corrupt download is
+# warns but never blocks the retry. Only explicit Gradle user home sources are
+# consulted (effective/guard GRADLE_USER_HOME or the guard-env opt-in
+# CI_RETRY_GUARD_GRADLE_USER_HOME); $HOME is never used. A truncated/corrupt download is
 # indistinguishable in the output from a tampered artifact, but retrying
 # under strict verification does not weaken it: EVERY attempt is re-verified
 # against verification-metadata.xml, so a tampered artifact (or a wrong pin)
@@ -145,20 +147,48 @@ max_verification_retries=$((verification_cap - 1))
 
 # Effective environment for cache residence: parse only simple leading forms
 # of the wrapped command "$@" once, before the loop, with a three-state scan.
+# Evidence (pinned Gradle 8.7 experiments): with GRADLE_USER_HOME unset,
+# Gradle falls back to the passwd user.home/.gradle IGNORING $HOME; with it
+# set empty, Gradle uses the cwd; -g/-Dgradle.user.home override the env.
+# $HOME is therefore NEVER consulted below — only explicit sources count
+# (effective/guard GRADLE_USER_HOME, and the guard-env opt-in in resolution).
+#
+# CLI pre-scan (independent, whole-"$@" anchored-token scan, before the loop):
+# any token matching -g/-g?*/--gradle-user-home[=*]/-Dgradle.user.home[=*]/
+# -Duser.home[=*]/-I/-I?*/--init-script[=*] sets EFF_UNKNOWN=1. The user-home
+# forms override the env GRADLE_USER_HOME this parser would otherwise trust
+# (-Duser.home only matters when no explicit GUH source wins, but keeping
+# the scan unconditional is simpler and fail-closed). Init scripts do not
+# by themselves change user-home selection, but an init script could
+# redirect settings.gradleUserHomeDir, so -I/--init-script UNKNOWN is a
+# conservative false positive. Anchored patterns only: an assignment token
+# such as FOO=-g does not match. False positives merely skip eviction
+# (fail-closed, retry proceeds).
+#
 # The VAR=value assignment test runs BEFORE the `env|*/env` glob in every
 # state: a legitimate assignment value may itself end in `/env`
 # (e.g. GRADLE_USER_HOME=/path/env, or FOO=/x/env) and must not be misjudged
-# as a nested env token. Assignment tokens: state 0 -> break (bare, see
-# below); states 1/2 -> capture and continue with the state unchanged
-# (irrelevant names are captured-ignore and scanning continues).
-# Non-assignment tokens: `env`/`*/env` -> state 1 from any state (0=>1,
-# 1 stays 1, 2=>1) and continue; `--` -> state 1=>2 and continue, in any
-# other state break; `-*` -> in state 1 set EFF_UNKNOWN=1 and break, in any
-# other state break; anything else is the command and breaks.
+# as a nested env token. Shell-ident assignments (^[A-Za-z_][A-Za-z0-9_]*=):
+# state 0 -> break (bare, see below); states 1/2 -> capture GRADLE_USER_HOME
+# only (seen flag + value, last wins) and continue with the state unchanged;
+# every other ident name is capture-ignore — explicitly including HOME
+# (never consulted) and CI_RETRY_GUARD_GRADLE_USER_HOME (a wrapped assignment
+# of the opt-in var must NEVER become a source; the guard reads only its own
+# environment for it). Exception: GRADLE_OPTS/JAVA_TOOL_OPTIONS/
+# JDK_JAVA_OPTIONS/_JAVA_OPTIONS whose value contains `user.home` set
+# EFF_UNKNOWN=1 and break (those vars can override user.home behind the
+# parser's back; _JAVA_OPTIONS is honored by the JVM like JAVA_TOOL_OPTIONS).
+# A non-ident token containing `=` in state 1/2 (GNU env accepts X.Y=1,
+# X-Y=1, 1X=1, ...): EFF_UNKNOWN=1 and break — never silently stop and fall
+# back to a wrong (guard) cache. In state 0 such a token is just the command.
+# Other non-assignment tokens: `env`/`*/env` -> state 1 from any state
+# (0=>1, 1 stays 1, 2=>1) and continue; `--` -> state 1=>2 and continue, in
+# any other state break; `-*` -> in state 1 set EFF_UNKNOWN=1 and break, in
+# any other state break; anything else is the command and breaks.
 #   state 0 (start): a plain command inherits the guard environment, so
 #     ending the scan here (including at a bare leading assignment, which
 #     the guard could never execute end-to-end via "$@") and falling back
-#     to the guard's GRADLE_USER_HOME/HOME is the correct inheritance.
+#     to the guard's GRADLE_USER_HOME (or the guard-env opt-in) is correct.
 #   state 1 (after-env): only `--` enters state 2. A lone `-` is NOT an
 #     end-of-options marker: GNU/uutils `env -` clears the environment
 #     (equivalent to -i; verified empirically), so it falls into `-*` below
@@ -174,15 +204,21 @@ max_verification_retries=$((verification_cap - 1))
 #     nesting such as `env -- env -- env GUH=x cmd` must work). Treating it
 #     as a plain command and falling back to the guard environment would
 #     evict the wrong cache.
-# Captured assignments set EFF_SEEN_GRADLE_USER_HOME / EFF_SEEN_HOME even when
-# the value is empty; the last assignment wins for the value. Seen-but-empty
-# is NOT unset (see the eviction resolution): it means the wrapped command
+# A captured GRADLE_USER_HOME sets EFF_SEEN_GRADLE_USER_HOME even when the
+# value is empty; the last assignment wins for the value. Seen-but-empty is
+# NOT unset (see the eviction resolution): it means the wrapped command
 # really sets that variable to empty. Real execution of "$@" is unchanged.
 EFF_GRADLE_USER_HOME=""
-EFF_HOME=""
 EFF_UNKNOWN=0
 EFF_SEEN_GRADLE_USER_HOME=0
-EFF_SEEN_HOME=0
+# CLI pre-scan: user-home CLI forms override the env; init-script forms are
+# conservative UNKNOWN (an init script could redirect gradleUserHomeDir).
+for eff_arg in "$@"; do
+  case "$eff_arg" in
+    -g|-g?*|--gradle-user-home|--gradle-user-home=*|-Dgradle.user.home|-Dgradle.user.home=*|-Duser.home|-Duser.home=*|-I|-I?*|--init-script|--init-script=*)
+      EFF_UNKNOWN=1 ;;
+  esac
+done
 eff_state=0
 for eff_arg in "$@"; do
   # Assignment precedence: test VAR=value before any env glob (see header).
@@ -193,10 +229,19 @@ for eff_arg in "$@"; do
     eff_name="${eff_arg%%=*}"
     eff_value="${eff_arg#*=}"
     case "$eff_name" in
+      GRADLE_OPTS|JAVA_TOOL_OPTIONS|JDK_JAVA_OPTIONS|_JAVA_OPTIONS)
+        case "$eff_value" in
+          *user.home*) EFF_UNKNOWN=1; break ;;
+        esac ;;
       GRADLE_USER_HOME) EFF_GRADLE_USER_HOME="$eff_value"; EFF_SEEN_GRADLE_USER_HOME=1 ;;
-      HOME) EFF_HOME="$eff_value"; EFF_SEEN_HOME=1 ;;
     esac
     continue
+  fi
+  # Non-ident `=` token after env (state 1/2): unknown, never silent-break.
+  if [ "$eff_state" -ne 0 ]; then
+    case "$eff_arg" in
+      *=*) EFF_UNKNOWN=1; break ;;
+    esac
   fi
   case "$eff_arg" in
     env|*/env)
@@ -219,12 +264,15 @@ for eff_arg in "$@"; do
 done
 
 # Evict the Gradle modules cache before a verification retry so a corrupt or
-# truncated download cannot be replayed from cache. This is deliberately
-# command-agnostic: the guard executes an arbitrary "$@" (call sites include
-# `env VAR=value ./gradlew ...` and `./gradlew --version`), so injecting a
-# Gradle-only dependency-refresh flag would be unsafe and would
-# have to special-case every wrapped command shape. Deleting modules-2 only
-# forces a re-download; strict verification still runs on the next attempt.
+# truncated download cannot be replayed from cache. Supported wrapped forms
+# are a direct command inheriting the guard environment and simple
+# env-wrapped assignments (see the EFF parser above); injecting a Gradle-only
+# dependency-refresh flag into "$@" would be unsafe. Prefix wrappers such
+# as sudo/timeout/`bash -c ...` are UNSUPPORTED: the parser cannot see
+# through them, so resolution may fall back to the validated guard/opt-in
+# path — a documented residual risk accepted for those forms. Deleting
+# modules-2 only forces a re-download; strict verification still runs on
+# the next attempt.
 #
 # Safety contract (fail-closed): eviction is attempted only for a job-owned
 # Gradle user home that is absolute, has at least 2 path components, and has
@@ -240,52 +288,39 @@ done
 # cache was evicted or there was nothing to evict, 1 when skipped or removal
 # failed.
 evict_gradle_modules_cache() {
-  local gradle_home modules_cache rest component prefix canonical component_count home_value
+  local gradle_home modules_cache rest component prefix canonical component_count
   gradle_home=""
   canonical=""
   component_count=0
   prefix=""
-  home_value=""
-  # Effective-environment resolution (see the EFF parser comment):
+  # Explicit-source resolution (see the EFF parser comment for the Gradle
+  # 8.7 HOME evidence: $HOME is never consulted, only explicit sources):
   if [ "${EFF_UNKNOWN:-0}" -eq 1 ]; then
-    # (a) Unknown effective environment: fail closed, never fall back.
+    # (0) Unknown effective environment: fail closed, never fall back.
     echo "::warning::$LABEL skipping Gradle modules cache eviction: effective Gradle environment cannot be determined"
     return 1
   elif [ "${EFF_SEEN_GRADLE_USER_HOME:-0}" -eq 1 ]; then
+    # (1) Effective GRADLE_USER_HOME was seen in the wrapped env forms.
     if [ -n "${EFF_GRADLE_USER_HOME:-}" ]; then
-      # (b) Seen and nonempty: the effective value wins.
       gradle_home="$EFF_GRADLE_USER_HOME"
     else
-      # (c) Seen but empty: home is the seen HOME if any, else the real HOME.
-      if [ "${EFF_SEEN_HOME:-0}" -eq 1 ]; then
-        home_value="$EFF_HOME"
-      else
-        home_value="${HOME:-}"
-      fi
-      if [ -n "$home_value" ]; then
-        gradle_home="$home_value/.gradle"
-      else
-        echo "::warning::$LABEL skipping Gradle modules cache eviction: no Gradle user home configured"
-        return 1
-      fi
-    fi
-  elif [ -n "${GRADLE_USER_HOME:-}" ]; then
-    # (d) Not seen: inherited guard GRADLE_USER_HOME.
-    gradle_home="$GRADLE_USER_HOME"
-  elif [ "${EFF_SEEN_HOME:-0}" -eq 1 ]; then
-    # (e) Seen HOME: nonempty wins; seen-but-empty has no usable home.
-    if [ -n "${EFF_HOME:-}" ]; then
-      gradle_home="$EFF_HOME/.gradle"
-    else
-      echo "::warning::$LABEL skipping Gradle modules cache eviction: no Gradle user home configured"
+      echo "::warning::$LABEL skipping Gradle modules cache eviction: no explicit Gradle user home configured"
       return 1
     fi
-  elif [ -n "${HOME:-}" ]; then
-    # (f) Inherited guard HOME.
-    gradle_home="$HOME/.gradle"
+  elif [ -n "${GRADLE_USER_HOME+x}" ]; then
+    # (2) Guard GRADLE_USER_HOME present (even when empty): it wins over opt-in.
+    if [ -n "${GRADLE_USER_HOME:-}" ]; then
+      gradle_home="$GRADLE_USER_HOME"
+    else
+      echo "::warning::$LABEL skipping Gradle modules cache eviction: no explicit Gradle user home configured"
+      return 1
+    fi
+  elif [ -n "${CI_RETRY_GUARD_GRADLE_USER_HOME:-}" ]; then
+    # (3) Guard-env opt-in (never sourced from wrapped assignments).
+    gradle_home="$CI_RETRY_GUARD_GRADLE_USER_HOME"
   else
-    # (g) Nothing configured anywhere.
-    echo "::warning::$LABEL skipping Gradle modules cache eviction: no Gradle user home configured"
+    # (4) No explicit source anywhere.
+    echo "::warning::$LABEL skipping Gradle modules cache eviction: no explicit Gradle user home configured"
     return 1
   fi
   case "$gradle_home" in
