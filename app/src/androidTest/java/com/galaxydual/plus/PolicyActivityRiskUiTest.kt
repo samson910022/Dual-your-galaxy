@@ -4,12 +4,13 @@
 // RiskDisclosureUiTest 對稱、架構相同（ActivityScenario + reflection field() +
 // FakeHarnessGateway + PolicyActivity.testViewModel，全程零真實寫入）。
 // 鎖定：風險詳情可重開、ack gate 取消零寫入（含 ack write-id 不動）、
-// 已 ack 快取路徑不再彈 gate、finish/destroy 後 slot handle 已釋放、
-// empty-guide 對話框的生命週期（重開 + destroy 釋放）。
+// ack gate 接受後 proceeds 至 empty-guide、已 ack 快取路徑不再彈 gate、
+// finish/destroy 後 slot handle 已釋放、empty-guide 對話框的生命週期
+// （重開 + destroy 釋放）。
 // 本檔以記憶體 spy HookPolicyStore 驅動 Known-empty 草稿（零真實 policy 寫入），
 // 而非 harness 預設的 Unknown（policyDraftKnown=false、writeBarBtn disabled）。
-// 本地驗證僅編譯（assembleDebugAndroidTest）；裝置執行證據為 CI
-// locale-instrumentation（physical device NOT RUN），本檔不聲稱本地裝置已跑。
+// 執行證據：CI locale-instrumentation（emulator 全套）＋實體 SM-T870
+// （API 33）本類 6/6 通過（2026-12-15）；其餘實機矩陣仍 NOT RUN。
 package com.galaxydual.plus
 
 import android.app.AlertDialog
