@@ -316,7 +316,16 @@ evict_gradle_modules_cache() {
       return 1
     fi
   elif [ -n "${CI_RETRY_GUARD_GRADLE_USER_HOME:-}" ]; then
-    # (3) Guard-env opt-in (never sourced from wrapped assignments).
+    # (3) Guard-env opt-in (never sourced from wrapped assignments). The
+    # opt-in is a guard-side assertion; wrapped Gradle ignores that var and
+    # would fall back to user.home/.gradle — so a guard-env inherited
+    # GRADLE_OPTS/JAVA_TOOL_OPTIONS/JDK_JAVA_OPTIONS/_JAVA_OPTIONS carrying
+    # `user.home` redirects the real home away from the assertion: UNKNOWN.
+    case "${GRADLE_OPTS:-} ${JAVA_TOOL_OPTIONS:-} ${JDK_JAVA_OPTIONS:-} ${_JAVA_OPTIONS:-}" in
+      *user.home*)
+        echo "::warning::$LABEL skipping Gradle modules cache eviction: effective Gradle environment cannot be determined"
+        return 1 ;;
+    esac
     gradle_home="$CI_RETRY_GUARD_GRADLE_USER_HOME"
   else
     # (4) No explicit source anywhere.
