@@ -210,6 +210,21 @@ android {
     }
 }
 
+// BackupRulesStructureTest reads these src/main files directly at runtime;
+// without declaring them, XML/strings-only changes can leave
+// testDebugUnitTest UP-TO-DATE/FROM-CACHE false-green. Scope is
+// intentionally only these five files (other source-reading tests are a
+// separate follow-up).
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    inputs.files(
+        file("src/main/AndroidManifest.xml"),
+        file("src/main/res/xml/data_extraction_rules.xml"),
+        file("src/main/res/xml/backup_rules.xml"),
+        file("src/main/res/values/strings.xml"),
+        file("src/main/res/values-b+zh+Hant/strings.xml"),
+    )
+}
+
 // App depends on core for privilege routing and parsing.
 dependencies {
     implementation(project(":core"))

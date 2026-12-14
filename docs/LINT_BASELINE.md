@@ -125,7 +125,7 @@
 ## 備份規則交叉引用
 
 備份 XML 以結構 fail-closed 並由 `BackupRulesStructureTest` 釘選（見兩份 backup
-XML 檔頭註解）；當 `targetSdk` 達到 Android 16 QPR2（API 36.1）時，須重新評估是否新增 `<cross-platform-transfer>`（並同步更新兩區段釘選測試）。
+XML 檔頭註解）；新 OS 發布、新增跨平台轉移需求或 `targetSdk` 更新時，須重新評估是否新增 `<cross-platform-transfer>`（Android 16 QPR2 起可設定、需 iOS bundleId／teamId 等參數，官方未以 `targetSdk≥36.1` 為該模式條件）；現階段無對應 iOS app／未配置此模式，不新增第三區段，並同步更新釘選測試（如新增）。
 
 ## PrivateApi suppression
 

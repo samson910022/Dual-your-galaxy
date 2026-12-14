@@ -16,9 +16,12 @@
 
   targetSdk 31+ 時 fullBackupContent 對 D2D 被忽略，故此處 device-transfer
   區段是 D2D 路徑的權威規則；API <=30 讀 @xml/backup_rules (fullBackupContent)。
-  Android 16 QPR2+ 的 cross-platform-transfer 目前未納入 (targetSdk=34)，
-  日後提高 targetSdk 時必須重新評估並補上對應區段。本檔刻意只保留
-  cloud-backup 與 device-transfer 兩節，不新增 cross-platform-transfer。
+  Android 16 QPR2 起官方另提供 cross-platform-transfer 模式（須指定
+  platform="ios" 及 bundleId／teamId 等參數；官方該模式段落未以 targetSdk
+  達特定版本為適用條件）。本 app 目前無對應 iOS app、未配置該模式，刻意只保留
+  cloud-backup 與 device-transfer 兩節。新 OS 發布、新增跨平台轉移需求或日後
+  targetSdk 更新時，須重新評估是否新增 cross-platform-transfer 區段並同步
+  更新釘選測試。
 -->
 <data-extraction-rules>
     <cloud-backup>
