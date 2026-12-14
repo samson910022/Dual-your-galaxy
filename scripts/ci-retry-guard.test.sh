@@ -67,7 +67,10 @@ set -u
 
 # Ambient disinfection: the guard-env opt-in must never leak from the outer
 # environment into a fixture; opt-in fixtures set it explicitly per case.
+# Same for the user.home-bearing JVM/Gradle option vars: fixtures that need
+# them set them explicitly on the guard invocation environment.
 unset CI_RETRY_GUARD_GRADLE_USER_HOME
+unset GRADLE_OPTS JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS
 
 cd "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -1823,6 +1826,35 @@ assert_not_contains "no still-failing" "$ROUT_LOG" 'verification still failing'
 assert_count "no error annotations" "$ROUT_LOG" '::error::' 0
 assert_exists "final sentinel present" "$RCASE_DIR/gradle-home/caches/modules-2/corrupt-sentinel"
 finish_fixture 'R2-2 transient-rearm-persistent max5 (rc1 inv5, never evicted)'
+
+# --- Final P3: guard-env user.home vars must not redirect the opt-in source --
+new_case
+seed_sentinel "$RCASE_DIR/opt-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/evil/.gradle/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  JAVA_TOOL_OPTIONS="-Duser.home=$RCASE_DIR/evil" CI_RETRY_GUARD_GRADLE_USER_HOME="$RCASE_DIR/opt-guh" \
+  env -u GRADLE_USER_HOME bash "$GUARD" 3 0 "test r2 optin userhome" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_exists "opt-in sentinel intact" "$RCASE_DIR/opt-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "evil sentinel intact" "$RCASE_DIR/evil/.gradle/caches/modules-2/corrupt-sentinel"
+assert_contains "cannot be determined" "$ROUT_LOG" '::warning::test r2 optin userhome skipping Gradle modules cache eviction: effective Gradle environment cannot be determined'
+finish_fixture 'final-P3 opt-in + guard-env JAVA_TOOL_OPTIONS user.home: all intact + UNKNOWN'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/opt-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/evil/.gradle/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" JAVA_TOOL_OPTIONS="-Duser.home=$RCASE_DIR/evil" CI_RETRY_GUARD_GRADLE_USER_HOME="$RCASE_DIR/opt-guh" \
+  bash "$GUARD" 3 0 "test r2 guh beats userhome" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "guard sentinel evicted (explicit GUH beats user.home)" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "opt-in sentinel intact" "$RCASE_DIR/opt-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "evil sentinel intact" "$RCASE_DIR/evil/.gradle/caches/modules-2/corrupt-sentinel"
+assert_not_contains "no cannot-be-determined warning" "$ROUT_LOG" 'cannot be determined'
+finish_fixture 'final-P3 control guard GUH=A + user.home env + opt-in=B: A evicted, no UNKNOWN'
 
 # --- Phase2 (9): label / digit caps / usage sanitize / matched-line % ----------
 for bad_label in 'bad%label' 'a::b' ' ::error::x'; do
