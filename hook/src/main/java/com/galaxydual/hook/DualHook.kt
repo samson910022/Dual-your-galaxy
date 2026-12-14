@@ -1669,7 +1669,13 @@ class DualHook : XposedModule() {
                 BbcInjector.BBC_PM_GET_POSSIBLE_METHOD,
                 android.content.Context::class.java,
             )
-            val callers = BbcInjector.resolveCallers(classLoader, ::logi)
+            // DAUtility remains in discovery inventory but is intentionally excluded
+            // from production deopt until runtime counter evidence exists (Stage A boundary).
+            val callers = BbcInjector.resolveCallers(
+                classLoader,
+                ::logi,
+                BbcInjector.BBC_PRODUCTION_DEOPT_SPECS,
+            )
             if (HookInstaller.installWithCallers(
                     method,
                     BbcInjector.BBC_HOOK_ID,

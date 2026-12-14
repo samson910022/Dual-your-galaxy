@@ -67,10 +67,23 @@ internal object BbcInjector {
     // DAUtility#getWhiteListPkgs(boolean), the second direct static caller.
     // A static invoke edge does NOT prove ART inlined the callee; whether
     // caller-deopt matters at runtime still needs the counter experiment.
+    //
+    // DISCOVERY-ONLY inventory: passed explicitly by tests/discovery callers to
+    // keep static-evidence visibility. NOT the production deopt set.
     internal val BBC_CALLER_SPECS: List<CallerSpec> = listOf(
         CallerSpec(DUAL_APP_ACTIVITY_CLASS, CALLER_GET_AVAILABLE),
         CallerSpec(DUAL_APP_ACTIVITY_CLASS, CALLER_UPDATE_LIST),
         CallerSpec(DA_UTILITY_CLASS, CALLER_GET_WHITE_LIST_PKGS, listOf(java.lang.Boolean.TYPE)),
+    )
+
+    // Production deopt candidates actually wired into installWithCallers.
+    // ONLY the two original DualAppActivity zero-arg specs are deoptimized in
+    // production; DAUtility#getWhiteListPkgs(boolean) remains in
+    // BBC_CALLER_SPECS as discovery-only (Stage A static evidence) until
+    // per-ROM runtime counter evidence proves deopt is needed/safe to promote.
+    internal val BBC_PRODUCTION_DEOPT_SPECS: List<CallerSpec> = listOf(
+        CallerSpec(DUAL_APP_ACTIVITY_CLASS, CALLER_GET_AVAILABLE),
+        CallerSpec(DUAL_APP_ACTIVITY_CLASS, CALLER_UPDATE_LIST),
     )
 
     internal const val BBC_HOOK_ID = "galaxydual:bbc:getPossibleDualAppPackages"
@@ -362,21 +375,36 @@ internal object BbcInjector {
         }
     }
 
-    // Resolve the caller Executables (best-effort; may be empty). Never throws.
-    // Each BBC_CALLER_SPECS entry is resolved independently (class load +
-    // getDeclaredMethod with its exact parameter types, e.g. Boolean.TYPE
-    // for DAUtility#getWhiteListPkgs); any failure logs "not found; skipped"
-    // and moves on, so one missing class/method never blocks the others and
-    // the caller list simply falls back toward callee-only deopt.
-    internal fun resolveCallers(classLoader: ClassLoader, log: (String) -> Unit): List<Executable?> {
+    // Resolve caller Executables (best-effort; may be empty). Never throws and
+    // isolates each spec: a missing class/method, a bad specs iterator, or a
+    // throwing logger must not escape and must not block later specs. This
+    // preserves the legacy callee-only fallback (empty/partial list) rather
+    // than aborting install.
+    //
+    // Callers must pass [specs] explicitly: production uses
+    // BBC_PRODUCTION_DEOPT_SPECS (runtime-evidenced deopt targets only);
+    // discovery/tests pass BBC_CALLER_SPECS (full static inventory).
+    internal fun resolveCallers(
+        classLoader: ClassLoader,
+        log: (String) -> Unit,
+        specs: List<CallerSpec>,
+    ): List<Executable?> {
         val callers = ArrayList<Executable?>()
-        for (spec in BBC_CALLER_SPECS) {
-            try {
-                val cls = classLoader.loadClass(spec.className)
-                callers.add(cls.getDeclaredMethod(spec.methodName, *spec.parameterTypes.toTypedArray()))
-            } catch (_: Throwable) {
-                log("BBC-SPIKE caller: ${spec.className}#${spec.methodName} not found; skipped")
+        try {
+            for (spec in specs) {
+                try {
+                    val cls = classLoader.loadClass(spec.className)
+                    callers.add(cls.getDeclaredMethod(spec.methodName, *spec.parameterTypes.toTypedArray()))
+                } catch (_: Throwable) {
+                    try {
+                        log("BBC-SPIKE caller: ${spec.className}#${spec.methodName} not found; skipped")
+                    } catch (_: Throwable) {
+                        // Logging must not escape or block resolution of later specs.
+                    }
+                }
             }
+        } catch (_: Throwable) {
+            // Outer guard: bad iterator/specs must not escape (never-throw contract).
         }
         return callers
     }
