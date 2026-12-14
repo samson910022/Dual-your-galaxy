@@ -5,7 +5,7 @@
 > 全部自創 MIT 程式碼，僅思路參考第三方（見 `docs/CREDITS.md`），無抄襲 OnePlus / GPL hook 碼。
 > 本文件所述 log 均為 best-effort：記錄可能失敗或不可取得，缺少日誌不等於事件未發生。
 
-> **版本範圍註記（2026-12-11 補錄）**：本文多處「本版本（beta.3）」係 beta.3（annotated tag → `fc579de3`）當時的錨點，僅描述該版的歷史狀態；現行 beta.4（commit `44aef0bc`，versionCode 5）同為 **experimental／DEVICE-UNVERIFIED**，尚無版本綁定的正向實機證據，beta.3 的 run／provenance 數字不得當作 beta.4 的驗收（beta.4 provenance 見 `docs/ACCEPTANCE.md` §1.3）。本文其餘 experimental／UNMEASURED／opt-out 非防護用語，對 beta.4 同樣成立。(English Summary references to beta.3 below are beta.3-scoped historical anchors; beta.4 is likewise experimental / not device-verified on this version **(beta.4)**.)
+> **版本範圍註記（2026-12-11 補錄；2026-12-15 修訂英文錨）**：本文多處「本版本（beta.3）」係 beta.3（annotated tag → `fc579de3`）當時的錨點，僅描述該版的歷史狀態；現行 beta.4（commit `44aef0bc`，versionCode 5）同為 **experimental／DEVICE-UNVERIFIED**，尚無版本綁定的正向實機證據，beta.3 的 run／provenance 數字不得當作 beta.4 的驗收（beta.4 provenance 見 `docs/ACCEPTANCE.md` §1.3）。本文其餘 experimental／UNMEASURED／opt-out 非防護用語，對 beta.4 同樣成立。(English Summary current-version references below are anchored to beta.4; beta.4 is likewise experimental / not device-verified on this version **(beta.4)**.)
 
 ## 1. Hook 原理
 
@@ -394,7 +394,7 @@ JVM 單元測試全綠（`testDebugUnitTest`）**不構成開啟 `NON_EMPTY_POLI
 >
 > ① **11-17 歷史授權（pre-unification 舊閘）**：owner 依 11-17 兩裝置證據授權 BBC 清單注入效應（commit `71920f95`）；**該 commit 的常數是 `NON_EMPTY_POLICY_EFFECTIVE_GATE: Boolean = true`（舊閘）；當時尚未有 `BBC_AVAILABLE_APPS_INJECTION` 常數，不得把現行 BBC 專用開關直接歸給此 commit**。BBC 效應開關到 unified tree 才拆分命名（見 ②／TAB7 Addendum B）。raw log 私有、本 PR 未獨立稽核（E-17-P-S23-BBC1–BBC5／E-17-P-S7-LIST）。
 > ② **11-18 unified build**：僅 BBC1–BBC3 reader 接線部分重驗正向紀錄；BBC4／BBC5 UNVERIFIED、BBC6 破壞性 fail；共享 `dual_policy/extra_whitelist_packages`→`EffectivePolicyCache` 輪詢讀者，**不構成全項目重驗**（E-18-U-S23-BBC1–BBC6）。效應面拆為 BBC-only `BBC_AVAILABLE_APPS_INJECTION=true`、Stage-1 `NON_EMPTY_POLICY_EFFECTIVE_GATE` 重新封緘 `false`（TAB7 Addendum B）。
-> ③ **beta.3／PR #90 後續 source（2026-11-24）**：BBC effect experimental／本版本未實機驗證、無 tested-byte provenance（E-B3-HEAD；詳 `docs/ACCEPTANCE.md` §1／§6.0）；PR #90 commits 的 JVM／CI 驗證不構成裝置驗收，opt-in／consent 語意見 §1.4。現行 beta.4（docs/ACCEPTANCE.md §1.3／`44aef0bc`）同為 experimental／未實機驗證、無 tested-byte provenance（見 E-B4-RELEASE）。
+> ③ **beta.3／PR #90 後續 source（2026-11-24）**：BBC effect experimental／本版本未實機驗證、無 tested-byte provenance（E-B3-HEAD；詳 `docs/ACCEPTANCE.md` §1／§6.0）；PR #90 commits 的 JVM／CI 驗證不構成裝置驗收，opt-in／consent 語意見 §1.4。現行 beta.4（`docs/ACCEPTANCE.md` §1.3／`44aef0bc`）同為 experimental／未實機驗證、無 tested-byte provenance（見 E-B4-RELEASE）。
 > ④ **round-7b 維護者決策**：M1/M2 為合併門檻、P0 以 experimental limitation 接受揭露、H01–H04/#75 為 follow-ups——**不是安全宣稱、不重啟 P0 為合併門檻**。
 >
 > **unified/current Stage-1 閘** `NON_EMPTY_POLICY_EFFECTIVE_GATE` **自 11-18 重新封緘 `false` 後未曾翻轉、維持封緘 `false`**（beta.3 當時與現行 beta.4 同此）；11-17 pre-unification 舊閘（commit `71920f95`）曾為 `true`，與 unified/current Stage-1 不是同一閘，不得據以宣稱『未曾翻轉』。
