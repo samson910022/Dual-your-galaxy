@@ -69,7 +69,7 @@ hook -> XposedModule (DualHook, apiVersion 102)
 ## 需求 (Requirements)
 
 - Android 10+，建議三星 One UI 4.0+，`compileSdk 34`。
-- Kotlin 2.x，AGP 8.x，JDK 17。
+- Kotlin 2.x，AGP 8.x，JDK 17（建置需求；CI 以 Temurin 17 為準）。Gradle 8.7 執行支援上限為 Java 21：以 JDK 25 執行會在 configuration 階段失敗（`./gradlew --version` 雖能顯示版本，不代表可建置）。
 - 可選：LSPosed（NoOp 佔位＋marker 顯示，永不授權）、Shizuku v13+（通道；低於 v13 無 Context 構造 → -1 → EXEC 一律拒絕，本 App 綁定前明確拒絕）。
 
 ## 快速開始 (Quick Start)
@@ -89,11 +89,12 @@ hook -> XposedModule (DualHook, apiVersion 102)
 # ⚠️ 安裝／升級警告見本節上方；一般安裝請用已簽章 app-release.apk，本指令為選配 debug／歷史復現
 git clone https://github.com/samson910022/Dual-your-galaxy.git
 cd Dual-your-galaxy
+# 需要 JDK 17（CI 為 Temurin 17；JDK 25 會在 configuration 階段失敗，見上方 Requirements）
 ./gradlew assembleDebug   # Gradle 8.7 由已提交 wrapper 固定，見 gradle/wrapper/README.md
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
-> 注意：自建 debug APK 的 applicationId 為 `io.github.samson910022.galaxydualplus.debug`，與 `module.prop` 的 id `io.github.samson910022.galaxydualplus` 不一致（**已知限制，如實揭露**：LSPosed 以 module id 辨識模組，debug 包不保證被正確載入）；一般使用請用上方 signed release。本倉庫已提交完整 Gradle wrapper（固定 8.7），CI 與本機一律使用 `./gradlew`；CI 另以 `gradle/actions/setup-gradle` 提供快取，無需自行安裝 Gradle。
+> 注意：自建 debug APK 的 applicationId 為 `io.github.samson910022.galaxydualplus.debug`，與 `module.prop` 的 id `io.github.samson910022.galaxydualplus` 不一致（**已知限制，如實揭露**：LSPosed 以 module id 辨識模組，debug 包不保證被正確載入）；一般使用請用上方 signed release。本倉庫已提交完整 Gradle wrapper（Gradle 發行版固定 8.7），CI 與本機一律使用 `./gradlew`；CI 另以 `gradle/actions/setup-gradle` 提供快取，無需自行安裝 Gradle。
 
 ## 提權路由 (Privilege Routing) — `core` 純函數 [已支援]＋App 真通道已接線（ROOT／SHIZUKU 已授權一鍵已抽驗 [S24 已驗證]，其餘 [待實機驗證]）
 
