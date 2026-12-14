@@ -591,4 +591,38 @@ class BbcPreactivationPrefsTest {
         assertEquals(failClosed, readBbcPreactivationPrefs(FlippingLongView()))
         assertFalse(readBbcCoherentPrefs(FlippingLongView()).coherent)
     }
+
+    // Mirror of FlippingLongView for the GRANTED epoch only: flips between the
+    // two coherent double-reads while consentEpoch stays absent (0).
+    private class FlippingGrantedLongView : BbcPreactivationPrefsView {
+        private var grantedEpochCalls = 0
+
+        override fun contains(key: String): Boolean = key in setOf(
+            PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN,
+            PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH,
+            PolicySource.POLICY_KEY_EXTRA_PACKAGES,
+            PolicySource.POLICY_KEY_EXTRA_VERSION,
+        )
+
+        override fun getBoolean(key: String, defValue: Boolean): Boolean =
+            if (key == PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN) true else defValue
+
+        override fun getString(key: String): String? = null
+        override fun getStringSet(key: String): Set<String>? = setOf("com.example.pkg")
+
+        override fun getLong(key: String, defValue: Long): Long = when (key) {
+            PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH -> {
+                grantedEpochCalls++
+                grantedEpochCalls.toLong()
+            }
+            PolicySource.POLICY_KEY_EXTRA_VERSION -> 1L
+            else -> defValue
+        }
+    }
+
+    @Test
+    fun mutatingGrantedEpochBetweenCoherentReadsFailsWholeSnapshot() {
+        assertEquals(failClosed, readBbcPreactivationPrefs(FlippingGrantedLongView()))
+        assertFalse(readBbcCoherentPrefs(FlippingGrantedLongView()).coherent)
+    }
 }

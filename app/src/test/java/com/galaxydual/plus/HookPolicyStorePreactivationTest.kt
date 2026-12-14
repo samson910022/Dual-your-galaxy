@@ -45,6 +45,8 @@ class HookPolicyStorePreactivationTest {
          */
         var flushOnFailedCommit = true
         var booleanReadThrows = false
+        /** Copy-obtain failure: getAll() throws, so NO single prefs copy exists. */
+        var allThrows = false
         // Throwing-prefs mode for the PR3 epoch getLong (mirrors booleanReadThrows).
         var longReadThrows = false
         var longReadThrowsCancellation = false
@@ -53,7 +55,10 @@ class HookPolicyStorePreactivationTest {
         var clearCalls = 0
             private set
 
-        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+        override fun getAll(): MutableMap<String, *> {
+            if (allThrows) throw RuntimeException("getAll copy failed")
+            return LinkedHashMap(data)
+        }
         override fun getString(key: String?, defValue: String?): String? =
             if (data[key] is String) data[key] as String else defValue
         override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? {
@@ -820,6 +825,8 @@ class HookPolicyStorePreactivationTest {
         assertEquals(5L, snapshot.consentEpoch)
         assertEquals(2L, snapshot.grantedConsentEpoch)
         assertEquals(BbcOptInValue.TRUE, snapshot.optIn)
+        assertFalse("a coherent snapshot carries no corruption evidence",
+            snapshot.definiteCorruption)
     }
 
     @Test
@@ -834,6 +841,8 @@ class HookPolicyStorePreactivationTest {
         assertEquals(BbcOptInValue.UNAVAILABLE, snapshot.optIn)
         assertEquals(0L, snapshot.consentEpoch)
         assertEquals(0L, snapshot.grantedConsentEpoch)
+        assertTrue("a wrong-type current epoch from an obtained copy is definite corruption",
+            snapshot.definiteCorruption)
     }
 
     @Test
@@ -845,6 +854,8 @@ class HookPolicyStorePreactivationTest {
         val negSnap = remoteHookPolicyStore { negative }.readBbcConsentAuthoritative()
         assertFalse("a negative epoch is corrupt, never a gate input", negSnap.coherent)
         assertEquals(BbcOptInValue.UNAVAILABLE, negSnap.optIn)
+        assertTrue("a negative epoch from an obtained copy is definite corruption",
+            negSnap.definiteCorruption)
 
         val presentNull = OptinPrefs()
         presentNull.data[OPTIN_KEY] = true
@@ -852,6 +863,73 @@ class HookPolicyStorePreactivationTest {
         val nullSnap = remoteHookPolicyStore { presentNull }.readBbcConsentAuthoritative()
         assertFalse("a present-null epoch is corrupt, never absent", nullSnap.coherent)
         assertEquals(BbcOptInValue.UNAVAILABLE, nullSnap.optIn)
+        assertTrue("a present-null epoch from an obtained copy is definite corruption",
+            nullSnap.definiteCorruption)
+    }
+
+    @Test
+    fun durableReadGrantedEpochWrongTypeAlone_definiteCorruption() {
+        // Current epoch valid (3), granted epoch alone wrong-typed: the copy
+        // WAS obtained, so this is definite corruption, not a transient failure.
+        val prefs = OptinPrefs()
+        prefs.data[OPTIN_KEY] = true
+        prefs.data[EPOCH_KEY] = 3L
+        prefs.data[GRANTED_EPOCH_KEY] = "x"
+        val snapshot = remoteHookPolicyStore { prefs }.readBbcConsentAuthoritative()
+        assertFalse(snapshot.coherent)
+        assertEquals(BbcOptInValue.UNAVAILABLE, snapshot.optIn)
+        assertEquals(BbcRuntimePrefValue.UNAVAILABLE, snapshot.runtime)
+        assertTrue("granted wrong-type alone is definite corruption",
+            snapshot.definiteCorruption)
+    }
+
+    @Test
+    fun durableReadGrantedEpochNegativeAlone_definiteCorruption() {
+        val prefs = OptinPrefs()
+        prefs.data[OPTIN_KEY] = true
+        prefs.data[EPOCH_KEY] = 3L
+        prefs.data[GRANTED_EPOCH_KEY] = -2L
+        val snapshot = remoteHookPolicyStore { prefs }.readBbcConsentAuthoritative()
+        assertFalse(snapshot.coherent)
+        assertEquals(BbcOptInValue.UNAVAILABLE, snapshot.optIn)
+        assertTrue("granted negative alone is definite corruption",
+            snapshot.definiteCorruption)
+    }
+
+    @Test
+    fun durableReadCopyFailure_notDefiniteCorruption() {
+        // No single prefs copy was obtained (getAll throws / prefs null), so
+        // there is no evidence of corruption: a transient transport failure.
+        val throwing = OptinPrefs()
+        throwing.data[OPTIN_KEY] = true
+        throwing.allThrows = true
+        val copySnap = remoteHookPolicyStore { throwing }.readBbcConsentAuthoritative()
+        assertFalse(copySnap.coherent)
+        assertEquals(BbcOptInValue.UNAVAILABLE, copySnap.optIn)
+        assertFalse("a copy-obtain failure must not claim definite corruption",
+            copySnap.definiteCorruption)
+
+        val nullSnap = remoteHookPolicyStore { null }.readBbcConsentAuthoritative()
+        assertFalse(nullSnap.coherent)
+        assertEquals(BbcOptInValue.UNAVAILABLE, nullSnap.optIn)
+        assertFalse("an absent prefs instance must not claim definite corruption",
+            nullSnap.definiteCorruption)
+    }
+
+    @Test
+    fun durableReadWrongTypeOptInObtainedCopy_notDefiniteCorruption() {
+        // P2: copy WAS obtained but the failure is a non-epoch key (wrong-typed
+        // optIn; epochs valid) — transient masking, NOT definite corruption.
+        val prefs = OptinPrefs()
+        prefs.data[OPTIN_KEY] = "not-a-boolean"
+        prefs.data[EPOCH_KEY] = 3L
+        prefs.data[GRANTED_EPOCH_KEY] = 3L
+        val snapshot = remoteHookPolicyStore { prefs }.readBbcConsentAuthoritative()
+        assertFalse(snapshot.coherent)
+        assertEquals(BbcOptInValue.UNAVAILABLE, snapshot.optIn)
+        assertEquals(BbcRuntimePrefValue.UNAVAILABLE, snapshot.runtime)
+        assertFalse("a non-epoch failure in an obtained copy must not claim definite corruption",
+            snapshot.definiteCorruption)
     }
 
     @Test

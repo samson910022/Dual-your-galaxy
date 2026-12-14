@@ -1996,6 +1996,8 @@ fun remoteHookPolicyStore(
                     BbcConsentDurableSnapshot.failClosed()
                 } else {
                     var failed = false
+                    // Set only by longKey below: copy obtained, epoch corrupt.
+                    var epochCorrupt = false
 
                     fun booleanKey(key: String): Boolean? {
                         if (!copy.containsKey(key)) return null // definite ABSENT
@@ -2029,6 +2031,7 @@ fun remoteHookPolicyStore(
                         val value = copy[key]
                         if (value !is Long || value < 0L) {
                             failed = true // present corrupt epoch => fail closed
+                            epochCorrupt = true // definite corruption (copy WAS obtained)
                             return 0L
                         }
                         return value
@@ -2112,7 +2115,12 @@ fun remoteHookPolicyStore(
                     }
 
                     if (failed) {
-                        BbcConsentDurableSnapshot.failClosed()
+                        // Epoch corruption in an obtained copy is definite
+                        // evidence; every other failure here (and the
+                        // copy-obtain failures above) stays transient.
+                        BbcConsentDurableSnapshot.failClosed().let {
+                            if (epochCorrupt) it.copy(definiteCorruption = true) else it
+                        }
                     } else {
                         BbcConsentDurableSnapshot(
                             optIn = when (optIn) {

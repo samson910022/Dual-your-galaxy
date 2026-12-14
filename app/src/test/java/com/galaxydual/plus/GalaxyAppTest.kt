@@ -296,6 +296,8 @@ class GalaxyAppTest {
         var throwCancellationOnCommit = false
         /** Pre-editor getLong failure on the epoch key (no commit entered). */
         var throwOnEpochGetLong = false
+        /** Test-only hook at commit entry; lets a rebind land mid-commit. */
+        var beforeCommit: (() -> Unit)? = null
         val commits = Collections.synchronizedList(mutableListOf<Set<String>>())
 
         override fun getAll(): MutableMap<String, *> = LinkedHashMap(local)
@@ -332,6 +334,7 @@ class GalaxyAppTest {
             }
             override fun clear(): SharedPreferences.Editor { pending.clear(); return this }
             override fun commit(): Boolean {
+                beforeCommit?.invoke()
                 commits.add(pending.keys.toSet())
                 local.putAll(pending) // optimistic local write happens either way
                 if (throwCancellationOnCommit) throw CancellationException("interrupted mid-commit")
@@ -1608,6 +1611,111 @@ class GalaxyAppTest {
             val coldRead = remoteHookPolicyStore { coldPrefs }.readBbcConsentAuthoritative()
             assertFalse("the durable marker stays clear across the cold start",
                 coldRead.enablePending == true)
+        } finally {
+            prefs1.beforeCommit = null
+            scope.cancel()
+            scopeField.set(app, previousScope)
+            coordinatorField.set(app, previousCoordinator)
+            app.bbcClassificationPrefsProvider = { null }
+            clearPendingBbcClassification()
+            resetRemotePoisonForTests()
+        }
+    }
+
+    /**
+     * Phase 3 epoch pin on the rebind-mid-OFF retry (DualPrefs clone of
+     * [userOffRebindDuringCommit_retriesOnNewSession_coldResyncStaysOff]):
+     * the retried OFF must increment the consent epoch exactly once on the
+     * NEW prefs instance's durable map, in a commit whose key-set carries
+     * the epoch key, so a cold resync reads a revoked (1, 0) pair.
+     */
+    @Test
+    fun userOffRebindDuringCommit_retryIncrementsEpochOnceOnNewPrefsDurable() {
+        val dispatcher = GateDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val scopeField = GalaxyApp::class.java.declaredFields
+            .first { it.name.startsWith("bbcClassificationScope") }
+        scopeField.isAccessible = true
+        val previousScope = scopeField.get(app)
+        scopeField.set(app, lazy { scope })
+
+        val scheduler = TestCoroutineScheduler()
+        val coordinatorDispatcher = StandardTestDispatcher(scheduler)
+        val coordinatorScope = CoroutineScope(SupervisorJob() + coordinatorDispatcher)
+        val coordinator = app.buildBbcToggleCoordinator(coordinatorScope, coordinatorDispatcher)
+        val coordinatorField = GalaxyApp::class.java.declaredFields
+            .first { it.name.startsWith("bbcToggleCoordinator") }
+        coordinatorField.isAccessible = true
+        val previousCoordinator = coordinatorField.get(app)
+        coordinatorField.set(app, lazy { coordinator })
+        clearPendingBbcClassification()
+        resetRemotePoisonForTests()
+
+        val optinKey = PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN
+        val classKey = PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION
+        val runtimeKey = PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED
+        val pendingKey = BBC_ENABLE_PENDING_PREF_KEY
+        val epochKey = PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH
+        val grantedEpochKey = PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH
+        val durable = linkedMapOf<String, Any>(
+            optinKey to true,
+            pendingKey to true,
+            runtimeKey to false,
+            classKey to PolicySource.INSTALL_CLASSIFICATION_NEW_GENERATION_NOT_CONSENTED,
+            epochKey to 0L,
+            grantedEpochKey to 0L,
+        )
+        val prefs1 = DualPrefs(durable)
+        val prefs2 = DualPrefs(durable)
+        var currentPrefs: SharedPreferences = prefs1
+        app.bbcClassificationPrefsProvider = { currentPrefs }
+        val holder = app.bbcActivationConsentHolder
+        val service1 = createFakeXposedService()
+        val service2 = createFakeXposedService()
+        val service3 = createFakeXposedService()
+        try {
+            app.onServiceBind(service1)
+            assertEquals(1L, holder.currentGeneration())
+
+            prefs1.beforeCommit = {
+                currentPrefs = prefs2
+                app.onServiceBind(service2)
+            }
+            assertEquals(BbcWorkEnqueue.Accepted,
+                coordinator.submit(holder.nextIntentSequence(), false, onResult = {}))
+            scheduler.advanceUntilIdle()
+
+            assertEquals("a rebind happened during the OFF commit", 2L, holder.currentGeneration())
+            assertEquals("the retry incremented the epoch exactly once on the NEW durable",
+                1L, prefs2.durable[epochKey])
+            assertEquals("the retry pins granted to next-1 on the NEW durable",
+                0L, prefs2.durable[grantedEpochKey])
+            assertEquals("exactly one epoch commit may land on the new prefs",
+                1, prefs2.commits.count { epochKey in it })
+            assertTrue("the new-prefs OFF commit key-set must carry the epoch key",
+                prefs2.commits.any { epochKey in it && grantedEpochKey in it && runtimeKey in it })
+
+            // Cold resync from what the daemon actually persisted on prefs2.
+            val coldPrefs = DualPrefs(prefs2.durable)
+            currentPrefs = coldPrefs
+            app.onServiceBind(service3)
+            assertEquals(3L, holder.currentGeneration())
+            dispatcher.drainQueued()
+            scheduler.advanceUntilIdle()
+            assertEquals("cold resync must not re-enable after a durable OFF",
+                false, coldPrefs.local[runtimeKey])
+            val coldRead = remoteHookPolicyStore { coldPrefs }.readBbcConsentAuthoritative()
+            assertTrue(coldRead.coherent)
+            assertEquals(1L, coldRead.consentEpoch)
+            assertEquals(0L, coldRead.grantedConsentEpoch)
+            assertFalse("the durable marker stays clear across the cold start",
+                coldRead.enablePending == true)
+            // P3 pin: the cold bind resync itself must have resolved the
+            // holder to NotGranted (epoch pair 1/0) with no live stamp.
+            assertEquals("cold resync must resolve NotGranted on the epoch mismatch",
+                BbcActivationConsentState.NotGranted, holder.currentState())
+            assertNull("cold resync must leave no authorization capture",
+                holder.captureOnAuthorization())
         } finally {
             prefs1.beforeCommit = null
             scope.cancel()

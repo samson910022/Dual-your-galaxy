@@ -172,6 +172,13 @@ data class BbcConsentDurableSnapshot(
      */
     val consentEpoch: Long = 0L,
     val grantedConsentEpoch: Long = 0L,
+    /**
+     * True only when the single prefs copy WAS obtained but an epoch key in
+     * it is corrupt (wrong type / present-null / negative): definite durable
+     * corruption, as opposed to a transient copy-obtain failure. `failClosed`
+     * keeps this false (no evidence).
+     */
+    val definiteCorruption: Boolean = false,
 ) {
     companion object {
         fun failClosed(): BbcConsentDurableSnapshot = BbcConsentDurableSnapshot(
@@ -184,6 +191,7 @@ data class BbcConsentDurableSnapshot(
             runtime = BbcRuntimePrefValue.UNAVAILABLE,
             consentEpoch = 0L,
             grantedConsentEpoch = 0L,
+            definiteCorruption = false,
         )
     }
 
@@ -199,6 +207,7 @@ data class BbcConsentDurableSnapshot(
             runtime = runtime,
             consentEpoch = consentEpoch,
             grantedConsentEpoch = grantedConsentEpoch,
+            definiteCorruption = definiteCorruption,
         )
 
     /**
@@ -220,6 +229,7 @@ data class BbcConsentDurableSnapshot(
             session = session,
             consentEpoch = consentEpoch,
             grantedConsentEpoch = grantedConsentEpoch,
+            definiteCorruption = definiteCorruption,
         )
 }
 
@@ -304,6 +314,8 @@ internal data class BbcConsentAuthoritativeRead(
      */
     val consentEpoch: Long = 0L,
     val grantedConsentEpoch: Long = 0L,
+    /** See [BbcConsentDurableSnapshot.definiteCorruption]. */
+    val definiteCorruption: Boolean = false,
 )
 
 /** Authorization-only seed for a freshly built UI. Never a final value. */
@@ -1026,7 +1038,10 @@ internal class BbcActivationConsentHolder(
      * (framework-free) reads keep the older generation-only rule.
      *
      * Decision order mirrors the read-only Hook gate: explicit opt-out wins
-     * over every legacy fallback, an unreadable snapshot authorizes nothing,
+     * over every legacy fallback, an unreadable snapshot authorizes nothing
+     * (a STAMPED definite-corruption read fences to
+     * [BbcActivationConsentState.Unknown] instead of keeping current state;
+     * an unstamped one keeps current state and installs no sessionless fence),
      * and legacy classification needs BOTH a confirmed generation and the
      * durable migration marker (for EVERY legacy classification, not only
      * PRE_UPGRADE_EXISTING). PR3 epoch: after the FALSE short-circuit, an
@@ -1074,6 +1089,23 @@ internal class BbcActivationConsentHolder(
             pendingRevokeSequence > effectiveGrantSequence()
         val next = when {
             fenceIsCurrent -> cur.state
+            // Precedence: fence > definite-corruption > coherent-keep > epoch.
+            // A corrupt epoch in an obtained copy is durable evidence, so a
+            // STAMPED definite read fences to Unknown (downstream
+            // becomesUnknown wiring) instead of keeping a possibly-revoked
+            // current authorization forever.
+            read.definiteCorruption && read.session != null ->
+                BbcActivationConsentState.Unknown
+            // F2: an UNSTAMPED definite read keeps current state and must NOT
+            // install a fence. A sessionless fence can never be lifted by
+            // stamped reads (generation alone never clears it), so it would
+            // fail closed forever across rebinds. Production definite reads
+            // are always stamped (GalaxyApp forSession); generation-only
+            // callers stay fail-closed-neutral here. Placing this before the
+            // coherent-keep / Granted branches also stops an unstamped
+            // coherent-definite TRUE read from ever reaching Granted (the
+            // !definiteCorruption guard on grantedFromThisRead stays too).
+            read.definiteCorruption -> cur.state
             // ALL-OR-NOTHING: any failed authoritative read masks the snapshot.
             !read.coherent || read.optIn == BbcOptInValue.UNAVAILABLE -> cur.state
             // Highest priority, exactly like bbcPreactivationGate's optIn == false.
@@ -1106,6 +1138,7 @@ internal class BbcActivationConsentHolder(
         // must never promote its accept-time attempt (second fence behind the
         // NotGranted resolution above, which already blocks the resync claim).
         val grantedFromThisRead = !fenceIsCurrent && read.coherent &&
+            !read.definiteCorruption &&
             read.optIn == BbcOptInValue.TRUE && epochMatch && !pendingRevokeActive
         // R5-04: promote the app-scoped GRANT ATTEMPT only when this FRESH,
         // coherent read verifies BOTH durable optin=true and the enable-pending
@@ -1136,6 +1169,29 @@ internal class BbcActivationConsentHolder(
             // unstamped reaffirmation simply preserves any existing stamp.
             if (grantedFromThisRead && read.session != null) {
                 fenced.set(cur.copy(authorizedSession = read.session))
+            } else if (
+                cur.state is BbcActivationConsentState.Unknown &&
+                read.definiteCorruption && !fenceIsCurrent && read.session != null &&
+                read.serviceGeneration >= cur.fenceGeneration
+            ) {
+                // F1: Unknown is a singleton, so a second stamped definite
+                // read from a genuinely different prefs instance lands here
+                // (next === cur.state) without ever re-attributing the fence.
+                // Rewrite fence ownership to THIS read instead of leaving it
+                // on the dead first prefs — otherwise a later read from that
+                // first instance would look like different-prefs evidence and
+                // could lift the fence. Mutually exclusive with the Granted
+                // stamp rewrite above (that requires !definiteCorruption).
+                // Monotonic guard: !fenceIsCurrent for a stamped read already
+                // implies a different prefs AND read.generation >
+                // fenceGeneration, but never move the fence backwards.
+                fenced.set(
+                    cur.copy(
+                        fenceGeneration = read.serviceGeneration,
+                        fenceSession = read.session,
+                        authorizedSession = null,
+                    ),
+                )
             }
             return
         }

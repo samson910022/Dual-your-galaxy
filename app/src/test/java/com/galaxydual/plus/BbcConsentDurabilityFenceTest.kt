@@ -1145,4 +1145,299 @@ class BbcConsentDurabilityFenceTest {
         assertEquals("control: a matching verified read promotes the attempt",
             matchedAttempt, matched.effectiveGrantSequence())
     }
+
+    // ---- Phase 3: definite epoch corruption vs transient copy failure ---------
+
+    /** A holder stamped Granted on [session] by a coherent matching TRUE read. */
+    private fun stampedGrantedHolder(session: BbcConsentSessionIdentity): BbcActivationConsentHolder {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(session.generation)
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = session.generation, optIn = BbcOptInValue.TRUE,
+                classification = null, migrated = null, legacyRuntimeEnabled = false,
+                consentEpoch = 1L, grantedConsentEpoch = 1L,
+                session = session,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+        assertSame(session, holder.captureOnAuthorization())
+        return holder
+    }
+
+    /**
+     * Production failClosed shape + definiteCorruption (the store obtained its
+     * single copy but an epoch key in it is corrupt). Unlike a transient copy
+     * failure, this is durable evidence: resolve() must drop Granted to the
+     * Unknown fence attributed to this read's session, not keep the stamp.
+     */
+    private fun definiteCorruptionRead(
+        generation: Long,
+        session: BbcConsentSessionIdentity?,
+    ) = BbcConsentAuthoritativeRead(
+        serviceGeneration = generation, optIn = BbcOptInValue.UNAVAILABLE,
+        classification = null, migrated = null, legacyRuntimeEnabled = null,
+        coherent = false, session = session, definiteCorruption = true,
+    )
+
+    @Test
+    fun definiteCorruptionGrantedSameSession_resolvesUnknownAndFencesSession() {
+        val session = BbcConsentSessionIdentity(1L, Any(), Any())
+        val holder = stampedGrantedHolder(session)
+
+        val corrupt = definiteCorruptionRead(1L, session)
+        holder.resolve(corrupt)
+
+        assertEquals("definite corruption must revoke Granted to Unknown",
+            BbcActivationConsentState.Unknown, holder.currentState())
+        assertNull("the authorization stamp must be dropped",
+            holder.captureOnAuthorization())
+        assertSame("the fence is owned by the corrupt read's session",
+            corrupt.session, holder.currentFenceSession())
+        assertEquals(1L, holder.currentFenceGeneration())
+        assertTrue(holder.currentState().requiresConsentFor(true))
+    }
+
+    @Test
+    fun plainIncoherentGranted_staysGranted() {
+        // Contrast pin: a fail-closed read with NO corruption evidence (copy
+        // obtain failure) keeps the current authorization untouched.
+        val session = BbcConsentSessionIdentity(1L, Any(), Any())
+        val holder = stampedGrantedHolder(session)
+
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.UNAVAILABLE,
+                classification = null, migrated = null, legacyRuntimeEnabled = null,
+                coherent = false, session = session, definiteCorruption = false,
+            ),
+        )
+
+        assertEquals("a transient incoherent read must not revoke Granted",
+            BbcActivationConsentState.Granted, holder.currentState())
+        assertSame(session, holder.captureOnAuthorization())
+    }
+
+    @Test
+    fun incoherentMismatchEpochGranted_staysGranted_coherentBeatsEpoch() {
+        // Precedence pin: fence > definite-corruption > coherent-keep > epoch.
+        // A plain incoherent read keeps current even when its epochs mismatch.
+        val session = BbcConsentSessionIdentity(1L, Any(), Any())
+        val holder = stampedGrantedHolder(session)
+
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.TRUE,
+                classification = null, migrated = null, legacyRuntimeEnabled = false,
+                coherent = false, session = session, definiteCorruption = false,
+                consentEpoch = 2L, grantedConsentEpoch = 1L,
+            ),
+        )
+
+        assertEquals("coherent-keep outranks the epoch gate",
+            BbcActivationConsentState.Granted, holder.currentState())
+        assertSame(session, holder.captureOnAuthorization())
+    }
+
+    @Test
+    fun definiteCorruptionFence_recoversGrantedFromDifferentPrefsMatchingRead() {
+        val session = BbcConsentSessionIdentity(1L, Any(), Any())
+        val holder = stampedGrantedHolder(session)
+        holder.resolve(definiteCorruptionRead(1L, session))
+        assertEquals(BbcActivationConsentState.Unknown, holder.currentState())
+
+        // Rebind: the fence survives the generation change.
+        holder.onServiceGenerationChanged(2L)
+        assertEquals(BbcActivationConsentState.Unknown, holder.currentState())
+        assertSame(session, holder.currentFenceSession())
+
+        // A genuinely different prefs instance with a coherent matching read
+        // lifts the fence by durable truth.
+        val fresh = BbcConsentSessionIdentity(2L, Any(), Any())
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 2L, optIn = BbcOptInValue.TRUE,
+                classification = null, migrated = null, legacyRuntimeEnabled = false,
+                consentEpoch = 3L, grantedConsentEpoch = 3L,
+                session = fresh,
+            ),
+        )
+        assertEquals("a different-prefs matching read recovers Granted",
+            BbcActivationConsentState.Granted, holder.currentState())
+        assertSame(fresh, holder.captureOnAuthorization())
+        assertNull(holder.currentFenceSession())
+        assertEquals(-1L, holder.currentFenceGeneration())
+    }
+
+    @Test
+    fun definiteCorruptionFence_liftedByDifferentPrefsMismatchRead_toNotGranted() {
+        val session = BbcConsentSessionIdentity(1L, Any(), Any())
+        val holder = stampedGrantedHolder(session)
+        holder.resolve(definiteCorruptionRead(1L, session))
+        assertEquals(BbcActivationConsentState.Unknown, holder.currentState())
+
+        holder.onServiceGenerationChanged(2L)
+        val fresh = BbcConsentSessionIdentity(2L, Any(), Any())
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 2L, optIn = BbcOptInValue.TRUE,
+                classification = null, migrated = null, legacyRuntimeEnabled = false,
+                consentEpoch = 2L, grantedConsentEpoch = 1L,
+                session = fresh,
+            ),
+        )
+        assertEquals("a different-prefs mismatch read lifts the fence to NotGranted",
+            BbcActivationConsentState.NotGranted, holder.currentState())
+        assertNull(holder.captureOnAuthorization())
+        assertNull("the fence is lifted, not retained", holder.currentFenceSession())
+        assertEquals(-1L, holder.currentFenceGeneration())
+    }
+
+    // ---- Phase 3 review F1/F2 + P1 ------------------------------------------
+
+    /**
+     * F1: a second STAMPED definite-corruption read from a genuinely different
+     * prefs instance must RE-ATTRIBUTE the already-Unknown fence to the new
+     * session/generation. Unknown is a singleton, so `next === cur.state`
+     * would otherwise early-return and leave the fence owned by the dead
+     * first prefs — a later same-prefs-as-first matching read could then
+     * wrongly be treated as different-prefs evidence and lift it.
+     */
+    @Test
+    fun definiteCorruptionFence_secondDefiniteDifferentPrefs_reattributesFence() {
+        val prefs1 = Any()
+        val prefs2 = Any()
+        val prefs3 = Any()
+        val s1 = BbcConsentSessionIdentity(1L, Any(), prefs1)
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        holder.resolve(definiteCorruptionRead(1L, s1))
+        assertEquals(BbcActivationConsentState.Unknown, holder.currentState())
+        assertSame(s1, holder.currentFenceSession())
+        assertEquals(1L, holder.currentFenceGeneration())
+
+        // Rebind to a different prefs instance; its own definite read must
+        // move the fence ownership to S2/gen2 (not stay on the dead S1).
+        holder.onServiceGenerationChanged(2L)
+        val s2 = BbcConsentSessionIdentity(2L, Any(), prefs2)
+        holder.resolve(definiteCorruptionRead(2L, s2))
+        assertEquals(BbcActivationConsentState.Unknown, holder.currentState())
+        assertSame("second definite read must re-attribute the fence",
+            s2, holder.currentFenceSession())
+        assertEquals(2L, holder.currentFenceGeneration())
+        assertNull(holder.captureOnAuthorization())
+
+        // Same-prefs-as-S2 coherent matching read: fenceIsCurrent (same prefs)
+        // — it must NOT lift the S2-owned fence.
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 2L, optIn = BbcOptInValue.TRUE,
+                classification = null, migrated = null, legacyRuntimeEnabled = false,
+                consentEpoch = 3L, grantedConsentEpoch = 3L, session = s2,
+            ),
+        )
+        assertEquals("same-prefs matching read must stay fenced",
+            BbcActivationConsentState.Unknown, holder.currentState())
+        assertNull(holder.captureOnAuthorization())
+        assertSame(s2, holder.currentFenceSession())
+        assertEquals(2L, holder.currentFenceGeneration())
+
+        // A genuinely different prefs instance at gen3 lifts it to Granted.
+        holder.onServiceGenerationChanged(3L)
+        val s3 = BbcConsentSessionIdentity(3L, Any(), prefs3)
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 3L, optIn = BbcOptInValue.TRUE,
+                classification = null, migrated = null, legacyRuntimeEnabled = false,
+                consentEpoch = 3L, grantedConsentEpoch = 3L, session = s3,
+            ),
+        )
+        assertEquals("different-prefs matching read recovers Granted",
+            BbcActivationConsentState.Granted, holder.currentState())
+        assertSame(s3, holder.captureOnAuthorization())
+        assertNull(holder.currentFenceSession())
+        assertEquals(-1L, holder.currentFenceGeneration())
+    }
+
+    /**
+     * F2: an UNSTAMPED definite read must keep current state WITHOUT
+     * installing a sessionless fence — such a fence can never be lifted by
+     * stamped production reads (generation alone never clears it), so
+     * generation-only callers stay fail-closed-neutral instead.
+     */
+    @Test
+    fun unstampedDefiniteCorruption_keepsInitializing_noSessionlessFence() {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        holder.resolve(definiteCorruptionRead(1L, null))
+        assertEquals("unstamped definite must stay neutral, not fence Unknown",
+            BbcActivationConsentState.Initializing, holder.currentState())
+        assertNull("no sessionless fence may be installed", holder.currentFenceSession())
+        assertEquals(-1L, holder.currentFenceGeneration())
+    }
+
+    @Test
+    fun unstampedDefiniteCorruption_grantedHolder_staysGrantedNoFence() {
+        val session = BbcConsentSessionIdentity(1L, Any(), Any())
+        val holder = stampedGrantedHolder(session)
+        holder.resolve(definiteCorruptionRead(1L, null))
+        assertEquals("unstamped definite must keep the current authorization",
+            BbcActivationConsentState.Granted, holder.currentState())
+        assertSame(session, holder.captureOnAuthorization())
+        assertNull(holder.currentFenceSession())
+        assertEquals(-1L, holder.currentFenceGeneration())
+    }
+
+    /**
+     * F2, coherent shape: the unstamped-definite keep-current branch must
+     * also block an otherwise-Granted coherent TRUE matching read carrying
+     * definiteCorruption — it must neither grant nor fence.
+     */
+    @Test
+    fun unstampedCoherentDefiniteTrueMatching_doesNotGrantOrFence() {
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.TRUE,
+                classification = null, migrated = null, legacyRuntimeEnabled = false,
+                coherent = true, session = null, definiteCorruption = true,
+                consentEpoch = 1L, grantedConsentEpoch = 1L, enablePending = true,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Initializing, holder.currentState())
+        assertNull(holder.currentFenceSession())
+        assertEquals(-1L, holder.currentFenceGeneration())
+        assertNull(holder.captureOnAuthorization())
+    }
+
+    /**
+     * P1: the `!definiteCorruption` guard on grantedFromThisRead. Clone of
+     * grantedFromThisRead_epochMismatch_doesNotPromoteGrantAttempt: a STAMPED
+     * coherent TRUE matching read that carries definiteCorruption resolves
+     * Unknown and must NOT promote the pending grant attempt.
+     */
+    @Test
+    fun grantedFromThisRead_definiteCorruption_doesNotPromoteGrantAttempt() {
+        val session = BbcConsentSessionIdentity(1L, Any(), Any())
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(1L)
+        val attempt = holder.startConsentIntent()
+        holder.notePendingEnable(attempt, 1L)
+        assertEquals(0L, holder.effectiveGrantSequence())
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 1L, optIn = BbcOptInValue.TRUE,
+                classification = null, migrated = null, legacyRuntimeEnabled = false,
+                coherent = true, enablePending = true, definiteCorruption = true,
+                consentEpoch = 1L, grantedConsentEpoch = 1L, session = session,
+            ),
+        )
+        assertEquals("stamped definite corruption fences to Unknown",
+            BbcActivationConsentState.Unknown, holder.currentState())
+        assertEquals("a definite read must never promote the grant attempt",
+            0L, holder.effectiveGrantSequence())
+        assertNull(holder.captureOnAuthorization())
+        assertSame(session, holder.currentFenceSession())
+    }
 }

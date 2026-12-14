@@ -3610,7 +3610,8 @@ class BbcActivationConsentStateMachineTest {
      * happens here). Only `intentSequence > pendingRevokeSequence` in
      * markConsentWriteOutcome stops the grant, routing it to the Unknown
      * fence instead: without H1a this settles Granted with
-     * confirmedGrantSequence==2, a cleared pending revoke and a live capture.
+     * confirmedGrantSequence==2 and a live capture (the pending revoke
+     * stays: the grants-block clear also requires intent>pending).
      */
     @Test
     fun grantIntentBelowPendingRevoke_neverGrantsKeepsConfirmedGrant() {
