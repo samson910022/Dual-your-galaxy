@@ -6,8 +6,26 @@
   不受 Play 該政策限制，故將 QueryAllPackagesPermission 降為 warning 而非移除權限。
   PR-7 P2 (#26) 已同步移除無呼叫鏈的 REQUEST_INSTALL_PACKAGES 與
   MANAGE_EXTERNAL_STORAGE（見 AndroidManifest 審計註解）。
-  注意：只降這一個 check，不做全域 abortOnError=false，也不加 baseline 掩蓋其他問題。
+  注意：僅此一個 check 降為 warning，且其本身已列入 app/lint-baseline.xml；
+  其他 check 不降級。baseline 的新增／更新規則見 docs/LINT_BASELINE.md。
 -->
 <lint>
     <issue id="QueryAllPackagesPermission" severity="warning" />
+
+    <!--
+      GradleDependency / AndroidGradlePluginVersion 為資訊性版本通知：其訊息內嵌
+      外部建議的新版號（如 "is available: 9.5.3"）。在 warningsAsErrors ＋
+      baseline 精確比對完整訊息（id＋message＋path）之下，僅外部 metadata 變動
+      就會使 baseline 對不齊、讓未改動的程式碼在 CI 失敗。故僅對版本目錄
+      （../gradle/libs.versions.toml）路徑 ignore 這兩個 check（detectors
+      在其他路徑仍啟用）；永不把此類通知加回 baseline，也絕不全域停用
+      （絕不 project-wide disable）。
+      治理規則見 docs/LINT_BASELINE.md。
+    -->
+    <issue id="AndroidGradlePluginVersion">
+        <ignore path="../gradle/libs.versions.toml" />
+    </issue>
+    <issue id="GradleDependency">
+        <ignore path="../gradle/libs.versions.toml" />
+    </issue>
 </lint>

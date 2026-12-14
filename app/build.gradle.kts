@@ -192,10 +192,18 @@ android {
         jvmTarget = "17"
     }
 
-    // Lint baseline (chore/lint-baseline): freeze pre-existing warnings in
-    // lint-baseline.xml; warningsAsErrors makes any NEW warning fail lint
-    // (AGP default lets warning-only issues pass — verified empirically).
-    // Do not set abortOnError=false.
+    // Lint baseline (chore/lint-baseline): the baseline freezes pre-existing
+    // findings; warningsAsErrors promotes every UNBASELINED finding to an
+    // error, so new findings AND findings whose message changed fail lint.
+    // Baseline matching is exact id+message(+path): version-catalog notices
+    // (messages embed externally recommended versions) are handled narrowly
+    // for :app in app/lint.xml only (core/hook currently produce none)
+    // -- see docs/LINT_BASELINE.md; never re-add them to
+    // a baseline or regenerate wholesale. On AGP 8.5.2, `lint` runs only the
+    // default (debug) variant (lintDebug incl. debugAndroidTest/debugUnitTest
+    // analyses); lintRelease is NOT covered. Do not set abortOnError=false,
+    // do not disable checks globally, and add no severity exceptions beyond
+    // the single QueryAllPackagesPermission one in app/lint.xml.
     lint {
         baseline = file("lint-baseline.xml")
         warningsAsErrors = true
