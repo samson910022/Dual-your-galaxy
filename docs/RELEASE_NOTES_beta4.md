@@ -1,5 +1,7 @@
 # Dual your Galaxy — v0.1.0-beta.4（同 id in-place 升級；實驗性 beta；含 BBC pre-activation opt-in breaking change）
 
+> **Post-release correction（2026-12-15，PR #94）**：本檔 repo 版已於標籤 `44aef0bc` 後修正 #69 措辭與最終 run 時態／provenance；標籤 source 與已發布 GitHub Release body 仍為原版，合併後由協調者同步至同一 Release（不重打 tag、不重發 APK、不更改 digest）。
+
 **定位：實驗性 beta。本版不是「P0 已解決」或「資料安全保證」版本；不承諾零資料遺失，也不承諾 Samsung 不刪除分身資料。**
 
 - 版本：`0.1.0-beta.4`（versionCode `5`）
@@ -31,7 +33,7 @@ opt-in 只校正「生效前取得同意」的時機，**不是**資料安全保
 
 - **PR #90（#80）：BBC pre-activation opt-in（見上方 breaking change）**——新安裝首次 ON 才取得同意、既有安裝經 owner App bind 分類＋一次性 migrated marker 遷移（未 `Confirmed` 即維持 OFF，草稿值不變）、明確 opt-out 仍最高優先、讀取失敗 fail-closed。
 - **PR #86：DEX `class_defs` 精確驗證**——release gate 改以 DEX `class_defs` 表實際定義驗證目標類別，不再以 descriptor 字串出現與否判定，避免僅有字串／type 參照的假陽性（no descriptor-string false positives）。此為 JVM／CI 閘門，非裝置驗證。
-- **PR #88：身分／選取 fence（#66／#68／#69／#70）**——listing 後 serial drift（#66）、同 id 新 serial 的選取重建（#68）、單筆 `VerifyUnknown`：已知 FRESH inventory 降為 STALE；若原本已是 UNKNOWN 則維持 UNKNOWN，不升級為 STALE（#69）、clear-selection 的 generation fence（#70）。
+- **PR #88：身分／選取 fence（#66／#68／#69／#70）**——listing 後 serial drift（#66）、同 id 新 serial 的選取重建（#68）、單筆 `VerifyUnknown`：FRESH inventory 降為 STALE；STALE 降為 UNKNOWN；UNKNOWN 維持 UNKNOWN（freshness；`queryTime` 依 `toStaleOrUnknown` 更新），不升級為 STALE（#69）、clear-selection 的 generation fence（#70）。
 - **PR #89：fail-closed 持久化／warning retry／consent 生命週期（#76／#77／#78／#81）**——`PolicyTxCoordinator` ticket fence、程序內 risk-ack 狀態不再讀取可能被污染的 `mMap`、repair-hint 的 durabilityUnknown、BBC sequence 的 mint-before-enqueue。
 - **PR #91：文件誠實性／provenance 校正**——僅文件，無行為變更。
 
@@ -47,8 +49,8 @@ opt-in 只校正「生效前取得同意」的時機，**不是**資料安全保
 
 ## 驗證狀態（如實）
 
-- JVM 單元測試在 main CI 為綠：app 1778／hook 601／core 597（main run 48338175870，transient infra fail 後 rerun success；對應 PR run 48329515038 success）。以上僅指**該等 CI run 的 JVM 結果**，不代表裝置行為。最終標籤 commit `44aef0bc` 的 Android CI run 為 `48467811151`、Release run 為 `48467830204`（皆 SUCCESS，manual emulator matrix SKIPPED）；`48338175870` 為功能 merge（`30bbc0679`）當下的 JVM 結果，兩者間只有版本 bump。
-- release workflow 的簽章與 SHA256SUMS 等閘門仍為 fail-closed（閘門失敗即不發布／不通過）；具體 artifact 與 digest 以 Release run `48467830204` 及該 Release 附帶的 `SHA256SUMS.txt` 為準，本 notes 不填未核實的 digest 數字。
+- JVM 單元測試結果（僅限有 artifact 數字證據的 run）：main run `48338175870`（`30bbc0679`，attempt 1 的 `locale-instrumentation` failure 後 rerun success）與對應 PR run `48329515038` 皆為 app 1778／hook 601／core 597（合計 2976，failures/errors/skipped 皆 0，依該等 run 的 `unit-test-reports` artifact 重算）。以上僅指**該等 CI run 的 JVM 結果**，不代表裝置行為。最終標籤 commit `44aef0bc`：Android CI run `48467811151` 的 `build` SUCCESS、`locale-instrumentation` SUCCESS（API 29 automated emulator，非 Samsung 實機、非 API 34 manual matrix pass）、`Instrumentation (manual emulator matrix)` SKIPPED（僅此 Android CI job）；Release run `48467830204` 的 `release` SUCCESS、`publish` SUCCESS（含簽章與 SHA256SUMS gates），該 workflow 無 manual emulator matrix job。`30bbc0679`→`44aef0bc` 僅版本／metadata、相應 identity gate/test pins 與文件同步，無業務邏輯修改（詳下）。
+- release workflow 的簽章與 SHA256SUMS 等閘門仍為 fail-closed（閘門失敗即不發布／不通過）；具體 artifact 與 digest 以 GitHub Release `v0.1.0-beta.4` 的 `app-release.apk`／`SHA256SUMS.txt` asset 為準（Release run `48467830204` publish SUCCESS），本 notes 不填未核實的 digest 數字。
 - **DEVICE-UNVERIFIED（本版本未實機驗證）**：
   - BBC 跨行程可見性（LSPosed remote-prefs 在 hooked app 中的實際讀取時機）；
   - opt-in／遷移在真實裝置上的矩陣（#80 維持 OPEN）；
