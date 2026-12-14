@@ -2422,10 +2422,11 @@ class BbcToggleConcurrencyTest {
         val totalTaps = threadCount * rounds * tapsPerRound
         val startBarrier = CyclicBarrier(threadCount)
         val errors = Collections.synchronizedList(mutableListOf<Throwable>())
+        val workerCounter = AtomicInteger(0)
         val pool = Executors.newFixedThreadPool(threadCount) { r ->
             Thread(r).apply {
                 isDaemon = true
-                name = "toggle-stress-worker"
+                name = "toggle-stress-worker-${workerCounter.getAndIncrement()}"
             }
         }
         try {
@@ -2468,8 +2469,9 @@ class BbcToggleConcurrencyTest {
                     workersFinished = false
                 }
             }
-            assertTrue("workers must finish within deadline, errors=$errors",
-                workersFinished && futures.all { it.isDone } && errors.isEmpty())
+            val errSnapshot = synchronized(errors) { errors.toList() }
+            assertTrue("workers must finish within deadline, errors=$errSnapshot",
+                workersFinished && futures.all { it.isDone } && errSnapshot.isEmpty())
 
             assertEquals("coordinator sequences are atomic (control assertion)",
                 totalTaps.toLong(), coordinator.latestSequence())
@@ -2489,6 +2491,11 @@ class BbcToggleConcurrencyTest {
                 0, sink.failures)
         } finally {
             pool.shutdownNow()
+            // Ignoring the awaitTermination result is bounded-safe here: on
+            // the happy path the futures-done assert above already proved
+            // the workers finished; on a failure path the daemon workers are
+            // interrupted at the barrier, run at most one further round of
+            // taps, and post-dispose onToggle calls no-op.
             try {
                 pool.awaitTermination(5, TimeUnit.SECONDS)
             } catch (_: InterruptedException) {

@@ -73,8 +73,11 @@ internal class BbcInjectionToggleController(
     // This is NOT a Samsung cold-start deletion guard (issue #75).
     // @Volatile keeps fence reads honest across threads (results are applied
     // on Main). The increments are serialized by the @Synchronized onToggle /
-    // restoreConsentUi pair below (same monitor), so the old "taps come from
-    // Main" comment is documentation, not the only line of defence (PR2 / F-3).
+    // restoreConsentUi pair below (same monitor), so concurrent tap/restore
+    // callers cannot lose an increment or invert token-vs-submit order
+    // (PR2 / F-3). Collector/dispose field access is NOT under that monitor:
+    // its safety still rests on production Main confinement (collector on
+    // Main.immediate, dispose from the Main lifecycle).
     @Volatile
     private var lastGood: Boolean = initialValue
 
@@ -160,6 +163,9 @@ internal class BbcInjectionToggleController(
      * atomic submit form one critical section, so concurrent callers can
      * neither lose an increment (two intents sharing one fence token) nor
      * invert token order against submit order (PR2 / F-3).
+     * Coordinator callbacks must not re-enter onToggle (production wiring
+     * never does; the JVM monitor is reentrant, so re-entry would nest rather
+     * than deadlock).
      */
     @Synchronized
     fun onToggle(checked: Boolean) {

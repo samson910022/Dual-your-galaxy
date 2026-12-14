@@ -381,8 +381,10 @@ internal class BbcToggleCoordinator(
      * [slotLock]; a check-then-mint-then-enqueue path can no longer be
      * interleaved by a Main-thread OFF.
      *
-     * ControllerMonitor (controller onToggle/restoreConsentUi) precedes it:
-     * Lock order is [writerLock] -> [BbcActivationConsentHolder]. Holder
+     * Lock order: ControllerMonitor -> [writerLock] ->
+     * [BbcActivationConsentHolder]. Only the onToggle -> submit path takes
+     * ControllerMonitor then writerLock; restoreConsentUi takes only
+     * ControllerMonitor. Holder
      * methods are `@Synchronized` and never call back into this class, so the
      * order is acyclic. The critical section is memory-only: no I/O and no
      * suspend point (the test hooks are deliberately outside it).
