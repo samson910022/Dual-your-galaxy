@@ -94,7 +94,7 @@ cd Dual-your-galaxy
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
-> 注意：自建 debug APK 的 applicationId 為 `io.github.samson910022.galaxydualplus.debug`，與 `module.prop` 的 id `io.github.samson910022.galaxydualplus` 不一致（**已知限制，如實揭露**：LSPosed 以 module id 辨識模組，debug 包不保證被正確載入）；一般使用請用上方 signed release。本倉庫已提交完整 Gradle wrapper（固定 8.7），CI 與本機一律使用 `./gradlew`；CI 另以 `gradle/actions/setup-gradle` 提供快取，無需自行安裝 Gradle。
+> 注意：自建 debug APK 的 applicationId 為 `io.github.samson910022.galaxydualplus.debug`，與 `module.prop` 的 id `io.github.samson910022.galaxydualplus` 不一致（**已知限制，如實揭露**：LSPosed 以 module id 辨識模組，debug 包不保證被正確載入）；一般使用請用上方 signed release。本倉庫已提交完整 Gradle wrapper（Gradle 發行版固定 8.7），CI 與本機一律使用 `./gradlew`；CI 另以 `gradle/actions/setup-gradle` 提供快取，無需自行安裝 Gradle。
 
 ## 提權路由 (Privilege Routing) — `core` 純函數 [已支援]＋App 真通道已接線（ROOT／SHIZUKU 已授權一鍵已抽驗 [S24 已驗證]，其餘 [待實機驗證]）
 
