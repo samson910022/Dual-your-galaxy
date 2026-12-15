@@ -2533,16 +2533,25 @@ class BbcToggleConcurrencyTest {
     //
     // This test claims ONLY: (i) generation == totalTaps under concurrent
     // onToggle (the F-3 regression: lost increments), (ii) coordinator
-    // latestSequence == totalTaps as control, and (iii) the conflation
-    // precondition: the consumer is paused during the taps (StandardTest-
-    // Dispatcher, no advanceUntilIdle until workers have joined), so the
-    // CONFLATED writes lane keeps only the newest intent and exactly one
-    // (newest) commit executes.
+    // latestSequence == totalTaps as control, and (iii) the paused-consumer
+    // precondition: the taps run under StandardTestDispatcher with no
+    // advanceUntilIdle until workers have joined, so at drain the
+    // pendingToggle slot holds the newest OFF and the CONFLATED writes lane
+    // holds the newest ON. Phase 2: a user OFF is a revoke — the newest OFF
+    // always executes (exempt from the high-water skip), and the newest ON
+    // executes only if it holds the max sequence (otherwise it is skipped
+    // as superseded). So commits are [false] when the overall newest tap
+    // is OFF, or [false, true] when it is ON: exactly one commit is no
+    // longer guaranteed, but the newest OFF commit (first) always is.
     //
-    // It does NOT prove stale-result fencing: no older outcome is ever
-    // delivered while paused, so deleting the controller fence would still
-    // yield exactly one Unknown here. Deterministic fence authority is the
-    // gated tests rapidToggle_staleFailureDoesNotClobberLastGood and
+    // It does NOT deterministically prove stale-result fencing: when the
+    // newest tap is OFF no older Unknown outcome is delivered (the retained
+    // ON's Skipped is delivered but inert), and when it
+    // is ON the older OFF outcome is delivered but dropped by the
+    // controller fence, so deleting that fence might (ON-newest branch)
+    // or might not (OFF-newest branch) change the Unknown count here.
+    // Deterministic fence authority is the gated tests
+    // rapidToggle_staleFailureDoesNotClobberLastGood and
     // rapidToggle_generationRejectsStaleSuccess.
     //
     // Pre-fix failure was probabilistic (barrier-aligned racing of the
@@ -2623,11 +2632,30 @@ class BbcToggleConcurrencyTest {
             testScheduler.advanceUntilIdle()
             // commit() runs only on the consumer during advanceUntilIdle(),
             // i.e. on the test thread after workers have joined, so reading
-            // the plain list here is safe. This pins only the conflation
-            // precondition (iii), not stale fencing (see header).
-            assertEquals("paused consumer executes exactly the newest conflated intent",
-                1, sink.commits.size)
-            assertEquals("only the newest (sole executed) intent's Unknown may pass the fence",
+            // the plain list here is safe. Phase 2 drain order is
+            // pendingToggle (newest OFF, isUserRevoke) first, then the
+            // CONFLATED writes lane (newest ON). The OFF revoke is exempt
+            // from the high-water skip, so it always commits; the ON
+            // commits only when it holds the max sequence, and is Skipped
+            // (never committed) when the newest tap is OFF. Which tap is
+            // overall newest depends on which worker's last submit lands
+            // last, so commits are [false] or [false, true] — the newest
+            // OFF commit first is the invariant (see header (iii)).
+            assertFalse("the newest OFF revoke must always commit while paused",
+                sink.commits.isEmpty())
+            assertEquals("first drained commit is the newest OFF revoke",
+                false, sink.commits.first())
+            assertTrue("at most the newest OFF and newest ON may commit",
+                sink.commits.size <= 2)
+            if (sink.commits.size == 2) {
+                assertEquals("a second commit is the trailing newest ON",
+                    true, sink.commits.last())
+            }
+            // Only the overall-newest executed intent passes the controller
+            // per-intent fence (myIntent == final generation): if the newest
+            // tap is OFF it is the sole commit; if it is ON the older OFF's
+            // Unknown is delivered first but fenced out, and the ON's passes.
+            assertEquals("only the overall-newest executed intent's Unknown may pass the fence",
                 1, sink.unknown)
             assertEquals("onUnknown owns Unknown reporting; onFailed must stay unused",
                 0, sink.failures)
