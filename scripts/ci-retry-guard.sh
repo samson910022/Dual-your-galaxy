@@ -165,6 +165,17 @@ max_verification_retries=$((verification_cap - 1))
 # such as FOO=-g does not match. False positives merely skip eviction
 # (fail-closed, retry proceeds).
 #
+# Inherited guard-env JVM options are scanned the same way before the loop
+# (single check below, merged into EFF_UNKNOWN): the repo gradlew forwards
+# $JAVA_OPTS/$GRADLE_OPTS to the JVM (gradlew:245), and a -Dgradle.user.home/
+# -Duser.home there beats even an explicit GUH env (pinned experiment), so
+# it gates ALL resolution branches. Accepted false positive: a poisoned
+# guard-env var re-assigned clean by the wrapped env still skips eviction
+# (the wrapped process would not inherit the poisoned value for that var,
+# but the skip is fail-closed). DEFAULT_JVM_OPTS in gradlew and repo
+# gradle.properties/build files are committed trusted code and are not
+# scanned (currently no user.home there) — accepted residual.
+#
 # The VAR=value assignment test runs BEFORE the `env|*/env` glob in every
 # state: a legitimate assignment value may itself end in `/env`
 # (e.g. GRADLE_USER_HOME=/path/env, or FOO=/x/env) and must not be misjudged
@@ -174,10 +185,11 @@ max_verification_retries=$((verification_cap - 1))
 # every other ident name is capture-ignore — explicitly including HOME
 # (never consulted) and CI_RETRY_GUARD_GRADLE_USER_HOME (a wrapped assignment
 # of the opt-in var must NEVER become a source; the guard reads only its own
-# environment for it). Exception: GRADLE_OPTS/JAVA_TOOL_OPTIONS/
+# environment for it). Exception: GRADLE_OPTS/JAVA_OPTS/JAVA_TOOL_OPTIONS/
 # JDK_JAVA_OPTIONS/_JAVA_OPTIONS whose value contains `user.home` set
 # EFF_UNKNOWN=1 and break (those vars can override user.home behind the
-# parser's back; _JAVA_OPTIONS is honored by the JVM like JAVA_TOOL_OPTIONS).
+# parser's back; gradlew forwards JAVA_OPTS+GRADLE_OPTS (:245), and
+# _JAVA_OPTIONS is honored by the JVM like JAVA_TOOL_OPTIONS).
 # A non-ident token containing `=` in state 1/2 (GNU env accepts X.Y=1,
 # X-Y=1, 1X=1, ...): EFF_UNKNOWN=1 and break — never silently stop and fall
 # back to a wrong (guard) cache. In state 0 such a token is just the command.
@@ -219,6 +231,10 @@ for eff_arg in "$@"; do
       EFF_UNKNOWN=1 ;;
   esac
 done
+# Inherited guard-env check (merged into EFF_UNKNOWN; gates ALL branches):
+case "${GRADLE_OPTS:-} ${JAVA_OPTS:-} ${JAVA_TOOL_OPTIONS:-} ${JDK_JAVA_OPTIONS:-} ${_JAVA_OPTIONS:-}" in
+  *user.home*) EFF_UNKNOWN=1 ;;
+esac
 eff_state=0
 for eff_arg in "$@"; do
   # Assignment precedence: test VAR=value before any env glob (see header).
@@ -229,7 +245,7 @@ for eff_arg in "$@"; do
     eff_name="${eff_arg%%=*}"
     eff_value="${eff_arg#*=}"
     case "$eff_name" in
-      GRADLE_OPTS|JAVA_TOOL_OPTIONS|JDK_JAVA_OPTIONS|_JAVA_OPTIONS)
+      GRADLE_OPTS|JAVA_OPTS|JAVA_TOOL_OPTIONS|JDK_JAVA_OPTIONS|_JAVA_OPTIONS)
         case "$eff_value" in
           *user.home*) EFF_UNKNOWN=1; break ;;
         esac ;;
@@ -316,16 +332,8 @@ evict_gradle_modules_cache() {
       return 1
     fi
   elif [ -n "${CI_RETRY_GUARD_GRADLE_USER_HOME:-}" ]; then
-    # (3) Guard-env opt-in (never sourced from wrapped assignments). The
-    # opt-in is a guard-side assertion; wrapped Gradle ignores that var and
-    # would fall back to user.home/.gradle — so a guard-env inherited
-    # GRADLE_OPTS/JAVA_TOOL_OPTIONS/JDK_JAVA_OPTIONS/_JAVA_OPTIONS carrying
-    # `user.home` redirects the real home away from the assertion: UNKNOWN.
-    case "${GRADLE_OPTS:-} ${JAVA_TOOL_OPTIONS:-} ${JDK_JAVA_OPTIONS:-} ${_JAVA_OPTIONS:-}" in
-      *user.home*)
-        echo "::warning::$LABEL skipping Gradle modules cache eviction: effective Gradle environment cannot be determined"
-        return 1 ;;
-    esac
+    # (3) Guard-env opt-in (never sourced from wrapped assignments; the
+    # inherited user.home check above already gated this branch via (0)).
     gradle_home="$CI_RETRY_GUARD_GRADLE_USER_HOME"
   else
     # (4) No explicit source anywhere.

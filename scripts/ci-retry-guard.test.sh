@@ -70,7 +70,7 @@ set -u
 # Same for the user.home-bearing JVM/Gradle option vars: fixtures that need
 # them set them explicitly on the guard invocation environment.
 unset CI_RETRY_GUARD_GRADLE_USER_HOME
-unset GRADLE_OPTS JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS
+unset GRADLE_OPTS JAVA_OPTS JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS
 
 cd "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -1850,11 +1850,83 @@ INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LO
   bash "$GUARD" 3 0 "test r2 guh beats userhome" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
 RCASE_RC=$?; finish_case_run
 assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
-assert_absent "guard sentinel evicted (explicit GUH beats user.home)" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+# Round3: the inherited check is hoisted before resolution, so user.home in
+# guard-env JAVA_TOOL_OPTIONS gates even the explicit guard GUH branch.
+# (-Dgradle.user.home would beat explicit GUH env; -Duser.home alone would
+# not, but the substring gate conservatively treats both fail-closed.)
+assert_exists "guard sentinel intact (inherited user.home gates guard GUH too)" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
 assert_exists "opt-in sentinel intact" "$RCASE_DIR/opt-guh/caches/modules-2/corrupt-sentinel"
 assert_exists "evil sentinel intact" "$RCASE_DIR/evil/.gradle/caches/modules-2/corrupt-sentinel"
+assert_contains "cannot be determined" "$ROUT_LOG" '::warning::test r2 guh beats userhome skipping Gradle modules cache eviction: effective Gradle environment cannot be determined'
+finish_fixture 'final-P3 control guard GUH=A + user.home env + opt-in=B: all intact + UNKNOWN (hoisted gate)'
+
+# --- Round3 R3-1: JAVA_OPTS arm + inherited user.home gates ALL branches -----
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/evil/.gradle/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test r3 wrapped javaopts" -- env "JAVA_OPTS=-Duser.home=$RCASE_DIR/evil" "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_exists "A guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "B eff sentinel intact" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "evil sentinel intact" "$RCASE_DIR/evil/.gradle/caches/modules-2/corrupt-sentinel"
+assert_contains "cannot be determined" "$ROUT_LOG" '::warning::test r3 wrapped javaopts skipping Gradle modules cache eviction: effective Gradle environment cannot be determined'
+finish_fixture 'R3-1 F1 wrapped JAVA_OPTS user.home: all intact + UNKNOWN'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/evil/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" JAVA_OPTS="-Dgradle.user.home=$RCASE_DIR/evil" \
+  bash "$GUARD" 3 0 "test r3 inherited guardguh" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_exists "A guard sentinel intact (inherited check gates branch 2)" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "evil sentinel intact" "$RCASE_DIR/evil/caches/modules-2/corrupt-sentinel"
+assert_contains "cannot be determined" "$ROUT_LOG" '::warning::test r3 inherited guardguh skipping Gradle modules cache eviction: effective Gradle environment cannot be determined'
+finish_fixture 'R3-1 F2 inherited JAVA_OPTS gradle.user.home + explicit guard GUH: all intact + UNKNOWN'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/evil/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" JAVA_TOOL_OPTIONS="-Dgradle.user.home=$RCASE_DIR/evil" \
+  bash "$GUARD" 3 0 "test r3 inherited seen" -- env "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_exists "A guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "B eff sentinel intact (inherited check gates branch 1)" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "evil sentinel intact" "$RCASE_DIR/evil/caches/modules-2/corrupt-sentinel"
+assert_contains "cannot be determined" "$ROUT_LOG" '::warning::test r3 inherited seen skipping Gradle modules cache eviction: effective Gradle environment cannot be determined'
+finish_fixture 'R3-1 F3 inherited JAVA_TOOL_OPTIONS gradle.user.home + seen GUH: all intact + UNKNOWN'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" JAVA_OPTS="-Xmx1g" \
+  bash "$GUARD" 3 0 "test r3 inherited ordinary" -- "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "A guard sentinel evicted (ordinary inherited opts)" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
 assert_not_contains "no cannot-be-determined warning" "$ROUT_LOG" 'cannot be determined'
-finish_fixture 'final-P3 control guard GUH=A + user.home env + opt-in=B: A evicted, no UNKNOWN'
+finish_fixture 'R3-1 F4a control inherited JAVA_OPTS=-Xmx1g: A evicted, no UNKNOWN'
+
+new_case
+seed_sentinel "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+seed_sentinel "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+INVOCATIONS_FILE="$RCASE_DIR/invocations" FAKE_MODE="verify-then-ok" SENTINEL_LOG="$RSENTINEL_LOG" \
+  GRADLE_USER_HOME="$RCASE_DIR/guard-guh" \
+  bash "$GUARD" 3 0 "test r3 wrapped ordinary" -- env "JAVA_OPTS=-Xmx1g" "GRADLE_USER_HOME=$RCASE_DIR/eff-guh" "$FAKE_GRADLE" >"$ROUT_LOG" 2>&1
+RCASE_RC=$?; finish_case_run
+assert_eq "rc" 0 "$RCASE_RC"; assert_eq "invocations" 2 "$RCASE_INV"
+assert_absent "B eff sentinel evicted (ordinary wrapped opts)" "$RCASE_DIR/eff-guh/caches/modules-2/corrupt-sentinel"
+assert_exists "A guard sentinel intact" "$RCASE_DIR/guard-guh/caches/modules-2/corrupt-sentinel"
+assert_not_contains "no cannot-be-determined warning" "$ROUT_LOG" 'cannot be determined'
+finish_fixture 'R3-1 F4b control wrapped JAVA_OPTS=-Xmx1g: B evicted, A intact, no UNKNOWN'
 
 # --- Phase2 (9): label / digit caps / usage sanitize / matched-line % ----------
 for bad_label in 'bad%label' 'a::b' ' ::error::x'; do

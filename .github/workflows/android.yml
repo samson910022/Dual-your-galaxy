@@ -586,7 +586,7 @@ jobs:
             exit 1
           fi
           echo "PASS: release policy provider parity"
-      # Retry-guard fixture self-test: the 158-fixture suite pins ci-retry-guard.sh
+      # Retry-guard fixture self-test: the 163-fixture suite pins ci-retry-guard.sh
       # discriminatively at caller max=5 (annotation + sentinel-vector asserts):
       # per-verification budget, fail-closed eviction incl. symlink/alias skip matrix,
       # EFF env forms incl. CLI-override/non-ident assignment UNKNOWN pins, rearm
