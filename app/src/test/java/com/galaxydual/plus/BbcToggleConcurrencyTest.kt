@@ -139,6 +139,7 @@ class BbcToggleConcurrencyTest {
         initial: Boolean,
         sink: Sink,
         statusLog: StatusLog? = null,
+        onRevokedConfirmed: (() -> Unit)? = null,
     ): BbcInjectionToggleController = BbcInjectionToggleController(
         coordinator = coordinator,
         initialValue = initial,
@@ -147,6 +148,7 @@ class BbcToggleConcurrencyTest {
         onFailed = { sink.failures++ },
         onUnknown = { sink.unknown++ },
         onEffectStatus = statusLog?.let { log -> { status -> log.add(status) } },
+        onRevokedConfirmed = onRevokedConfirmed,
     )
 
     @Test
@@ -188,15 +190,22 @@ class BbcToggleConcurrencyTest {
         c.onToggle(true) // ON (seq 1), gated in IO.
         testScheduler.runCurrent()
         c.onToggle(false) // OFF (seq 2)
-        c.onToggle(true) // ON (seq 3) — final intent; replaces OFF in the conflated slot.
+        c.onToggle(true) // ON (seq 3) — final intent; queues in the writes lane (OFF keeps its own slot).
         gate0.complete(Unit)
         testScheduler.advanceUntilIdle()
 
         assertEquals(true, sink.persisted) // final persisted == final intent
         assertEquals(true, c.currentLastGood())
         assertTrue("generation must advance per tap", c.currentGeneration() >= 3L)
-        // gen-1 result dropped; the OFF tap coalesced into the trailing ON commit.
-        assertTrue("bounded commits, got ${sink.commits}", sink.commits.size <= 2)
+        // P1-1 pin update: the OFF tap is a revocation and is NEVER coalesced
+        // away — it lands its own commit between the two ONs (the trailing ON
+        // then overwrites it as the final intent). Pre-P1-1 the OFF coalesced
+        // into the trailing ON and only 2 commits ran. NOTE: this framework-free
+        // harness has no consent holder/authorizer wired, so the trailing ON
+        // may overwrite; production trailing-ON suppression (ordinary ON gated
+        // after revocation, no runtime=true commit) is pinned by
+        // BbcUserOffRevocationTest.r3_rapidOffOnStalledConsumer_offLands_noOrdinaryTrueWithoutGrant.
+        assertEquals(listOf(true, false, true), sink.commits)
         assertEquals(true, sink.commits.last())
         assertEquals(3L, coordinator.latestSequence())
         c.dispose()
@@ -239,6 +248,118 @@ class BbcToggleConcurrencyTest {
         assertEquals(true, c.currentLastGood())
         assertNull("failed commit must clear confirmation", coordinator.state.confirmedOrUnknown)
         c.dispose()
+    }
+
+    // PR3 review Major-1: execute the onRevokedConfirmed trigger matrix for
+    // real (the source-shape assertions in BbcPreactivationConsentTest only
+    // pin the callback's text position/guard). Four INDEPENDENT scenarios,
+    // each with its own Sink/coordinator/controller and counter:
+    // non-stale Confirmed(false) fires exactly once; Confirmed(true) and
+    // Unknown never fire; and a stale Confirmed(false) never fires — that
+    // last case isolates the fence, because the value guard (!value) alone
+    // WOULD pass the stale OFF, so only the myIntent/generation fence at
+    // delivery time can (and must) block it.
+    //
+    // Determinism: everything runs on this one TestScheduler. The gated
+    // scenario reuses the Sink gate idiom of
+    // rapidToggle_staleFailureDoesNotClobberLastGood: the first commit is
+    // held INSIDE Sink.commit (awaiting gate) before any outcome exists,
+    // runCurrent() proves that handshake by recording commits == [false],
+    // the second tap then advances the controller generation, and only
+    // then is the gate released — so the fence decision is fixed by
+    // scheduler order, never by wall-clock timing (no sleeps anywhere).
+    @Test
+    fun onRevokedConfirmed_firesOnceOnlyForNonStaleConfirmedFalse() = runTest {
+        // (1) Non-stale Confirmed(false): fires exactly once, and lastGood
+        // advances in the same Confirmed branch.
+        run {
+            val sink = Sink(initial = true)
+            val coordinator = testCoordinator(
+                sink, BbcToggleRuntimeState(initialConfirmed = true),
+            )
+            var revoked = 0
+            val c = testController(
+                coordinator, initial = true, sink = sink,
+                onRevokedConfirmed = { revoked++ },
+            )
+            c.onToggle(false)
+            testScheduler.advanceUntilIdle()
+            assertEquals("non-stale Confirmed(false) must fire revoked exactly once", 1, revoked)
+            assertEquals(false, c.currentLastGood())
+            assertEquals(false, sink.persisted)
+            c.dispose()
+        }
+
+        // (2) Confirmed(true): the !value guard blocks the callback.
+        run {
+            val sink = Sink(initial = false)
+            val coordinator = testCoordinator(sink)
+            var revoked = 0
+            val c = testController(
+                coordinator, initial = false, sink = sink,
+                onRevokedConfirmed = { revoked++ },
+            )
+            c.onToggle(true)
+            testScheduler.advanceUntilIdle()
+            assertEquals("Confirmed(true) must never fire revoked", 0, revoked)
+            assertEquals(true, c.currentLastGood())
+            c.dispose()
+        }
+
+        // (3) Unknown: the value is false but the outcome is not Confirmed,
+        // so the callback must not fire (the Unknown branch fires instead,
+        // proven by sink.unknown == 1 and lastGood staying at true).
+        run {
+            val sink = Sink(initial = true)
+            sink.resultAt = { idx -> idx != 0 } // commit 0 fails -> Unknown
+            val coordinator = testCoordinator(
+                sink, BbcToggleRuntimeState(initialConfirmed = true),
+            )
+            var revoked = 0
+            val c = testController(
+                coordinator, initial = true, sink = sink,
+                onRevokedConfirmed = { revoked++ },
+            )
+            c.onToggle(false)
+            testScheduler.advanceUntilIdle()
+            assertEquals("Unknown must never fire revoked", 0, revoked)
+            assertEquals("the Unknown branch must have fired exactly once", 1, sink.unknown)
+            assertEquals("a failed commit must not advance lastGood", true, c.currentLastGood())
+            c.dispose()
+        }
+
+        // (4) Stale Confirmed(false) — fence isolation: the first OFF is
+        // gated inside IO, a second tap (ON) supersedes it (generation
+        // advances), then the gate releases the stale Confirmed(false).
+        // The value guard would pass this outcome, so revoked == 0 can
+        // only be explained by the per-intent fence dropping the delivery.
+        run {
+            val sink = Sink(initial = true)
+            val gate0 = CompletableDeferred<Unit>()
+            sink.gates[0] = gate0 // resultAt defaults to true: Confirmed(value)
+            val coordinator = testCoordinator(
+                sink, BbcToggleRuntimeState(initialConfirmed = true),
+            )
+            var revoked = 0
+            val c = testController(
+                coordinator, initial = true, sink = sink,
+                onRevokedConfirmed = { revoked++ },
+            )
+
+            c.onToggle(false) // seq 1: OFF, held in IO by gate0 (no outcome yet)
+            testScheduler.runCurrent()
+            assertEquals("first OFF must be gated inside IO before any outcome",
+                listOf(false), sink.commits)
+
+            c.onToggle(true) // seq 2: newer tap advances generation, supersedes seq 1
+            gate0.complete(Unit) // release the stale Confirmed(false)
+            testScheduler.advanceUntilIdle()
+
+            assertEquals("stale Confirmed(false) must be fenced out, not revoke-fired", 0, revoked)
+            assertEquals("lastGood must come only from the newer ON", true, c.currentLastGood())
+            assertEquals(true, sink.persisted)
+            c.dispose()
+        }
     }
 
     @Test
@@ -1777,7 +1898,9 @@ class BbcToggleConcurrencyTest {
      * consumer is held on a real latch. A SECOND submit on another thread must
      * then be unable to finish — indeed unable to allocate seq 3 — until the
      * lock is freed. After release the HIGHEST sequence's value is what reaches
-     * disk and only its callback fires.
+     * disk; the parked lower ON is fence-skipped and its callback receives the
+     * honest Skipped outcome exactly once (not coalesced away silently), while
+     * the blocker's callback also fires.
      *
      * "Cannot finish" is a bounded latch wait whose PASS condition is the
      * timeout; no wall-clock sleep is used as a pass/fail signal.
@@ -1851,18 +1974,28 @@ class BbcToggleConcurrencyTest {
             sink.releaseFirst()
             sink.awaitSecondEnded()
             withTimeout(5_000L) { while (secondCallbacks.get() == 0) yield() }
+            // M5 flake hardening: the seq-2 Skipped delivery is processed by
+            // the consumer after the seq-3 commit ends; wait for it before
+            // asserting firstCallbacks below.
+            withTimeout(5_000L) { while (firstCallbacks.get() == 0) yield() }
 
             assertEquals(2L, firstSeq.get())
             assertEquals(3L, secondSeq.get())
             assertEquals(3L, coordinator.latestSequence())
-            // seq 3 is the last value in the CONFLATED slot; the parked-but-
-            // lower seq 2 never even reached the channel.
+            // P1-1 pin update: seq 3 (user OFF) now routes through the
+            // pending-toggle slot and lands first after the blocker; the
+            // parked-but-lower seq 2 ON in the writes lane is fence-skipped
+            // and its caller receives the honest Skipped outcome exactly once
+            // (pre-P1-1 it coalesced silently inside the CONFLATED channel
+            // and never notified). A real controller drops that stale
+            // delivery via its per-intent fence.
             assertEquals("highest sequence's value must be the final disk value",
                 false, sink.persisted)
             assertEquals(listOf("start:true", "end:true", "start:false", "end:false"),
                 sink.snapshot())
             assertEquals("highest sequence's callback must fire", 1, secondCallbacks.get())
-            assertEquals("coalesced lower sequence must never notify", 0, firstCallbacks.get())
+            assertEquals("fence-skipped seq 2 receives exactly one Skipped callback",
+                1, firstCallbacks.get())
             assertEquals(1, blockerCallbacks.get())
         } finally {
             releasePark.countDown() // idempotent: no latch-blocked submit survives a failure
@@ -1875,12 +2008,15 @@ class BbcToggleConcurrencyTest {
     }
 
     /**
-     * Three atomic submits with a real latch holding seq 1's commit. Seq 2 is
-     * coalesced away; seq 3 is the newest. Asserts the NEWEST value lands on
-     * disk, its mark/UI callback fires, and the stale seq-1 Unknown callback
-     * does NOT fire. skippedWrites() is checked but is deliberately not the
-     * only signal (here it is 0 — the guarantee comes from atomic enqueue and
-     * the controller's per-intent fence, not from a pre-commit skip).
+     * Three atomic submits with a real latch holding seq 1's commit. Seq 2
+     * queues in the writes lane; seq 3 (OFF) routes through the pending-toggle
+     * slot and jumps it. Asserts the NEWEST value lands on disk, its mark/UI
+     * callback fires, and the stale seq-1 Unknown callback does NOT fire.
+     * skippedWrites() is checked but is deliberately not the only signal
+     * (P1-1 pin update: the queued seq-2 ON is fence-skipped exactly once
+     * with an honest Skipped outcome to its caller — the guarantee still
+     * comes from atomic enqueue and the controller's per-intent fence, which
+     * drops that Skipped delivery as stale at the UI layer).
      */
     @Test
     fun threeSequences_highestWinsOnDiskAndNotifies() = runBlocking {
@@ -1935,8 +2071,14 @@ class BbcToggleConcurrencyTest {
                 ),
                 statuses.snapshot(),
             )
-            assertEquals("guarantee is atomic enqueue + fences, not skipped writes",
-                0, coordinator.skippedWrites())
+            // M5 flake hardening: wait for the seq-2 fence-skip to be
+            // processed before asserting skippedWrites()==1.
+            withTimeout(5_000L) { while (coordinator.skippedWrites() == 0) yield() }
+            assertEquals(
+                "P1-1: slot-routed OFF jumps the writes lane; the queued seq-2 " +
+                    "ON is fence-skipped exactly once (honest Skipped, dropped " +
+                    "stale by the controller fence)",
+                1, coordinator.skippedWrites())
             c.dispose()
         } finally {
             sink.releaseFirst() // idempotent: no latch-blocked commit survives a failure
@@ -2391,16 +2533,25 @@ class BbcToggleConcurrencyTest {
     //
     // This test claims ONLY: (i) generation == totalTaps under concurrent
     // onToggle (the F-3 regression: lost increments), (ii) coordinator
-    // latestSequence == totalTaps as control, and (iii) the conflation
-    // precondition: the consumer is paused during the taps (StandardTest-
-    // Dispatcher, no advanceUntilIdle until workers have joined), so the
-    // CONFLATED writes lane keeps only the newest intent and exactly one
-    // (newest) commit executes.
+    // latestSequence == totalTaps as control, and (iii) the paused-consumer
+    // precondition: the taps run under StandardTestDispatcher with no
+    // advanceUntilIdle until workers have joined, so at drain the
+    // pendingToggle slot holds the newest OFF and the CONFLATED writes lane
+    // holds the newest ON. Phase 2: a user OFF is a revoke — the newest OFF
+    // always executes (exempt from the high-water skip), and the newest ON
+    // executes only if it holds the max sequence (otherwise it is skipped
+    // as superseded). So commits are [false] when the overall newest tap
+    // is OFF, or [false, true] when it is ON: exactly one commit is no
+    // longer guaranteed, but the newest OFF commit (first) always is.
     //
-    // It does NOT prove stale-result fencing: no older outcome is ever
-    // delivered while paused, so deleting the controller fence would still
-    // yield exactly one Unknown here. Deterministic fence authority is the
-    // gated tests rapidToggle_staleFailureDoesNotClobberLastGood and
+    // It does NOT deterministically prove stale-result fencing: when the
+    // newest tap is OFF no older Unknown outcome is delivered (the retained
+    // ON's Skipped is delivered but inert), and when it
+    // is ON the older OFF outcome is delivered but dropped by the
+    // controller fence, so deleting that fence might (ON-newest branch)
+    // or might not (OFF-newest branch) change the Unknown count here.
+    // Deterministic fence authority is the gated tests
+    // rapidToggle_staleFailureDoesNotClobberLastGood and
     // rapidToggle_generationRejectsStaleSuccess.
     //
     // Pre-fix failure was probabilistic (barrier-aligned racing of the
@@ -2481,11 +2632,30 @@ class BbcToggleConcurrencyTest {
             testScheduler.advanceUntilIdle()
             // commit() runs only on the consumer during advanceUntilIdle(),
             // i.e. on the test thread after workers have joined, so reading
-            // the plain list here is safe. This pins only the conflation
-            // precondition (iii), not stale fencing (see header).
-            assertEquals("paused consumer executes exactly the newest conflated intent",
-                1, sink.commits.size)
-            assertEquals("only the newest (sole executed) intent's Unknown may pass the fence",
+            // the plain list here is safe. Phase 2 drain order is
+            // pendingToggle (newest OFF, isUserRevoke) first, then the
+            // CONFLATED writes lane (newest ON). The OFF revoke is exempt
+            // from the high-water skip, so it always commits; the ON
+            // commits only when it holds the max sequence, and is Skipped
+            // (never committed) when the newest tap is OFF. Which tap is
+            // overall newest depends on which worker's last submit lands
+            // last, so commits are [false] or [false, true] — the newest
+            // OFF commit first is the invariant (see header (iii)).
+            assertFalse("the newest OFF revoke must always commit while paused",
+                sink.commits.isEmpty())
+            assertEquals("first drained commit is the newest OFF revoke",
+                false, sink.commits.first())
+            assertTrue("at most the newest OFF and newest ON may commit",
+                sink.commits.size <= 2)
+            if (sink.commits.size == 2) {
+                assertEquals("a second commit is the trailing newest ON",
+                    true, sink.commits.last())
+            }
+            // Only the overall-newest executed intent passes the controller
+            // per-intent fence (myIntent == final generation): if the newest
+            // tap is OFF it is the sole commit; if it is ON the older OFF's
+            // Unknown is delivered first but fenced out, and the ON's passes.
+            assertEquals("only the overall-newest executed intent's Unknown may pass the fence",
                 1, sink.unknown)
             assertEquals("onUnknown owns Unknown reporting; onFailed must stay unused",
                 0, sink.failures)

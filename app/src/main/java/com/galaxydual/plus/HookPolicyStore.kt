@@ -75,6 +75,18 @@ internal const val FALLBACK_CORRUPT_TYPE = "ClassCastException"
  */
 internal const val BBC_ENABLE_PENDING_PREF_KEY = "bbc_enable_pending"
 
+/**
+ * PR #96 Phase 2 (P1-2): detailed runtime-write result. [commitEntered] is
+ * true only once editor.commit() was actually INVOKED for this attempt; a
+ * pre-editor failure (absent prefs, throwing epoch read) is false. The
+ * consent holder uses it to decide whether an Unknown OFF outcome carries
+ * local-mMap pollution evidence worth fencing.
+ */
+internal data class BbcRuntimeDetailedResult(
+    val outcome: BbcWriteOutcome,
+    val commitEntered: Boolean,
+)
+
 internal val poisonEvictCount = AtomicLong(0L)
 internal val evidenceEvictCount = AtomicLong(0L)
 internal val identityMismatchCount = AtomicLong(0L)
@@ -837,6 +849,11 @@ class HookPolicyStore(
     // Tri-state write seam mirroring setBbcInjectionEnabledDetailed(): a
     // commit(false)/throw is Unknown, NOT "the old value survived". No hook
     // behavior is asserted: Confirmed only means the daemon persisted the key.
+    // PR3 epoch: TEST-ONLY semantics are deliberately retained here — this seam
+    // does NOT stamp POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH. Production grants go
+    // through setBbcConsentGrantDetailed(), which stamps granted=current in the
+    // same commit; using this seam in production would leave an unstamped
+    // opt-in that a later revocation epoch increment correctly refuses.
     @Deprecated(
         "test compatibility only; use setBbcConsentGrantDetailed / consentCommitAt",
         ReplaceWith("setBbcConsentGrantDetailed()"),
@@ -880,16 +897,49 @@ class HookPolicyStore(
     internal fun setBbcRuntimeAndEnablePendingDetailed(
         enabled: Boolean,
         pending: Boolean = false,
-    ): BbcWriteOutcome = try {
-        if (saveBbcRuntimeAndPendingRaw(enabled, pending)) {
-            BbcWriteOutcome.Confirmed(enabled)
+    ): BbcWriteOutcome =
+        setBbcRuntimeAndEnablePendingCommitEntryDetailed(enabled, pending).outcome
+
+    /**
+     * P1-2 detailed variant of [setBbcRuntimeAndEnablePendingDetailed]:
+     * carries whether an editor commit was actually ENTERED. Same CE
+     * propagation and Unknown-on-throw contract; a throw from the raw seam
+     * reports commitEntered=false (no entry evidence beyond the seam).
+     */
+    internal fun setBbcRuntimeAndEnablePendingCommitEntryDetailed(
+        enabled: Boolean,
+        pending: Boolean = false,
+    ): BbcRuntimeDetailedResult = try {
+        val detailedRaw = runtimeDetailedRawOverride
+        if (detailedRaw != null) {
+            detailedRaw(enabled, pending)
         } else {
-            BbcWriteOutcome.Unknown
+            // Direct-injected Boolean backends carry no entry evidence;
+            // entry is only certain on a successful commit.
+            val ok = saveBbcRuntimeAndPendingRaw(enabled, pending)
+            BbcRuntimeDetailedResult(
+                if (ok) BbcWriteOutcome.Confirmed(enabled) else BbcWriteOutcome.Unknown,
+                commitEntered = ok,
+            )
         }
     } catch (ce: CancellationException) {
         throw ce
     } catch (_: Throwable) {
-        BbcWriteOutcome.Unknown
+        BbcRuntimeDetailedResult(BbcWriteOutcome.Unknown, commitEntered = false)
+    }
+
+    // PR #96 Phase 2 (P1-2) production wiring seam (same pattern as
+    // setCorruptEvidenceProbe): remoteHookPolicyStore installs its
+    // commitEntered-tracking writer here because the public constructor
+    // cannot expose the internal detailed result type.
+    @Volatile
+    private var runtimeDetailedRawOverride:
+        ((Boolean, Boolean) -> BbcRuntimeDetailedResult)? = null
+
+    internal fun setBbcRuntimeDetailedRawOverride(
+        raw: (Boolean, Boolean) -> BbcRuntimeDetailedResult,
+    ) {
+        runtimeDetailedRawOverride = raw
     }
 
     // PR #90 Phase C: authoritative opt-in read. Uses `contains()` so an absent
@@ -1234,6 +1284,80 @@ fun remoteHookPolicyStore(
     } catch (_: Throwable) {
         null
     }
+    // PR #96 Phase 2 (P1-2): the detailed runtime writer tracks commitEntered
+    // (true only once editor.commit() is invoked; a pre-editor epoch-read
+    // throw or absent prefs is false). The legacy Boolean seam below derives
+    // from this same implementation, so both paths share one epoch contract.
+    val saveRuntimeDetailed: (Boolean, Boolean) -> BbcRuntimeDetailedResult =
+        { enabled, pending ->
+            val prefs = resolvePrefs()
+            if (prefs == null) {
+                BbcRuntimeDetailedResult(BbcWriteOutcome.Unknown, commitEntered = false)
+            } else {
+                var entered = false
+                try {
+                    synchronized(versionCommitLock) {
+                        // PR3 epoch (U1/U5): ONLY a user OFF (enabled == false)
+                        // revokes, in this SAME editor/commit/lock: current
+                        // advances (negative -> 0, else saturated +1) and granted
+                        // is ALWAYS pinned to next-1 (see below), so no stale or
+                        // inconsistent pair can resurface as matching. enabled=true
+                        // (consumer enable / resync) never touches either epoch
+                        // key, and revocation deliberately does NOT clear optIn.
+                        // The epoch read happens BEFORE any put, inside the lock:
+                        // a throwing/wrong-typed getLong aborts the whole commit
+                        // (catch below -> Unknown, nothing durable), never a
+                        // half-written runtime+pending pair without the epoch.
+                        val revokeCurrentEpoch: Long? = if (enabled) {
+                            null
+                        } else if (!prefs.contains(PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH)) {
+                            0L
+                        } else {
+                            prefs.getLong(PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH, 0L)
+                        }
+                        val editor = prefs.edit()
+                            .putBoolean(PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED, enabled)
+                            .putBoolean(BBC_ENABLE_PENDING_PREF_KEY, pending)
+                        if (revokeCurrentEpoch != null) {
+                            // Never wraps; a negative current resets to 0.
+                            // granted=next-1 ALWAYS: -1 masks the snapshot
+                            // fail-closed (a later grant heals to 0/0), and for
+                            // next>=1 granted != current by construction —
+                            // including at MAX saturation (MAX / MAX-1).
+                            val nextEpoch = when {
+                                revokeCurrentEpoch < 0L -> 0L
+                                revokeCurrentEpoch >= Long.MAX_VALUE -> Long.MAX_VALUE
+                                else -> revokeCurrentEpoch + 1L
+                            }
+                            editor.putLong(
+                                PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH,
+                                nextEpoch,
+                            )
+                            editor.putLong(
+                                PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH,
+                                nextEpoch - 1L,
+                            )
+                        }
+                        entered = true
+                        val ok = editor.commit()
+                        BbcRuntimeDetailedResult(
+                            if (ok) {
+                                BbcWriteOutcome.Confirmed(enabled)
+                            } else {
+                                BbcWriteOutcome.Unknown
+                            },
+                            commitEntered = entered,
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    BbcRuntimeDetailedResult(
+                        BbcWriteOutcome.Unknown, commitEntered = entered,
+                    )
+                }
+            }
+        }
     return HookPolicyStore(
         loadRaw = {
             // resolve 在圍欄外:provider 缺席未觸 prefs 即無污染可能。
@@ -1763,10 +1887,36 @@ fun remoteHookPolicyStore(
             } else {
                 try {
                     synchronized(versionCommitLock) {
-                        prefs.edit()
-                            .putBoolean(PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN, true)
-                            .putBoolean(BBC_ENABLE_PENDING_PREF_KEY, true)
-                            .commit()
+                        // PR3 epoch (U1 double key): certify BOTH epoch keys
+                        // (current=current, granted=current) in the SAME
+                        // editor/commit/lock as optin+pending. The current
+                        // read (contains-guarded; absent = 0) is inside this
+                        // critical section so a concurrent revoke cannot race a
+                        // stale snapshot into granted. A negative current, or a
+                        // throwing/wrong-typed getLong, aborts BEFORE any editor
+                        // is built (Unknown/false, zero writes).
+                        val currentEpoch =
+                            if (!prefs.contains(PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH)) {
+                                0L
+                            } else {
+                                prefs.getLong(PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH, 0L)
+                            }
+                        if (currentEpoch < 0L) {
+                            false
+                        } else {
+                            prefs.edit()
+                                .putBoolean(PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN, true)
+                                .putBoolean(BBC_ENABLE_PENDING_PREF_KEY, true)
+                                .putLong(
+                                    PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH,
+                                    currentEpoch,
+                                )
+                                .putLong(
+                                    PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH,
+                                    currentEpoch,
+                                )
+                                .commit()
+                        }
                     }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -1776,25 +1926,11 @@ fun remoteHookPolicyStore(
             }
         },
         // Phase 2: every runtime write atomically clears the marker. Used for
-        // the consumer-owned enable AND for the user's OFF toggle.
+        // the consumer-owned enable AND for the user's OFF toggle. The
+        // implementation lives in saveRuntimeDetailed above (P1-2); the
+        // legacy Boolean seam derives its Confirmed-ness from the same body.
         saveBbcRuntimeAndPendingRaw = { enabled, pending ->
-            val prefs = resolvePrefs()
-            if (prefs == null) {
-                false
-            } else {
-                try {
-                    synchronized(versionCommitLock) {
-                        prefs.edit()
-                            .putBoolean(PolicySource.POLICY_KEY_BBC_INJECTION_ENABLED, enabled)
-                            .putBoolean(BBC_ENABLE_PENDING_PREF_KEY, pending)
-                            .commit()
-                    }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    false
-                }
-            }
+            saveRuntimeDetailed(enabled, pending).outcome is BbcWriteOutcome.Confirmed
         },
         readBbcPreactivationOptinAuthoritativeRaw = {
             val prefs = resolvePrefs()
@@ -1860,6 +1996,8 @@ fun remoteHookPolicyStore(
                     BbcConsentDurableSnapshot.failClosed()
                 } else {
                     var failed = false
+                    // Set only by longKey below: copy obtained, epoch corrupt.
+                    var epochCorrupt = false
 
                     fun booleanKey(key: String): Boolean? {
                         if (!copy.containsKey(key)) return null // definite ABSENT
@@ -1877,6 +2015,24 @@ fun remoteHookPolicyStore(
                         if (value !is String) {
                             failed = true
                             return null
+                        }
+                        return value
+                    }
+
+                    // PR3 epoch keys: mirror booleanKey/stringKey, except absent
+                    // normalizes to 0L (pre-rollout installs keep 0 == 0 match).
+                    // Unlike enablePending below — whose wrong type only
+                    // downgrades resync and must NOT mask opt-in/classification —
+                    // an epoch wrong type / present-null / negative value MUST
+                    // mask the WHOLE snapshot (failClosed), because the epochs
+                    // are direct authorization inputs to resolve().
+                    fun longKey(key: String): Long {
+                        if (!copy.containsKey(key)) return 0L // definite ABSENT => 0
+                        val value = copy[key]
+                        if (value !is Long || value < 0L) {
+                            failed = true // present corrupt epoch => fail closed
+                            epochCorrupt = true // definite corruption (copy WAS obtained)
+                            return 0L
                         }
                         return value
                     }
@@ -1912,6 +2068,9 @@ fun remoteHookPolicyStore(
 
                     val optIn = booleanKey(PolicySource.POLICY_KEY_BBC_PREACTIVATION_OPTIN)
                     val migrated = booleanKey(PolicySource.POLICY_KEY_BBC_LEGACY_MIGRATED)
+                    val consentEpoch = longKey(PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH)
+                    val grantedConsentEpoch =
+                        longKey(PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH)
                     val classification = stringKey(PolicySource.POLICY_KEY_INSTALL_CLASSIFICATION)
                         .also {
                             if (it != null && it !in PolicySource.INSTALL_CLASSIFICATION_VALUES) {
@@ -1956,7 +2115,12 @@ fun remoteHookPolicyStore(
                     }
 
                     if (failed) {
-                        BbcConsentDurableSnapshot.failClosed()
+                        // Epoch corruption in an obtained copy is definite
+                        // evidence; every other failure here (and the
+                        // copy-obtain failures above) stays transient.
+                        BbcConsentDurableSnapshot.failClosed().let {
+                            if (epochCorrupt) it.copy(definiteCorruption = true) else it
+                        }
                     } else {
                         BbcConsentDurableSnapshot(
                             optIn = when (optIn) {
@@ -1974,6 +2138,8 @@ fun remoteHookPolicyStore(
                             coherent = true,
                             enablePending = enablePending,
                             runtime = runtime,
+                            consentEpoch = consentEpoch,
+                            grantedConsentEpoch = grantedConsentEpoch,
                         )
                     }
                 }
@@ -1982,6 +2148,8 @@ fun remoteHookPolicyStore(
     ).also { store ->
         // E07: wire the one-shot repair signal back to the saveRaw lambda above.
         invalidRepairTarget.set(store)
+        // P1-2: install the commitEntered-tracking runtime writer.
+        store.setBbcRuntimeDetailedRawOverride(saveRuntimeDetailed)
         // Stage N1 P1: evidence probe for hasCorruptEvidence() (zero-touch,
         // 僅查 evidence map，不碰 prefs getStringSet)。
         store.setCorruptEvidenceProbe {

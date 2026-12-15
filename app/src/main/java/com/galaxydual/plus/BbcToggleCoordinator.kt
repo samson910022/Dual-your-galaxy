@@ -94,6 +94,14 @@ internal data class BbcConsentWriteResult(
 internal data class BbcRuntimeWriteResult(
     val outcome: BbcWriteOutcome,
     val touchedSession: BbcConsentSessionIdentity? = null,
+    /**
+     * P1-2: true only when an editor commit() was actually INVOKED for the
+     * attempt this result describes (the attempt matching [touchedSession]).
+     * A pre-editor failure (absent prefs, throwing epoch read, gated ON) is
+     * false: no local mMap pollution evidence exists, so the holder must not
+     * install a fence for it.
+     */
+    val commitEntered: Boolean = false,
 )
 
 /**
@@ -309,6 +317,13 @@ internal class BbcToggleCoordinator(
              * submission — the latter two fail closed when the seam is wired.
              */
             val authorizingSession: BbcConsentSessionIdentity? = null,
+            /**
+             * P1-1: true ONLY for a user OFF admitted through the atomic
+             * 2-arg [submit]. Such a revocation is never coalesced away and
+             * is exempt from the admission high-water skip in
+             * [executeToggle]; its outcome is folded into the consent holder.
+             */
+            val isUserRevoke: Boolean = false,
         ) : Work
 
         /** The opt-in grant write. Sequence/generation come from the app holder. */
@@ -572,12 +587,21 @@ internal class BbcToggleCoordinator(
         // (no durable key was touched, so this is not an Unknown/failure claim),
         // otherwise a UI waiting for an outcome would wait forever. The
         // callback is foreign code and never allowed to kill the consumer.
-        if (work.sequence < admittedHighWater.get()) {
+        // P1-1: a user OFF revocation is EXEMPT from this skip — it must land
+        // its epoch bump even when a newer ON was admitted behind it. (The
+        // holder outcome is deliberately NOT folded on this path: no commit
+        // entered, so the admission state/pending revoke stands.)
+        if (!work.isUserRevoke && work.sequence < admittedHighWater.get()) {
             skippedWrites++
             notifyResult(work.onResult, BbcWriteOutcome.Skipped)
             return
         }
 
+        // P1-2: for OFF work, remember the attempted session BEFORE the
+        // commit so a throwing seam can still be fenced to the instance it
+        // addressed instead of dropping to a bare Unknown.
+        val attemptedSessionFallback =
+            if (!work.value) currentSession() else null
         val result = try {
             // A synchronous, non-cancellable commit is never abandoned
             // mid-call by UI disposal: the app scope outlives every UI.
@@ -629,9 +653,26 @@ internal class BbcToggleCoordinator(
             // later submits Accepted-but-never-run. Report honest Unknown and
             // keep draining. Propagate ONLY when the whole app scope is ending.
             if (!scope.isActive) throw ce
-            BbcRuntimeWriteResult(BbcWriteOutcome.Unknown)
+            if (!work.value) {
+                // P1-2: a throwing OFF seam may already have entered (and
+                // polluted) the attempted session's commit; fence that
+                // instance. commitEntered is only claimed with a fallback.
+                BbcRuntimeWriteResult(
+                    BbcWriteOutcome.Unknown, attemptedSessionFallback,
+                    commitEntered = attemptedSessionFallback != null,
+                )
+            } else {
+                BbcRuntimeWriteResult(BbcWriteOutcome.Unknown)
+            }
         } catch (_: Throwable) {
-            BbcRuntimeWriteResult(BbcWriteOutcome.Unknown)
+            if (!work.value) {
+                BbcRuntimeWriteResult(
+                    BbcWriteOutcome.Unknown, attemptedSessionFallback,
+                    commitEntered = attemptedSessionFallback != null,
+                )
+            } else {
+                BbcRuntimeWriteResult(BbcWriteOutcome.Unknown)
+            }
         }
 
         // R6-02/S2-2: the seam may return AFTER a rebind. A Confirmed reply only
@@ -643,6 +684,20 @@ internal class BbcToggleCoordinator(
             BbcWriteOutcome.Unknown
         } else {
             result.outcome
+        }
+
+        // P1-1/P1-2: fold an OFF outcome into the AUTHORIZATION holder BEFORE
+        // the effect-axis mark below (whose early return must never swallow
+        // the revocation/fence). The holder's own sequence guards make this
+        // safe even when the effect mark turns out stale; its return value is
+        // advisory here because a Skipped outcome must still reach
+        // state.mark/onResult honestly.
+        if (!work.value) {
+            val holderTouched = touched
+                ?: if (result.commitEntered) attemptedSessionFallback else null
+            consentHolder.markUserOffOutcome(
+                outcome, work.sequence, holderTouched, result.commitEntered,
+            )
         }
 
         // mark() is sequence-aware: an outcome older than one already applied
@@ -750,49 +805,86 @@ internal class BbcToggleCoordinator(
      */
     fun submit(value: Boolean, onResult: (BbcWriteOutcome) -> Unit): Long {
         var rejected = false
+        var displaced: (() -> Unit)? = null
         val seq = synchronized(writerLock) {
             // Check liveness/closure BEFORE minting: a rejected submit must
             // not burn an allocator sequence (S1-2's "no mint then return").
-            if (!consumer.isActive || writes.isClosedForSend || wake.isClosedForSend) {
+            // P1-1: the CONFLATED writes lane is only consulted for ON; a
+            // user OFF routes through the pendingToggle slot below and must
+            // not be rejected (or coalesced away) because that lane closed.
+            val laneClosed = !consumer.isActive || wake.isClosedForSend ||
+                (value && writes.isClosedForSend)
+            if (laneClosed) {
                 rejected = true
                 REJECTED_SEQUENCE
             } else {
                 val minted = state.nextSequence()
                 afterBbcSequenceAllocatedForTests?.invoke(minted)
-                // R7-02: capture the ordinary-ON authorizing session HERE,
-                // inside writerLock after minting, so allocation, capture
-                // and enqueue are one critical section. A rebind landing
-                // after this submit therefore invalidates the captured
-                // token (generation change clears the holder stamp) instead
-                // of silently re-pairing the old authorization with the new
-                // session. OFF never captures and stays always-writable.
-                val authorizer = if (value) ordinaryOnAuthorizer?.invoke() else null
-                val sent = writes.trySend(Work.Toggle(minted, value, onResult, {}, authorizer))
-                if (!sent.isSuccess) {
-                    // F-04: a failed send admits nothing, so no intent may be
-                    // recorded: a phantom "latest intent" would outlive a write
-                    // that never entered the lane. (The precheck makes this
-                    // reachable only if a lane closes concurrently.)
-                    rejected = true
-                    REJECTED_SEQUENCE
+                if (!value) {
+                    // P1-1: a user OFF is a revocation — never coalesced.
+                    // Admit it to the drain-first pendingToggle slot tagged
+                    // isUserRevoke, and revoke authorization at admission
+                    // (markUserOffAdmitted runs inside the slot admission,
+                    // after noteToggleIntent/high-water and before the wake,
+                    // still under writerLock).
+                    val admission = enqueueToggleLocked(
+                        minted, false, onResult, {}, null,
+                        isUserRevoke = true,
+                        onAdmittedBeforeWake = {
+                            consentHolder.markUserOffAdmitted(minted)
+                        },
+                    )
+                    when (admission.result) {
+                        BbcWorkEnqueue.Accepted, BbcWorkEnqueue.ReplacedOlder -> {
+                            displaced = admission.displaced
+                            minted
+                        }
+                        // A fresh monotonic OFF can only lose the slot to a
+                        // concurrently closed/dead wake lane (or a test-only
+                        // higher explicit sequence): report it rejected
+                        // honestly instead of promising a run.
+                        BbcWorkEnqueue.SupersededByNewer, BbcWorkEnqueue.Rejected -> {
+                            rejected = true
+                            REJECTED_SEQUENCE
+                        }
+                    }
                 } else {
-                    // F-04/N-02: record the intent only once the work is really
-                    // in the lane, and BEFORE the wake. Under an inline
-                    // (Unconfined) consumer, wake.trySend runs the work before
-                    // it returns; a note after it would miss that very intent.
-                    state.noteToggleIntent(minted, value)
-                    admittedHighWater.accumulateAndGet(minted, ::maxOf)
-                    // N-01: the wake channel is CONFLATED (a send never
-                    // suspends and replaces a pending signal) and is never
-                    // closed while the app scope is alive, so after the
-                    // precheck this send cannot fail in production. The work is
-                    // already admitted to writes, so it is reported as admitted
-                    // instead of rejecting a write that is queued to run.
-                    wake.trySend(Unit)
-                    minted
+                    // R7-02: capture the ordinary-ON authorizing session HERE,
+                    // inside writerLock after minting, so allocation, capture
+                    // and enqueue are one critical section. A rebind landing
+                    // after this submit therefore invalidates the captured
+                    // token (generation change clears the holder stamp) instead
+                    // of silently re-pairing the old authorization with the new
+                    // session. OFF never captures and stays always-writable.
+                    val authorizer = ordinaryOnAuthorizer?.invoke()
+                    val sent = writes.trySend(Work.Toggle(minted, value, onResult, {}, authorizer))
+                    if (!sent.isSuccess) {
+                        // F-04: a failed send admits nothing, so no intent may be
+                        // recorded: a phantom "latest intent" would outlive a write
+                        // that never entered the lane. (The precheck makes this
+                        // reachable only if a lane closes concurrently.)
+                        rejected = true
+                        REJECTED_SEQUENCE
+                    } else {
+                        // F-04/N-02: record the intent only once the work is really
+                        // in the lane, and BEFORE the wake. Under an inline
+                        // (Unconfined) consumer, wake.trySend runs the work before
+                        // it returns; a note after it would miss that very intent.
+                        state.noteToggleIntent(minted, value)
+                        admittedHighWater.accumulateAndGet(minted, ::maxOf)
+                        // N-01: the wake channel is CONFLATED (a send never
+                        // suspends and replaces a pending signal) and is never
+                        // closed while the app scope is alive, so after the
+                        // precheck this send cannot fail in production. The work is
+                        // already admitted to writes, so it is reported as admitted
+                        // instead of rejecting a write that is queued to run.
+                        wake.trySend(Unit)
+                        minted
+                    }
                 }
             }
         }
+        displaced?.let(::notifyReplaced)
         if (rejected) notifyResult(onResult, BbcWriteOutcome.Skipped)
         return seq
     }
@@ -878,6 +970,10 @@ internal class BbcToggleCoordinator(
         // a second enable; only the exact current owner may drive one.
         if (!consentHolder.isEnableOwner(reason, generation)) return false
         if (consentHolder.latestAbandonSequence() > reason) return false
+        // P1-1: an admitted-but-unsettled user OFF newer than this grant vetoes
+        // the enable even if its intent record was already superseded by a
+        // newer ON record (the pending revoke is the stronger evidence).
+        if (consentHolder.hasPendingRevokeAfter(reason)) return false
         if (state.latestIntentProjectedValue() == false) return false
         // A durable Confirmed(false) newer than the grant is a real OFF; no
         // pending intent remains after it is acknowledged, so it must veto here.
@@ -1008,6 +1104,9 @@ internal class BbcToggleCoordinator(
         }
         if (state.latestIntentProjectedValue() == false) return false
         if (consentHolder.latestAbandonSequence() > reason) return false
+        // P1-1: same pending-revoke veto as the consumer enable (a resync
+        // read resolved BEFORE the OFF admission must not resurrect it).
+        if (consentHolder.hasPendingRevokeAfter(reason)) return false
         return true
     }
 
@@ -1046,24 +1145,38 @@ internal class BbcToggleCoordinator(
         onResult: (BbcWriteOutcome) -> Unit,
         onReplaced: () -> Unit,
         authorizingSession: BbcConsentSessionIdentity? = null,
+        isUserRevoke: Boolean = false,
+        onAdmittedBeforeWake: (() -> Unit)? = null,
     ): ToggleAdmission {
         val old = pendingToggle.get()
         if (old != null && old.sequence >= sequence) {
             return ToggleAdmission(BbcWorkEnqueue.SupersededByNewer)
         }
-        val work = Work.Toggle(sequence, value, onResult, onReplaced, authorizingSession)
+        val work = Work.Toggle(
+            sequence, value, onResult, onReplaced, authorizingSession, isUserRevoke,
+        )
         pendingToggle.set(work)
-        // Accepted must mean SOMETHING WILL RUN. A closed channel or a dead
-        // consumer invalidates the promise: restore the slot and report
-        // Rejected. No replaced callback fires (nothing was displaced). The
-        // writerLock guard keeps the consumer from popping the slot between
-        // set and wake.
-        if (!wakeConsumer()) {
+        // Accepted must mean SOMETHING WILL RUN. A dead consumer or a closed
+        // wake lane invalidates the promise BEFORE anything is recorded:
+        // restore the slot and report Rejected. No replaced callback fires
+        // (nothing was displaced). The writerLock guard keeps the consumer
+        // from popping the slot between set and wake.
+        if (!consumer.isActive || wake.isClosedForSend) {
             pendingToggle.compareAndSet(work, old)
             return ToggleAdmission(BbcWorkEnqueue.Rejected)
         }
         state.noteToggleIntent(sequence, value)
         admittedHighWater.accumulateAndGet(sequence, ::maxOf)
+        // P1-1: admission side-effects that must be visible before any
+        // execution (the user-OFF revocation mark) run here, still under
+        // writerLock and before the wake. A wake failure from here on is a
+        // concurrent-close shutdown shape only (the precheck above plus the
+        // CONFLATED channel make it unreachable in production).
+        onAdmittedBeforeWake?.invoke()
+        if (!wakeConsumer()) {
+            pendingToggle.compareAndSet(work, old)
+            return ToggleAdmission(BbcWorkEnqueue.Rejected)
+        }
         return if (old == null) {
             ToggleAdmission(BbcWorkEnqueue.Accepted)
         } else {

@@ -14,6 +14,7 @@ import com.galaxydual.hook.PolicySource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -29,6 +30,8 @@ class BbcAppHookParityTest {
     private val migrated = PolicySource.INSTALL_CLASSIFICATION_MIGRATED
     private val versionKey = PolicySource.POLICY_KEY_EXTRA_VERSION
     private val packagesKey = PolicySource.POLICY_KEY_EXTRA_PACKAGES
+    private val epochKey = PolicySource.POLICY_KEY_BBC_CONSENT_EPOCH
+    private val grantedEpochKey = PolicySource.POLICY_KEY_BBC_CONSENT_GRANTED_EPOCH
 
     /** Read-only map view with real SharedPreferences typed-getter semantics. */
     private class MapPrefs(initial: Map<String, Any?>) : SharedPreferences {
@@ -321,5 +324,243 @@ class BbcAppHookParityTest {
         val state = assertParity(prefs, confirmedClassification = true, expectedOpen = false)
         assertEquals(BbcActivationConsentState.Initializing, state)
         assertTrue(state.requiresConsentFor(true))
+    }
+
+    // ---- PR3 epoch parity (design §3.2/§7.2) ----------------------------------
+
+    @Test
+    fun revokedOptInWithLegacyAndMarker_bothClosed() {
+        val prefs = MapPrefs(
+            mapOf(
+                optinKey to true,
+                classKey to preUpgrade,
+                markerKey to true,
+                runtimeKey to true,
+                epochKey to 1L,
+                grantedEpochKey to 0L,
+            ),
+        )
+        val state = assertParity(prefs, confirmedClassification = true, expectedOpen = false)
+        assertEquals(BbcActivationConsentState.NotGranted, state)
+        assertTrue(state.requiresConsentFor(true))
+    }
+
+    @Test
+    fun revokedLegacyWithGrantedAbsent_bothClosed() {
+        val prefs = MapPrefs(
+            mapOf(
+                classKey to preUpgrade,
+                markerKey to true,
+                runtimeKey to true,
+                epochKey to 1L,
+                // granted ABSENT => 0 != 1: the legacy residual must not revive.
+            ),
+        )
+        val state = assertParity(prefs, confirmedClassification = true, expectedOpen = false)
+        assertEquals(BbcActivationConsentState.NotGranted, state)
+        assertTrue(state.requiresConsentFor(true))
+    }
+
+    @Test
+    fun regrantedEpochMatch_bothOpen() {
+        val prefs = MapPrefs(
+            mapOf(
+                optinKey to true,
+                classKey to newGeneration,
+                runtimeKey to true,
+                epochKey to 1L,
+                grantedEpochKey to 1L,
+            ),
+        )
+        val state = assertParity(prefs, confirmedClassification = false, expectedOpen = true)
+        assertEquals(BbcActivationConsentState.Granted, state)
+        assertFalse(state.requiresConsentFor(true))
+    }
+
+    @Test
+    fun epochWrongType_bothFailClosed() {
+        val prefs = MapPrefs(
+            mapOf(
+                optinKey to true,
+                classKey to newGeneration,
+                runtimeKey to true,
+                epochKey to "not-a-long",
+                grantedEpochKey to 0L,
+            ),
+        )
+        val state = assertParity(prefs, confirmedClassification = true, expectedOpen = false)
+        assertEquals(
+            // Phase 3 review F2: the generation-only (unstamped) path keeps
+            // Initializing — an unstamped definite read must not install a
+            // sessionless fence that stamped reads could never lift. The
+            // Hook gate above still fails closed (expectedOpen=false).
+            "a wrong-typed epoch masks the whole snapshot on both sides",
+            BbcActivationConsentState.Initializing, state,
+        )
+        assertTrue(state.requiresConsentFor(true))
+        // The production stamped path DOES fence to Unknown for the same copy.
+        val session = BbcConsentSessionIdentity(7L, Any(), prefs)
+        val stampedHolder = BbcActivationConsentHolder()
+        stampedHolder.onServiceGenerationChanged(7L)
+        stampedHolder.resolve(appReadForSession(prefs, session))
+        assertEquals(
+            "stamped definite corruption fences to Unknown",
+            BbcActivationConsentState.Unknown, stampedHolder.currentState(),
+        )
+        assertSame(session, stampedHolder.currentFenceSession())
+        assertNull(stampedHolder.captureOnAuthorization())
+        assertTrue(stampedHolder.currentState().requiresConsentFor(true))
+    }
+
+    @Test
+    fun epochNegative_bothFailClosed() {
+        val prefs = MapPrefs(
+            mapOf(
+                optinKey to true,
+                classKey to newGeneration,
+                runtimeKey to true,
+                epochKey to -1L,
+                grantedEpochKey to -1L,
+            ),
+        )
+        val state = assertParity(prefs, confirmedClassification = true, expectedOpen = false)
+        assertEquals(
+            // Phase 3 review F2: unstamped keeps Initializing (see epochWrongType);
+            // the Hook gate above still fails closed (expectedOpen=false).
+            "a negative epoch is corrupt on both sides, never a gate input",
+            BbcActivationConsentState.Initializing, state,
+        )
+        assertTrue(state.requiresConsentFor(true))
+        // The production stamped path DOES fence to Unknown for the same copy.
+        val session = BbcConsentSessionIdentity(7L, Any(), prefs)
+        val stampedHolder = BbcActivationConsentHolder()
+        stampedHolder.onServiceGenerationChanged(7L)
+        stampedHolder.resolve(appReadForSession(prefs, session))
+        assertEquals(
+            "stamped definite corruption fences to Unknown",
+            BbcActivationConsentState.Unknown, stampedHolder.currentState(),
+        )
+        assertSame(session, stampedHolder.currentFenceSession())
+        assertNull(stampedHolder.captureOnAuthorization())
+        assertTrue(stampedHolder.currentState().requiresConsentFor(true))
+    }
+
+    // ---- Phase 3: production forSession epoch propagation ---------------------
+    // These drive the REAL store read(...).forSession(session) into the REAL
+    // holder. Deleting the epoch copy lines in forSession() would turn the
+    // mismatch case into a 0/0 match (Granted) and fail these tests.
+
+    private fun appReadForSession(
+        prefs: SharedPreferences,
+        session: BbcConsentSessionIdentity,
+    ): BbcConsentAuthoritativeRead =
+        remoteHookPolicyStore { prefs }.readBbcConsentAuthoritative().forSession(session)
+
+    @Test
+    fun productionForSession_mismatchEpochsPreserved_holderNotGrantedCaptureNull() {
+        val prefs = MapPrefs(
+            mapOf(
+                optinKey to true,
+                classKey to newGeneration,
+                runtimeKey to true,
+                BBC_ENABLE_PENDING_PREF_KEY to true,
+                epochKey to 2L,
+                grantedEpochKey to 1L,
+            ),
+        )
+        val session = BbcConsentSessionIdentity(7L, Any(), prefs)
+        val read = appReadForSession(prefs, session)
+        assertEquals("forSession must preserve the current epoch", 2L, read.consentEpoch)
+        assertEquals("forSession must preserve the granted epoch", 1L, read.grantedConsentEpoch)
+        assertEquals(true, read.enablePending)
+        assertSame(session, read.session)
+
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(7L)
+        holder.resolve(read)
+        assertEquals(BbcActivationConsentState.NotGranted, holder.currentState())
+        assertNull("a mismatched production read must not stamp authorization",
+            holder.captureOnAuthorization())
+    }
+
+    @Test
+    fun productionForSession_matchingEpochsPreserved_holderGrantedStamped() {
+        val prefs = MapPrefs(
+            mapOf(
+                optinKey to true,
+                classKey to newGeneration,
+                runtimeKey to true,
+                BBC_ENABLE_PENDING_PREF_KEY to true,
+                epochKey to 2L,
+                grantedEpochKey to 2L,
+            ),
+        )
+        val session = BbcConsentSessionIdentity(7L, Any(), prefs)
+        val read = appReadForSession(prefs, session)
+        assertEquals(2L, read.consentEpoch)
+        assertEquals(2L, read.grantedConsentEpoch)
+        assertEquals(true, read.enablePending)
+        assertSame(session, read.session)
+
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(7L)
+        holder.resolve(read)
+        assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+        assertSame("the matching control stamps the production session",
+            session, holder.captureOnAuthorization())
+    }
+
+    /**
+     * F3: definite-corruption propagation through the REAL forSession. The
+     * granted epoch ALONE is wrong-typed (current=3 valid): the store must
+     * mark the obtained copy definite, forSession must copy it, and a
+     * Granted-stamped holder on the same generation/session must fence to
+     * Unknown owned by that session. Deleting the definiteCorruption copy
+     * line in forSession() would drop this to a plain incoherent read
+     * (Granted kept) and fail below on both the read flag and the state.
+     */
+    @Test
+    fun productionForSession_grantedEpochWrongType_definitePropagates_holderUnknownFenced() {
+        val corruptPrefs = MapPrefs(
+            mapOf(
+                optinKey to true,
+                classKey to newGeneration,
+                runtimeKey to true,
+                epochKey to 3L,
+                grantedEpochKey to "x",
+            ),
+        )
+        val session = BbcConsentSessionIdentity(7L, Any(), corruptPrefs)
+        val read = appReadForSession(corruptPrefs, session)
+        assertTrue(
+            "forSession must propagate definiteCorruption (granted wrong-type alone)",
+            read.definiteCorruption,
+        )
+        assertFalse(read.coherent)
+        assertSame(session, read.session)
+
+        // Granted-stamped holder on the same generation/session (preloaded by
+        // a coherent matching stamped read — the corrupt durable truth cannot
+        // itself produce Granted).
+        val holder = BbcActivationConsentHolder()
+        holder.onServiceGenerationChanged(7L)
+        holder.resolve(
+            BbcConsentAuthoritativeRead(
+                serviceGeneration = 7L, optIn = BbcOptInValue.TRUE,
+                classification = null, migrated = null, legacyRuntimeEnabled = false,
+                consentEpoch = 3L, grantedConsentEpoch = 3L, session = session,
+            ),
+        )
+        assertEquals(BbcActivationConsentState.Granted, holder.currentState())
+        assertSame(session, holder.captureOnAuthorization())
+
+        holder.resolve(read)
+        assertEquals(
+            "definite corruption via forSession must fence Granted to Unknown",
+            BbcActivationConsentState.Unknown, holder.currentState(),
+        )
+        assertSame(session, holder.currentFenceSession())
+        assertEquals(7L, holder.currentFenceGeneration())
+        assertNull("the authorization stamp must be dropped", holder.captureOnAuthorization())
     }
 }

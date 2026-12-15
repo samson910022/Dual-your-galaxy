@@ -186,15 +186,22 @@ class GalaxyApp : Application(), XposedServiceHelper.OnServiceListener {
     private fun currentBbcSessionIdentity(): BbcConsentSessionIdentity? =
         bbcIoSession.get()?.identity()
 
-    /** Every runtime write clears the app-only enable-pending marker atomically. */
-    private fun commitBbcRuntime(prefs: SharedPreferences, enabled: Boolean): BbcWriteOutcome =
+    /**
+     * Every runtime write clears the app-only enable-pending marker atomically.
+     * P1-2: returns the detailed result so [performBbcRuntimeCommit] can
+     * propagate whether this attempt's editor commit was actually entered.
+     */
+    private fun commitBbcRuntime(
+        prefs: SharedPreferences,
+        enabled: Boolean,
+    ): BbcRuntimeDetailedResult =
         try {
             remoteHookPolicyStore { prefs }
-                .setBbcRuntimeAndEnablePendingDetailed(enabled, pending = false)
+                .setBbcRuntimeAndEnablePendingCommitEntryDetailed(enabled, pending = false)
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
-            BbcWriteOutcome.Unknown
+            BbcRuntimeDetailedResult(BbcWriteOutcome.Unknown, commitEntered = false)
         }
 
     /**
@@ -258,31 +265,46 @@ class GalaxyApp : Application(), XposedServiceHelper.OnServiceListener {
         if (authorizer != null && !(authorizer isSameSession identity)) {
             return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, identity)
         }
-        val outcome = commitBbcRuntime(prefs, enabled)
+        // P1-2: commitEntered always describes the attempt matching the
+        // returned touchedSession (first attempt here, retry attempt below);
+        // gate-rejected / no-prefs paths above report false.
+        val first = commitBbcRuntime(prefs, enabled)
         if (session.isCurrent(bbcIoSession.get())) {
-            return BbcRuntimeWriteResult(outcome, identity)
+            return BbcRuntimeWriteResult(first.outcome, identity, first.commitEntered)
         }
         if (authorizer != null) {
-            return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, identity) // never retry an enabled grant
+            return BbcRuntimeWriteResult(
+                BbcWriteOutcome.Unknown, identity, first.commitEntered,
+            ) // never retry an enabled grant
         }
         // S2-4: only the user's OFF is retried. An ON leaves convergence to the
         // new session's resync, which re-verifies opt-in + marker first.
-        if (enabled) return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, identity)
+        if (enabled) {
+            return BbcRuntimeWriteResult(
+                BbcWriteOutcome.Unknown, identity, first.commitEntered,
+            )
+        }
 
         // S2-6: isCurrent() already includes `current === this`; the old
         // separate identity check was unreachable.
         val current = bbcIoSession.get()
-            ?: return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, identity)
+            ?: return BbcRuntimeWriteResult(
+                BbcWriteOutcome.Unknown, identity, first.commitEntered,
+            )
         // F2: resolve prefs BEFORE taking the identity so a resolved instance is
         // always attributed to its real session (never a null stamp).
         val currentPrefs = current.resolvePrefs()
-            ?: return BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, identity)
+            ?: return BbcRuntimeWriteResult(
+                BbcWriteOutcome.Unknown, identity, first.commitEntered,
+            )
         val currentIdentity = current.identity()
         val retry = commitBbcRuntime(currentPrefs, enabled)
         return if (current.isCurrent(bbcIoSession.get())) {
-            BbcRuntimeWriteResult(retry, currentIdentity)
+            BbcRuntimeWriteResult(retry.outcome, currentIdentity, retry.commitEntered)
         } else {
-            BbcRuntimeWriteResult(BbcWriteOutcome.Unknown, currentIdentity)
+            BbcRuntimeWriteResult(
+                BbcWriteOutcome.Unknown, currentIdentity, retry.commitEntered,
+            )
         }
     }
 

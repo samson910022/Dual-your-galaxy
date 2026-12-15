@@ -67,6 +67,8 @@ object BbcPreactivationHookReader {
             prefs.optIn,
             prefs.classification,
             prefs.migrated,
+            prefs.consentEpoch,
+            prefs.grantedConsentEpoch,
         ).effectOpen
 
     /**

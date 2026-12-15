@@ -2680,6 +2680,10 @@ class MainActivity : ComponentActivity() {
         // failure) share one deduped toast per user intent. The controller no
         // longer fires onUnknown AND onFailed for the same commit (DOC-F09).
         var unknownToastShown = false
+        // PR3: deduped in the same way — one revoke-hint toast per user tap;
+        // reset at the same two tap sites that reset unknownToastShown
+        // (commitExplicitOff and the CheckBox listener below).
+        var revokedToastShown = false
 
         // The ONE programmatic checkbox write. All other callers (both
         // collectors, onRestored, user branches) feed the shared projection and
@@ -2795,6 +2799,29 @@ class MainActivity : ComponentActivity() {
                 Toast.makeText(
                     this@MainActivity,
                     R.string.settings_bbc_injection_effect_unknown,
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+
+        // PR3 (toast-only, U3): the controller fires this only for a
+        // non-stale per-intent Confirmed(false), i.e. the durable revocation
+        // (runtime OFF + consent-epoch increment) has landed. The copy must
+        // NOT claim the hook has already stopped — the hook may keep using
+        // its cached settings until a restart/reboot loads a fresh cache and
+        // it re-reads them. The persistent summary projection is deliberately
+        // unchanged; this handler additionally announces the hint via the
+        // summary view (TalkBack device announcement unverified, §6.2).
+        fun markConsentRevokedConfirmed() {
+            if (!revokedToastShown && !isFinishing && !isDestroyed) {
+                revokedToastShown = true
+                // TalkBack device announcement unverified; the summary view is only the announcement vehicle.
+                summary.announceForAccessibility(
+                    getString(R.string.settings_bbc_consent_revoke_restart_hint),
+                )
+                Toast.makeText(
+                    this@MainActivity,
+                    R.string.settings_bbc_consent_revoke_restart_hint,
                     Toast.LENGTH_LONG,
                 ).show()
             }
@@ -2924,6 +2951,7 @@ class MainActivity : ComponentActivity() {
         fun commitExplicitOff() {
             if (isFinishing || isDestroyed) return
             unknownToastShown = false
+            revokedToastShown = false
             consentHolder.supersedeActiveIntent()
             consentDialogPending = false
             bbcToggleController?.setConsentPending(false)
@@ -2951,6 +2979,7 @@ class MainActivity : ComponentActivity() {
             // onUnknown handler was supplied (DOC-F09), so this never doubles
             // the Unknown toast above.
             onFailed = { markEffectUnknown() },
+            onRevokedConfirmed = { markConsentRevokedConfirmed() },
             onEffectStatus = { status ->
                 currentEffect = status
                 // The effect has acknowledged the user's intent; from now on
@@ -2965,6 +2994,7 @@ class MainActivity : ComponentActivity() {
         toggle.setOnCheckedChangeListener { _, checked ->
             if (restoring) return@setOnCheckedChangeListener
             unknownToastShown = false
+            revokedToastShown = false
             // OFF short-circuits BEFORE ANY consent read / state lookup: no
             // binder, no commit lock, no consent query. Invalidate a pending
             // dialog silently so a late accept cannot resurrect the grant.
