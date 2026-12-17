@@ -29,6 +29,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # Supply-chain gate: verify the committed wrapper shim (official Gradle
       # 8.13 wrapper jar; distribution pinned to 8.7 — see gradle/wrapper/README.md and
       # scripts/verify-wrapper.sh). Runs before any ./gradlew invocation.
@@ -50,11 +52,16 @@ jobs:
       - name: Warm Gradle wrapper
         run: |
           chmod +x ./gradlew
-          # Failure classification (scripts/ci-retry-guard.sh): dependency-verification
-          # failures (signature: "Dependency verification failed" / verification-metadata /
-          # checksum mismatch) exit 1 immediately with ::error:: — never retried; only
-          # transient failures (e.g. 504s) are retried, up to the attempt cap.
-          bash scripts/ci-retry-guard.sh 5 30 "wrapper warmup" -- ./gradlew --version
+          # Failure classification (scripts/ci-retry-guard.sh; see its header for the
+          # full contract): verification failures get at most 2 retries (3 verification
+          # attempts) independent of interleaved transient failures, total attempts still
+          # capped by the guard arg (5 here). Before each verification retry it attempts
+          # fail-closed cache eviction (unsafe/symlink/aliased home -> ::warning:: + skip,
+          # retry proceeds); verification retries/recovery warn, ::error:: only at exhaustion.
+          # Eviction needs an explicit home: the opt-in prefix asserts $HOME/.gradle
+          # (runner HOME == account home); without it the guard skips with ::warning::.
+          # Transient failures (e.g. 504s) are retried up to the attempt cap.
+          CI_RETRY_GUARD_GRADLE_USER_HOME="${HOME:+$HOME/.gradle}" bash scripts/ci-retry-guard.sh 5 30 "wrapper warmup" -- ./gradlew --version
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -70,7 +77,7 @@ jobs:
             # Two-phase: Phase 1 builds/deps with retry (5x/30s) so transient 504s during
             # dependency download don't fail the run; Phase 2 runs the real tests once
             # (never re-run the tests themselves on retry).
-            bash scripts/ci-retry-guard.sh 5 30 "Phase1 assemble" -- ./gradlew :app:assembleDebugAndroidTest --no-daemon
+            CI_RETRY_GUARD_GRADLE_USER_HOME="${HOME:+$HOME/.gradle}" bash scripts/ci-retry-guard.sh 5 30 "Phase1 assemble" -- ./gradlew :app:assembleDebugAndroidTest --no-daemon
             ./gradlew :app:connectedDebugAndroidTest --no-daemon
       - name: Upload instrumentation reports
         if: always()
@@ -91,6 +98,8 @@ jobs:
     steps:
       # Check out the repository.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # Supply-chain gate: verify the committed wrapper shim (official Gradle
       # 8.13 wrapper jar; distribution pinned to 8.7 — see gradle/wrapper/README.md and
       # scripts/verify-wrapper.sh). Runs before any ./gradlew invocation.
@@ -115,7 +124,7 @@ jobs:
       - name: Warm Gradle wrapper
         run: |
           chmod +x ./gradlew
-          bash scripts/ci-retry-guard.sh 5 30 "wrapper warmup" -- ./gradlew --version
+          CI_RETRY_GUARD_GRADLE_USER_HOME="${HOME:+$HOME/.gradle}" bash scripts/ci-retry-guard.sh 5 30 "wrapper warmup" -- ./gradlew --version
       # Validate all workflow YAML files with python + PyYAML (installed below, deterministic).
       - name: YAML syntax check (python)
         run: |
@@ -216,11 +225,15 @@ jobs:
       # Compile all modules (app APK + hook/core AARs). No swallow-echo fallback here:
       # any compilation failure must propagate a nonzero exit code and fail the job.
       # Phase A2: wrapper is committed, so always use ./gradlew (pinned Gradle 8.7).
-      # Dependency-verification failures fail fast (ci-retry-guard.sh, no retry).
+      # Dependency-verification failures: at most 2 verification retries (3 verification attempts;
+      # interleaved transient failures do not consume the verification budget, total still capped
+      # by guard arg); modules cache eviction attempted before each verification retry (fail-closed
+      # skip with ::warning::); ::error:: only if still failing at cap. See scripts/ci-retry-guard.sh header.
+      # Eviction requires an explicit Gradle home (opt-in prefix / explicit GRADLE_USER_HOME; no HOME inference).
       - name: Assemble app, hook, core (debug)
         run: |
           chmod +x ./gradlew
-          bash scripts/ci-retry-guard.sh 5 30 "assemble" -- ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest :hook:assembleDebug :core:assembleDebug --no-daemon
+          CI_RETRY_GUARD_GRADLE_USER_HOME="${HOME:+$HOME/.gradle}" bash scripts/ci-retry-guard.sh 5 30 "assemble" -- ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest :hook:assembleDebug :core:assembleDebug --no-daemon
       # Release-gate parity: run the shared artifact verifier on the debug APK in PR CI.
       - name: Verify debug APK artifacts (shared release gate)
         run: |
@@ -506,7 +519,7 @@ jobs:
           set -e
           set -o pipefail
           echo "== release merged manifest =="
-          bash scripts/ci-retry-guard.sh 5 30 "release manifest merge" -- env ALLOW_RELEASE_MANIFEST_MERGE=1 ./gradlew :app:processReleaseMainManifest --no-daemon
+          CI_RETRY_GUARD_GRADLE_USER_HOME="${HOME:+$HOME/.gradle}" bash scripts/ci-retry-guard.sh 5 30 "release manifest merge" -- env ALLOW_RELEASE_MANIFEST_MERGE=1 ./gradlew :app:processReleaseMainManifest --no-daemon
           # CI-8: the new AGP 8.x `merged_manifest` (processReleaseMainManifest)
           # layout is the ONLY accepted layout. Zero release manifests under it
           # means the merge task did not run; the legacy plural `merged_manifests`
@@ -573,10 +586,13 @@ jobs:
             exit 1
           fi
           echo "PASS: release policy provider parity"
-      # Retry-guard fixture self-test: pins ci-retry-guard.sh's fail-fast semantics
-      # (verification-failure signatures exit 1 immediately with no retry; transient
-      # failures retry up to the cap and exit 1 there) so a future weakening of the
-      # signature regex is caught here, not in a gradle invocation.
+      # Retry-guard fixture self-test: the 163-fixture suite pins ci-retry-guard.sh
+      # discriminatively at caller max=5 (annotation + sentinel-vector asserts):
+      # per-verification budget, fail-closed eviction incl. symlink/alias skip matrix,
+      # EFF env forms incl. CLI-override/non-ident assignment UNKNOWN pins, rearm
+      # second-eviction pin, and label/digit/% hardening. Mutation-verified for
+      # classification, eviction, and annotation weakening, so regressions there
+      # are caught here, not in a gradle invocation.
       - name: CI retry guard self-test
         run: bash scripts/ci-retry-guard.test.sh
       # H1 honesty gate: unverified features must never be claimed as working.
@@ -698,7 +714,7 @@ jobs:
           # Two-phase: Phase 1 warms unit-test dependencies with retry (5x/30s) so
           # transient 504s during download do not fail the run; Phase 2 runs the
           # actual JVM tests exactly once. 下載可 retry，測試/lint 只跑一次.
-          bash scripts/ci-retry-guard.sh 5 30 "Phase1 warm unit-test deps" -- ./gradlew :app:compileDebugUnitTestKotlin :core:compileDebugUnitTestKotlin :hook:compileDebugUnitTestKotlin --no-daemon
+          CI_RETRY_GUARD_GRADLE_USER_HOME="${HOME:+$HOME/.gradle}" bash scripts/ci-retry-guard.sh 5 30 "Phase1 warm unit-test deps" -- ./gradlew :app:compileDebugUnitTestKotlin :core:compileDebugUnitTestKotlin :hook:compileDebugUnitTestKotlin --no-daemon
           ./gradlew :app:testDebugUnitTest :core:testDebugUnitTest :hook:testDebugUnitTest --no-daemon
       # Always keep test reports, even when the test step fails.
       - name: Upload unit test reports
@@ -719,7 +735,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           chmod +x ./gradlew
-          bash scripts/ci-retry-guard.sh 3 20 "compile androidTest" -- ./gradlew :app:assembleDebugAndroidTest --no-daemon
+          CI_RETRY_GUARD_GRADLE_USER_HOME="${HOME:+$HOME/.gradle}" bash scripts/ci-retry-guard.sh 3 20 "compile androidTest" -- ./gradlew :app:assembleDebugAndroidTest --no-daemon
       - name: Upload APK artifacts (debug + androidTest)
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -741,7 +757,7 @@ jobs:
           # Two-phase: Phase 1 warms lint dependencies (lintChecksClasspath) with
           # retry (5x/30s) so transient 504s during download do not fail the run;
           # Phase 2 runs lint exactly once. 下載可 retry，測試/lint 只跑一次.
-          bash scripts/ci-retry-guard.sh 5 30 "Phase1 warm lintChecksClasspath deps" -- ./gradlew :app:generateDebugLintModel :core:generateDebugLintModel :hook:generateDebugLintModel --no-daemon
+          CI_RETRY_GUARD_GRADLE_USER_HOME="${HOME:+$HOME/.gradle}" bash scripts/ci-retry-guard.sh 5 30 "Phase1 warm lintChecksClasspath deps" -- ./gradlew :app:generateDebugLintModel :core:generateDebugLintModel :hook:generateDebugLintModel --no-daemon
           ./gradlew lint --no-daemon
       # Always keep lint reports, even when the lint step fails.
       - name: Upload lint reports
@@ -769,6 +785,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # Supply-chain gate: verify the committed wrapper shim (official Gradle
       # 8.13 wrapper jar; distribution pinned to 8.7 — see gradle/wrapper/README.md and
       # scripts/verify-wrapper.sh). Runs before any ./gradlew invocation.
@@ -790,7 +808,7 @@ jobs:
       - name: Warm Gradle wrapper
         run: |
           chmod +x ./gradlew
-          bash scripts/ci-retry-guard.sh 5 30 "wrapper warmup" -- ./gradlew --version
+          CI_RETRY_GUARD_GRADLE_USER_HOME="${HOME:+$HOME/.gradle}" bash scripts/ci-retry-guard.sh 5 30 "wrapper warmup" -- ./gradlew --version
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -806,7 +824,7 @@ jobs:
           script: |
             chmod +x ./gradlew
             # Warm Gradle wrapper (retry on 504): pre-download gradle-8.7-bin.zip
-            bash scripts/ci-retry-guard.sh 5 30 "wrapper warmup" -- ./gradlew --version
+            CI_RETRY_GUARD_GRADLE_USER_HOME="${HOME:+$HOME/.gradle}" bash scripts/ci-retry-guard.sh 5 30 "wrapper warmup" -- ./gradlew --version
             adb shell input keyevent 82 || true
             adb shell input keyevent 224 || true
             adb shell wm dismiss-keyguard || true
@@ -814,7 +832,7 @@ jobs:
             # Two-phase: Phase 1 builds/deps with retry (5x/30s) so transient 504s during
             # dependency download don't fail the run; Phase 2 runs the real tests once
             # (never re-run the tests themselves on retry).
-            bash scripts/ci-retry-guard.sh 5 30 "Phase1 assemble" -- ./gradlew :app:assembleDebugAndroidTest --no-daemon
+            CI_RETRY_GUARD_GRADLE_USER_HOME="${HOME:+$HOME/.gradle}" bash scripts/ci-retry-guard.sh 5 30 "Phase1 assemble" -- ./gradlew :app:assembleDebugAndroidTest --no-daemon
             ./gradlew :app:connectedDebugAndroidTest --no-daemon
       - name: Record tested APK provenance
         if: always()

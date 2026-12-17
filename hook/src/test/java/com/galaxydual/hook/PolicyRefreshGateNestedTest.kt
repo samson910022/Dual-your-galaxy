@@ -188,7 +188,19 @@ class PolicyRefreshGateNestedTest {
     fun serialReuseNeverSpuriouslyRejects() {
         val executor = PolicyRefreshBudget.newPolicyRefreshExecutor("test-serial-reuse")
         try {
-            val gate = PolicyRefreshGate(executor = executor)
+            // Deterministic floor clock (see timing model below): advances
+            // exactly one rejection-round park (20us, the parkNanos quantum
+            // between handoff attempts in submitHandoffRetry) per floor
+            // sample. The floor is sampled once per rejection, so logical
+            // elapsed between rejections is one round by construction and a
+            // starved test thread cannot stretch it. The gate's real-time
+            // deadline backstop is untouched, so this loop still terminates
+            // within the call's real 2s budget even if rejections persisted.
+            val floorClockNanos = AtomicLong(0L)
+            val gate = PolicyRefreshGate(
+                executor = executor,
+                handoffFloorNowNanos = { floorClockNanos.getAndAdd(20_000L) },
+            )
             // Regression pin for the serial-reuse handoff race: with
             // ThreadPoolExecutor(0, 1, SynchronousQueue, AbortPolicy) the
             // Future signals completion BEFORE the worker re-parks on the
@@ -197,24 +209,31 @@ class PolicyRefreshGateNestedTest {
             // The gate retries the handoff strictly within the call's own
             // budget (zero queue kept, no extra thread), so serial reuse on
             // an idle worker must ALWAYS deliver the truth with zero drops.
-            // Timing model, stated explicitly: the gate's 2ms fail-fast floor is
-            // a REAL-TIME window measured from the first rejection in the call
-            // (MIN_ELAPSED_BEFORE_FAILFAST_MS, capped at min(timeoutMs, 2ms));
-            // with the 2s budget it fires long before the budget is exhausted —
-            // the deadline re-check is a separate backstop, not the floor's — and
-            // on a loaded runner a fail-fast trip CAN legitimately increment
-            // droppedRefreshCount (seen 3/300 at load average ~6-8). Honest
-            // starvation handling: an iteration that hits
+            // Timing model, stated explicitly: the gate's 2ms fail-fast floor
+            // (MIN_ELAPSED_BEFORE_FAILFAST_MS, capped at min(timeoutMs, 2ms))
+            // is measured from the first rejection in the call. This test
+            // injects a logical floor clock (above) that advances one
+            // rejection-round park (20us) per rejection sample, so the floor
+            // is 100 logical rejection intervals — NOT a wall-clock window a
+            // starved test thread can stretch past 2ms with only a few
+            // rounds elapsed (the pre-fix flake: loop starvation tripped the
+            // real-time floor on a healthy handoff). The floor value itself
+            // is unchanged, and the clock is not frozen: a handoff that
+            // keeps rejecting still crosses the logical 2ms and fails fast
+            // exactly as in production. Honest starvation handling remains,
+            // unchanged: an iteration that hits
             // PolicyRefreshContentionException is retried at most 2 extra times
             // (same call, same budget), and at most 10 contention retries are
             // tolerated across the whole test — beyond that the handoff is
             // genuinely broken and the test fails loudly. The tolerance is
             // backstopped by the final droppedRefreshCount <= 10 assert:
-            // a serial-reuse regression would consume the budget every iteration
-            // and fail far below the tolerated ceiling — a persistent bug cannot
-            // ship green. No fixed sleeps; a starvation event longer than the
-            // 2ms floor can still fail this test on a pathologically loaded
-            // runner.
+            // a persistent serial-reuse regression would burn the logical
+            // floor on every iteration and fail far below the tolerated
+            // ceiling — it cannot ship green. No fixed sleeps. Remaining
+            // honest limitation: a worker starved through 100 rounds of
+            // test-thread activity can still trip the logical floor; what
+            // no longer counts is test-thread descheduling time between
+            // rounds, which is the flake this clock removes.
             // Uncontended fast path: a single call on an idle gate at startup
             // must drop NOTHING — this pins the handoff in its clean state;
             // a serial-reuse regression would fail right here.
@@ -251,12 +270,11 @@ class PolicyRefreshGateNestedTest {
                 }
                 assertEquals("serial reuse iteration $i must deliver truth", setOf("com.example.app"), r)
             }
-            // Align with the documented starvation tolerance above: on a
-            // loaded runner a fail-fast trip CAN legitimately increment
-            // droppedRefreshCount (seen 3/300 at load average ~6-8); the
-            // tolerated ceiling equals the contention-retry budget. A serial
-            // -reuse regression would blow through it (every iteration), so a
-            // persistent bug still cannot ship green.
+            // Align with the documented tolerance above (retained unchanged,
+            // not widened for the logical clock): the tolerated ceiling
+            // equals the contention-retry budget. A persistent serial-reuse
+            // regression would blow through it (every iteration burns the
+            // logical floor), so it still cannot ship green.
             assertTrue(
                 "droppedRefreshCount must stay within the documented starvation tolerance (got ${gate.droppedRefreshCount.get()})",
                 gate.droppedRefreshCount.get() <= 10L,
